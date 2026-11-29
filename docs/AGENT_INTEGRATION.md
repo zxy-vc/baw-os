@@ -335,6 +335,51 @@ curl -X POST -H "Authorization: Bearer $BAW_API_KEY" \
   "$BASE_URL/api/v1/agents/cobranza/run"
 ```
 
+### Cambios parciales por recurso (BAW-4)
+
+Estos PATCH requieren `Idempotency-Key` y el scope de escritura del recurso.
+Envía `action` con el nombre completo junto con los campos del cambio. En
+`PATCH /api/v1/contracts/:id` puedes omitir `action` porque tiene una sola acción.
+
+| Ruta | Acción | Campos del cambio |
+|---|---|---|
+| `PATCH /api/v1/incidents/:id` | `incident.update_status` | `status` admite `open`, `in_progress`, `waiting_parts` y `cancelled`. |
+| | `incident.assign` | `assigned_to` y, opcionalmente, `assigned_phone`. |
+| | `incident.resolve` | La acción establece `resolved_at`. |
+| `PATCH /api/v1/tasks/:id` | `task.update` | `title`, `description`, `due_date`, `priority`, `status` (`pending` o `in_progress`). |
+| | `task.assign` | `assigned_to`. |
+| | `task.complete` | La acción cambia el estado a `done`. |
+| `PATCH /api/v1/units/:id` | `unit.update_metadata` | `amenities`, `notes`, `public_name`, `public_description`. |
+| | `unit.update_status` | `status`. |
+| | `unit.update_pricing` | `base_rate_mxn`, `monthly_rate_mxn`, `cleaning_fee_mxn`. |
+| `PATCH /api/v1/contracts/:id` | `contract.update` | `monthly_amount`, `deposit_amount`, `notes`. |
+
+El clasificador v1 aplica la política y el origen de la solicitud. Con la
+política predeterminada en L2 y disparo autónomo, estado y tarifas de
+unidad y términos de contrato requieren aprobación. El PATCH rechaza
+unidades y contratos archivados, también al resolver una orden pendiente.
+
+El `approval_id` del 202 identifica una fila de `agent_approvals`. El panel,
+las rutas v1 y el botón de Discord consultan la misma orden. La cola
+conserva el motivo, el resolutor y los estados de denegación o vencimiento.
+`idempotency_keys` guarda la reserva y la respuesta para reintentos.
+
+Si se confirmó el cambio y quedó pendiente su auditoría, repite el grant
+desde el panel o el PATCH directo con la misma clave, según corresponda.
+La auditoría guarda los nombres de los campos y la identidad del recurso.
+Si se pierde la confirmación del cambio antes de guardarla en el registro de
+servicio, la operación queda sin confirmar y requiere verificación antes de
+intentar otra escritura. Una reserva previa a la mutación expira en un
+minuto. Si Postgres confirma el rollback por serialización o deadlock, se
+puede reintentar el PATCH con la misma clave o volver a conceder la orden.
+El TTL de la respuesta definitiva del PATCH empieza al cerrar el acuse.
+El plazo habitual de aprobación es de 24 horas. La purga de la caché omite
+las ejecuciones inciertas y auditorías inconclusas.
+
+Las reservas v1 y las fechas de contrato dependen de la garantía de
+ocupación propuesta. Las tools MCP de los PATCH quedan como siguiente
+paso. [Diseño de ocupación](audits/BAW-4-garantia-ocupacion.md)
+
 ### Approvals lifecycle
 
 ```bash

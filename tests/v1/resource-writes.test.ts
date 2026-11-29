@@ -7,6 +7,7 @@ import { PATCH as patchIncident } from '@/app/api/v1/incidents/[id]/route'
 import { PATCH as patchTask } from '@/app/api/v1/tasks/[id]/route'
 import { POST as createTask } from '@/app/api/v1/tasks/route'
 import { PATCH as patchUnit } from '@/app/api/v1/units/[id]/route'
+import { PATCH as patchContract } from '@/app/api/v1/contracts/[id]/route'
 import { POST as grantAsHuman } from '@/app/api/admin/approvals/[id]/grant/route'
 import { POST as denyAsHuman } from '@/app/api/admin/approvals/[id]/deny/route'
 import { POST as grantAsAgent } from '@/app/api/v1/approvals/[id]/grant/route'
@@ -400,6 +401,94 @@ describe('PATCH /v1/units/:id', () => {
     expect((await executeApproval(approval, { id: A, status: 'occupied' })).ok).toBe(false)
     expect((await executeApproval(approval, { ...metadata, id: B })).ok).toBe(false)
     expect((await executeApproval(approval)).ok).toBe(true)
+  })
+})
+
+describe('PATCH /v1/contracts/:id', () => {
+  const changes = { monthly_amount: 1200, deposit_amount: 300, notes: 'Revisión acordada' }
+  const patch = (body: unknown = changes, id = A, options?: Parameters<typeof request>[2]) =>
+    patchContract(request(`contracts/${id}`, body, options))
+
+  beforeEach(() => {
+    const terms = { archived_at: null, start_date: '2030-05-01', end_date: null, status: 'active', monthly_amount: 1000 }
+    tables.contracts = [{ ...terms, id: A, org_id: 'org-a' }, { ...terms, id: B, org_id: 'org-b' }]
+  })
+
+  it('exige credencial y scope de escritura', async () => {
+    expect((await patch(changes, A, { token: null })).status).toBe(401)
+    tables.agent_credentials[0].scopes = ['contracts:read']
+    expect((await patch()).status).toBe(403)
+    expect(approvalRows()).toHaveLength(0)
+  })
+
+  it('encola una vez con la política por defecto y conserva el filtro de org al aprobar', async () => {
+    expect((await patch(changes, B, { key: 'foreign-org' })).status).toBe(404)
+    expect((await patch()).status).toBe(202)
+    expect((await patch()).status).toBe(202)
+    expect(approvalRows()).toHaveLength(1)
+    expect(tables.agent_actions).toHaveLength(0)
+    expect(tables.contracts[0]).toMatchObject({ monthly_amount: 1000, end_date: null })
+
+    const approval = approvalRows()[0]
+    expect(approval).toMatchObject({
+      org_id: 'org-a', action_type: 'contract.update', payload: { id: A },
+    })
+    expect((await executeApproval(approval, { ...changes, id: B })).ok).toBe(false)
+    expect((await executeApproval(approval, { id: A, signature_status: 'signed' })).ok).toBe(false)
+    expect((await executeApproval(approval)).ok).toBe(true)
+    expect(tables.contracts[0]).toMatchObject(changes)
+    expect(tables.contracts[1]).toMatchObject({ monthly_amount: 1000, end_date: null, status: 'active' })
+  })
+
+  it('respeta el origen humano y el override AUTO canónicos', async () => {
+    expect((await patch(changes, A, { trigger: 'human' })).status).toBe(200)
+    tables.agent_policies[0].per_action = { 'contract.update': 'AUTO' }
+    expect((await patch({ notes: 'Otro cambio' }, A, { key: 'override' })).status).toBe(200)
+    expect(tables.agent_actions).toHaveLength(2)
+    expect(approvalRows()).toHaveLength(0)
+  })
+
+  it('rechaza un contrato archivado y una aprobación previa al archivo', async () => {
+    expect((await patch()).status).toBe(202)
+    tables.contracts[0].archived_at = '2026-01-01T00:00:00Z'
+    expect((await patch(changes, A, { key: 'archived' })).status).toBe(404)
+    expect((await executeApproval(approvalRows()[0])).status).toBe(404)
+    expect(tables.contracts[0].monthly_amount).toBe(1000)
+  })
+
+  it('cancela la orden si el contrato se archiva antes de confirmar el encolado', async () => {
+    archiveDuringEnqueue(tables.contracts[0])
+    expect((await patch()).status).toBe(404)
+    expect(approvalRows()).toMatchObject([{ status: 'canceled', resolved_at: expect.any(String) }])
+  })
+
+  it('mantiene cancelada la orden de contrato si otro resolutor ya la reclamó', async () => {
+    const grant = grantAndArchiveDuringEnqueue(tables.contracts[0])
+    expect((await patch()).status).toBe(404)
+    expect((await grant())?.status).toBe(404)
+    expect(approvalRows()).toMatchObject([{ status: 'canceled' }])
+    expect(tables.contracts[0].monthly_amount).toBe(1000)
+  })
+
+  it('rechaza fechas, unidad, firma, estado y relaciones por HTTP y al ejecutar', async () => {
+    const invalid = {
+      start_date: '2030-04-30', end_date: null, billing_start_date: '2030-05-01', payment_day: 31,
+      status: 'terminated', signature_status: 'signed', occupant_id: B, unit_id: B, org_id: 'org-b',
+    }
+    for (const [field, value] of Object.entries(invalid)) {
+      expect((await patch({ ...changes, [field]: value }, A, { key: field })).status).toBe(400)
+    }
+    expect(approvalRows()).toHaveLength(0)
+    expect((await patch()).status).toBe(202)
+    for (const [field, value] of Object.entries(invalid)) {
+      expect((await executeApproval(approvalRows()[0], { id: A, ...changes, [field]: value })).ok).toBe(false)
+    }
+    expect(tables.contracts[0]).toMatchObject({ monthly_amount: 1000, start_date: '2030-05-01', end_date: null })
+  })
+
+  it.each([1e-7, 0.001, 1.001, 0])('rechaza la renta %s antes de solicitar aprobación', async (monthly_amount) => {
+    expect((await patch({ monthly_amount })).status).toBe(400)
+    expect(approvalRows()).toHaveLength(0)
   })
 })
 

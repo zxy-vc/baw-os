@@ -13,6 +13,7 @@ import { resolveResourceApproval, type PatchApproval, type PatchResolution } fro
 import { assignIncident, resolveIncident, updateIncidentStatus } from './incident-writes'
 import { assignTask, completeTask, updateTask } from './task-writes'
 import { updateUnitMetadata, updateUnitPricing, updateUnitStatus } from './unit-writes'
+import { updateContract } from './contract-writes'
 
 export interface DispatchContext {
   approvalId: string
@@ -55,6 +56,8 @@ function resourceAction(actionType: string) {
     case 'unit.update_pricing':
       return updateUnitPricing
 
+    case 'contract.update':
+      return updateContract
   }
 }
 
