@@ -1,10 +1,15 @@
 // Supabase en memoria para tests de org scoping. Aplica filtros .eq(), .is() e
-// .in(), .gt(), .or() y paginación .range(); los modificadores order, gte, lt, lte y limit son
+// .in(), .gt(), .or() y paginación .range(); los modificadores order, gte, lt y limit son
 // no-op. Basta para verificar que una query acotada a otra org no encuentra la
 // fila.
 // No resuelve embeds (`x:tabla(...)`): pedir uno lanza, porque con service-role
 // un join no filtra los hijos por org — cada salto debe ser su propia query.
 export type Row = Record<string, unknown>
+
+function matchesColumn(row: Row, key: string, expected: unknown) {
+  if (key === 'result->>claim') return (row.result as Row | null)?.claim === expected
+  return row[key] === expected
+}
 
 export function makeFakeSupabase(tables: Record<string, Row[]>) {
   function from(table: string) {
@@ -16,6 +21,8 @@ export function makeFakeSupabase(tables: Record<string, Row[]>) {
       single: null as null | 'single' | 'maybeSingle',
       countOnly: false,
       range: null as [number, number] | null,
+      atMost: [] as [string, string][],
+      ignoreDuplicatesOn: [] as string[],
       greaterThan: [] as [string, string][],
       alternatives: [] as Array<Array<(row: Row) => boolean>>,
     }
@@ -23,13 +30,26 @@ export function makeFakeSupabase(tables: Record<string, Row[]>) {
       const all = tables[table] ?? []
       let rows = all.filter(
         (r) =>
-          state.filters.every(([k, v]) => r[k] === v) &&
+          state.filters.every(([k, v]) => matchesColumn(r, k, v)) &&
           state.inFilters.every(([k, vs]) => vs.includes(r[k])) &&
+          state.atMost.every(([k, v]) => typeof r[k] === 'string' && r[k] <= v) &&
           state.greaterThan.every(([k, v]) => typeof r[k] === 'string' && r[k] > v) &&
           state.alternatives.every((clauses) => clauses.some((matches) => matches(r)))
       )
       if (state.op === 'insert') {
-        const row = { id: `new-${table}`, ...state.payload }
+        const now = Date.now()
+        const defaults = table === 'agent_approvals' ? {
+          status: 'pending', requested_at: new Date(now).toISOString(),
+          expires_at: new Date(now + 86_400_000).toISOString(),
+          resolved_by: null, resolved_at: null, result: null,
+        } : {}
+        const row: Row = { id: `new-${table}`, ...defaults, ...state.payload }
+        if (table === 'agent_approvals' && state.payload?.id && all.some((r) => r.id === row.id)) {
+          return { data: null, error: { code: '23505' } }
+        }
+        if (state.ignoreDuplicatesOn.length && all.some((r) => state.ignoreDuplicatesOn.every((k) => r[k] === row[k]))) {
+          return { data: null, error: null }
+        }
         tables[table] = [...all, row]
         rows = [row]
       }
@@ -63,6 +83,10 @@ export function makeFakeSupabase(tables: Record<string, Row[]>) {
         state.filters.push([k, v])
         return b
       },
+      match: (filters: Row) => {
+        state.filters.push(...Object.entries(filters))
+        return b
+      },
       order: () => b,
       gt: (k: string, v: string) => {
         state.greaterThan.push([k, v])
@@ -81,7 +105,10 @@ export function makeFakeSupabase(tables: Record<string, Row[]>) {
       },
       gte: () => b,
       lt: () => b,
-      lte: () => b,
+      lte: (k: string, v: string) => {
+        state.atMost.push([k, v])
+        return b
+      },
       limit: () => b,
       range: (start: number, end: number) => {
         state.range = [start, end]
@@ -93,7 +120,8 @@ export function makeFakeSupabase(tables: Record<string, Row[]>) {
         return b
       },
       // Basta para los usos actuales (cache de idempotencia): se comporta como insert.
-      upsert: (p: Row) => {
+      upsert: (p: Row, opts?: { onConflict?: string; ignoreDuplicates?: boolean }) => {
+        if (opts?.ignoreDuplicates) state.ignoreDuplicatesOn = opts.onConflict?.split(',') ?? []
         state.op = 'insert'
         state.payload = p
         return b

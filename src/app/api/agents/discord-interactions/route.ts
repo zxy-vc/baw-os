@@ -18,7 +18,8 @@ import { NextRequest, NextResponse } from 'next/server'
 import { createServiceClient } from '@/lib/supabase'
 import { verifyDiscordRequest } from '@/lib/agents/discord-verify'
 import { getAgentDisplayName } from '@/lib/agents/attribution'
-import { dispatchApprovedAction } from '@/lib/agents/v1/dispatcher'
+import { dispatchApprovedAction, isPatchApprovalAction, resolvePatchApproval } from '@/lib/agents/v1/dispatcher'
+import { patchApprovalColumns } from '@/lib/agents/v1/resource-approval'
 
 export const runtime = 'nodejs'
 
@@ -283,7 +284,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
 
         const { data: approval, error: loadError } = await supabase
           .from('agent_approvals')
-          .select('id, org_id, agent_id, action_type, payload, status, expires_at')
+          .select(patchApprovalColumns)
           .eq('id', approvalId)
           .maybeSingle()
 
@@ -291,6 +292,23 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         if (!approval) {
           return ephemeralMessage('⚠️ Aprobación no encontrada.')
         }
+        if (isPatchApprovalAction(approval.action_type)) {
+          const orgId = process.env.DISCORD_DEFAULT_ORG_ID
+          if (!orgId || approval.org_id !== orgId || approval.agent_id !== agentId) {
+            return ephemeralMessage('⚠️ Aprobación no encontrada.')
+          }
+          if (discordUserId === 'unknown') return ephemeralMessage('⚠️ Usuario de Discord no identificado.')
+          const dispatch = await resolvePatchApproval(supabase, approval, { decision: action, discordUserId })
+          if (!dispatch?.ok) return ephemeralMessage(`⚠️ ${dispatch?.error ?? 'No se pudo resolver la aprobación.'}`)
+          return NextResponse.json({
+            type: InteractionResponseType.UPDATE_MESSAGE,
+            data: {
+              content: action === 'grant' ? '✅ Solicitud **aprobada** y ejecutada.' : '❌ Solicitud **denegada**.',
+              components: [],
+            },
+          })
+        }
+
         if (approval.status !== 'pending') {
           return ephemeralMessage(
             `⚠️ Esta solicitud ya fue resuelta (estado: ${approval.status}).`

@@ -9,6 +9,8 @@
 import { createServiceClient } from '@/lib/supabase'
 import { archiveEntity, ENTITY_TABLE, type LifecycleEntity } from '@/lib/lifecycle'
 import { checkTaskEntity, findForeignRef } from './org-refs'
+import { resolveResourceApproval, type PatchApproval, type PatchResolution } from './resource-approval'
+import { assignIncident, resolveIncident, updateIncidentStatus } from './incident-writes'
 
 export interface DispatchContext {
   approvalId: string
@@ -25,11 +27,36 @@ export interface DispatchResult {
   error?: string
   entityType?: string
   entityId?: string
+  errorStatus?: number
+}
+
+function resourceAction(actionType: string) {
+  switch (actionType) {
+    case 'incident.update_status':
+      return updateIncidentStatus
+    case 'incident.assign':
+      return assignIncident
+    case 'incident.resolve':
+      return resolveIncident
+
+  }
+}
+
+export function isPatchApprovalAction(actionType: string) {
+  return resourceAction(actionType) !== undefined
+}
+
+export function resolvePatchApproval(
+  db: ReturnType<typeof createServiceClient>,
+  approval: PatchApproval,
+  resolution: PatchResolution,
+) {
+  const action = resourceAction(approval.action_type)
+  return action ? resolveResourceApproval(db, approval, resolution, action) : null
 }
 
 export async function dispatchApprovedAction(ctx: DispatchContext): Promise<DispatchResult> {
   const supabase = createServiceClient()
-
   switch (ctx.actionType) {
     case 'incident.create': {
       const p = ctx.payload as {
