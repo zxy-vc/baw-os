@@ -3,11 +3,9 @@
 // un contrato. La generación automática en cobranza vive en el cron (PR B3).
 //
 // BAW-2 (#72): GET y POST son de integración (API key + org explícita validada
-// por request). El DELETE lo usan la página /ancillary-charges (sesión de un
-// miembro) y las integraciones: con API key ya no cae a "la org más antigua"
-// (`getOrgIdAsync()`), exige org explícita. El contrato y el activo se leen
-// dentro de la org (sin embed). El POST usa lista blanca de campos y valida que
-// todas sus referencias sean de la org.
+// por request). El contrato y el activo se leen dentro de la org (sin embed).
+// El POST usa lista blanca de campos y valida que todas sus referencias sean de
+// la org. El DELETE ya no borra (#193, ver abajo).
 import { NextRequest } from 'next/server'
 import { createServiceClient, apiError, apiOk } from '@/lib/api-auth'
 import {
@@ -108,10 +106,16 @@ export async function POST(request: NextRequest) {
   return apiOk(withChildren(data))
 }
 
+// BAW-2 (#193): el borrado FÍSICO queda deshabilitado, con el mismo criterio que
+// #166 (contracts, contacts, ancillary-assets) y #185 (lifecycle).
+// `payments.ancillary_charge_id` referencia este cargo con ON DELETE SET NULL y
+// las FKs son por id, no por (org_id, id): borrar un cargo propio desligaba los
+// pagos generados a partir de él, también los de otra org si alguno le apuntaba.
+// Sin una migración que lo haga atómico no hay forma segura de garantizarlo →
+// id ajeno 404 (sin revelar existencia), id propio 409 con la alternativa:
+// cambiar su status a 'ended' o 'inactive'. Lo llaman la página
+// /ancillary-charges (sesión de miembro) y las integraciones (API key + org).
 export async function DELETE(request: NextRequest) {
-  // Doble plano de auth: sesión de un miembro de la org (la página
-  // /ancillary-charges) o API key + org explícita. En ambos casos el delete
-  // queda acotado a la org del caller.
   const caller = await requireSessionOrIntegrationCaller(request)
   if (!caller.ok) return caller.response
   const { orgId } = caller
@@ -122,18 +126,15 @@ export async function DELETE(request: NextRequest) {
   const id = searchParams.get('id')
   if (!id) return apiError('id query param is required')
 
-  const { data: deleted, error } = await supabase
+  const { data: existing, error } = await supabase
     .from('ancillary_charges')
-    .delete()
+    .select('id')
     .eq('id', id)
     .eq('org_id', orgId)
-    .select('id')
+    .maybeSingle()
+  // Un id mal formado (22P02) es «no encontrado»; otro error es del servicio.
+  if (error && error.code !== '22P02') return readError(new Error(error.message))
+  if (error || !existing) return apiError('Charge not found', 404)
 
-  if (error) return apiError(error.message, 500)
-  // Antes respondía "deleted" aunque el id no existiera o fuera de otra org.
-  if (!deleted?.length) return apiError('Charge not found', 404)
-
-  await logEvent('ancillary_charge.deleted', { charge_id: id }, 'api', orgId)
-
-  return apiOk({ deleted: id })
+  return apiError('No se puede eliminar un cargo accesorio. Cámbialo a Terminado o Inactivo en su lugar.', 409)
 }

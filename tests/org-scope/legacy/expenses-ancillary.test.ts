@@ -3,6 +3,8 @@
 // explícita). DELETE de gastos y de cargos: sesión de miembro (la UI) o
 // integración. Org A no lee ni escribe lo de org B.
 import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { readFileSync } from 'node:fs'
+import path from 'node:path'
 import {
   ORG_A,
   ORG_B,
@@ -130,7 +132,6 @@ describe('POST /api/gastos', () => {
 
 describe.each([
   ['/api/gastos', gastosRoute, 'expenses', 'exp-a', 'exp-b', 'expense.deleted'],
-  ['/api/ancillary-charges', chargesRoute, 'ancillary_charges', 'chg-a', 'chg-b', 'ancillary_charge.deleted'],
 ] as const)('DELETE %s (UI con sesión + integración)', (path, route, table, ownId, foreignId, eventType) => {
   const del = (id: string) => (init: CallInit) => route.DELETE(buildRequest('DELETE', `${path}?id=${id}`, init))
   integrationGuards(guardCtx(del(ownId), true))
@@ -198,6 +199,114 @@ describe.each([
     const before = snapshot(tables)
     expect((await del(ownId)({ key: LEGACY_KEY })).status).toBe(400)
     expect(tables).toEqual(before)
+  })
+})
+
+describe('#193 · DELETE /api/ancillary-charges ya no borra físicamente (UI con sesión + integración)', () => {
+  const del = (id: string) => (init: CallInit) =>
+    chargesRoute.DELETE(buildRequest('DELETE', `/api/ancillary-charges?id=${id}`, init))
+  integrationGuards({ ...guardCtx(del('chg-a'), true), successStatus: 409 })
+
+  beforeEach(() => {
+    // Pagos generados a partir del cargo de A: uno propio y uno de OTRA org.
+    // payments.ancillary_charge_id es ON DELETE SET NULL: un borrado los desligaba.
+    tables.payments.push(
+      { id: 'pay-a-from-chg', org_id: ORG_A, contract_id: 'ct-a', status: 'paid', amount: 300, due_date: '2026-11-05', ancillary_charge_id: 'chg-a' },
+      { id: 'pay-b-from-chg-a', org_id: ORG_B, contract_id: 'ct-b', status: 'paid', amount: 300, due_date: '2026-11-05', ancillary_charge_id: 'chg-a' },
+    )
+  })
+
+  it.each(['u-owner-a', 'u-admin-a', 'u-operator-a', 'u-viewer-a'])(
+    'sesión %s: cargo propio → 409 con la alternativa, y ninguna tabla cambia',
+    async (user) => {
+      loginAs(user)
+      const before = snapshot(tables)
+      const res = await del('chg-a')({})
+      expect(res.status).toBe(409)
+      const json = await jsonWithoutB(res)
+      expect(json.success).toBe(false)
+      expect(json.error).toMatch(/Terminado o Inactivo/)
+      expect(tables).toEqual(before)
+    },
+  )
+
+  it('los pagos que apuntan al cargo conservan su vínculo (el propio y el de otra org)', async () => {
+    loginAs('u-owner-a')
+    await del('chg-a')({})
+    await del('chg-a')(asOrg(ORG_A))
+    expect(tables.payments.find((p) => p.id === 'pay-a-from-chg')!.ancillary_charge_id).toBe('chg-a')
+    expect(tables.payments.find((p) => p.id === 'pay-b-from-chg-a')!.ancillary_charge_id).toBe('chg-a')
+    expect(tableIds('ancillary_charges')).toContain('chg-a')
+    expect(tables.webhook_events.some((e) => e.event_type === 'ancillary_charge.deleted')).toBe(false)
+  })
+
+  it('nunca se emite un DELETE (ni ninguna otra escritura) contra la base', async () => {
+    loginAs('u-owner-a')
+    tracked.queries.length = 0
+    await del('chg-a')({})
+    await del('chg-b')({})
+    await del('chg-a')(asOrg(ORG_A))
+    expect(tracked.queries.filter((q) => q.op !== 'select')).toEqual([])
+  })
+
+  it('cargo de otra org → 404, igual que uno inexistente, y nada cambia', async () => {
+    loginAs('u-owner-a')
+    const before = snapshot(tables)
+    const foreign = await del('chg-b')({})
+    const missing = await del('no-existe')({})
+    expect(foreign.status).toBe(404)
+    expect(await foreign.text()).toBe(await missing.text())
+    expect(tables).toEqual(before)
+  })
+
+  it('usuario de dos orgs con B activa: el de A es 404 y el de B es 409', async () => {
+    loginAs('u-multi', ORG_B)
+    const before = snapshot(tables)
+    expect((await del('chg-a')({})).status).toBe(404)
+    expect((await del('chg-b')({})).status).toBe(409)
+    expect(tables).toEqual(before)
+  })
+
+  it('membresía revocada → 401', async () => {
+    loginAs('u-revoked-a')
+    expect((await del('chg-a')({})).status).toBe(401)
+  })
+
+  it('API key + org A: propio 409, ajeno 404, nada cambia', async () => {
+    const before = snapshot(tables)
+    expect((await del('chg-a')(asOrg(ORG_A))).status).toBe(409)
+    expect((await del('chg-b')(asOrg(ORG_A))).status).toBe(404)
+    expect(tables).toEqual(before)
+  })
+
+  it('id mal formado (22P02) → 404; otro error de lectura → 500', async () => {
+    loginAs('u-owner-a')
+    tracked.failSelects.add('ancillary_charges')
+    tracked.failCode = '22P02'
+    expect((await del('no-es-uuid')({})).status).toBe(404)
+    tracked.failCode = undefined
+    expect((await del('chg-a')({})).status).toBe(500)
+  })
+
+  it('sin id → 400', async () => {
+    loginAs('u-owner-a')
+    const res = await chargesRoute.DELETE(buildRequest('DELETE', '/api/ancillary-charges', {}))
+    expect(res.status).toBe(400)
+  })
+})
+
+describe('la página /ancillary-charges ya no llama al DELETE: termina el cargo', () => {
+  const page = readFileSync(path.resolve(__dirname, '../../../src/app/ancillary-charges/page.tsx'), 'utf8')
+
+  it('no hay fetch con method DELETE ni botón «Eliminar»', () => {
+    expect(page).not.toMatch(/method:\s*'DELETE'/)
+    expect(page).not.toMatch(/Eliminar/)
+  })
+
+  it('«Terminar» cambia el status a ended y comprueba que la fila se actualizó', () => {
+    expect(page).toMatch(/\.update\(\{ status: 'ended' \}\)/)
+    expect(page).toMatch(/\.select\('id'\)/)
+    expect(page).toMatch(/charge\.status !== 'ended'/)
   })
 })
 

@@ -111,7 +111,7 @@ Leyenda de «Resolver»: **INT** = solo integración (llave + org explícita). *
 | `POST /api/ancillary-assets` | Integración. | INT | Lista blanca. `building_id` debe ser de la org. |
 | `GET /api/ancillary-charges` | Integración. | INT | Contrato y activo leídos dentro de la org. |
 | `POST /api/ancillary-charges` | Integración. | INT | Lista blanca. `contract_id`, `asset_id`, `building_id` y `unit_id` deben ser de la org. |
-| `DELETE /api/ancillary-charges` | **UI** (`src/app/ancillary-charges/page.tsx:202`) e integración. | AMBOS | Igual que gastos. |
+| `DELETE /api/ancillary-charges` | Integración. La UI ya no lo llama: la página termina el cargo (status `ended`). | AMBOS | **Ya no borra** (#193): id propio → 409 con la alternativa (Terminado o Inactivo), id ajeno → 404. Mismo criterio que #166 y #185. |
 
 `DELETE /api/ancillary-assets` ya estaba en sesión owner/admin desde #166; no cambia.
 
@@ -187,5 +187,5 @@ Las rutas de reservas y el conteo de `GET /api/contacts` ya usaban `organization
 - **Datos de pago de una reserva confirmada por Stripe**: resuelto en #195. `PATCH /api/reservations` responde 409 si intenta cambiar `payment_status` o `amount_paid` de una reserva con `stripe_checkout_session_id`. La captura manual sigue en las reservas sin checkout. No cubre `total_price` ni `price_per_night`, ni las ediciones que la UI hace por el cliente de Supabase.
 - **`applications`**: resuelto en #194; ver «Ya migrados» en la sección 4.
 - **Sin transacciones.** Las comprobaciones previas y la escritura no son atómicas. El update condicionado cubre que la reserva o el pago cambien de unidad o de contrato en medio; no cubre que una unidad cambie de org entre la validación y la escritura (estas rutas no permiten cambiar `org_id`). Una garantía completa necesita una RPC transaccional o FKs compuestas `(org_id, id)`, igual que #169.
-- **Borrado físico de `ancillary_charges`** (`DELETE /api/ancillary-charges`): `payments.ancillary_charge_id` lo referencia con `ON DELETE SET NULL`. Es la misma clase de problema que #169 y necesita la misma solución de fondo (migración). Aquí solo queda acotado a la org del caller.
+- **Borrado físico de `ancillary_charges`**: resuelto en #193. `DELETE /api/ancillary-charges` ya no borra (`payments.ancillary_charge_id` lo referencia con `ON DELETE SET NULL`). El borrado físico de verdad sigue necesitando la solución de fondo de #169 (migración).
 - **`/api-docs`** describe campos que no existen en el esquema (`base_rent`, `rent`, `deposit`, `concept`, `vendor`). Este PR solo corrige la sección de autenticación.

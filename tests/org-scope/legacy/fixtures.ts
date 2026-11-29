@@ -270,6 +270,8 @@ export interface GuardCtx {
   loginAs: (userId: string | null, activeOrg?: string) => void
   /** true si el endpoint también acepta sesión (entonces no se prueba «sesión → 401»). */
   acceptsSession?: boolean
+  /** Status de una llamada válida. Default 200 (p.ej. 409 en un borrado deshabilitado). */
+  successStatus?: number
 }
 
 /**
@@ -354,7 +356,7 @@ export function integrationGuards(ctx: GuardCtx) {
     ctx.loginAs(null)
     const res = await ctx.call({ key: LEGACY_KEY, extraBody: { org_id: ORG_A } })
     if (lastRequestMethod() === 'GET') return
-    expect(res.status).toBe(200)
+    expect(res.status).toBe(ctx.successStatus ?? 200)
   })
 
   it('org fuera de la lista de la llave → 403, exista o no (misma respuesta, sin consultarla)', async () => {
