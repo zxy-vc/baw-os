@@ -16,6 +16,9 @@ export function makeFakeSupabase(tables: Record<string, Row[]>) {
       payload: null as Row | null,
       single: null as null | 'single' | 'maybeSingle',
       countOnly: false,
+      // PostgREST solo devuelve filas de un insert/update/delete si se encadena
+      // .select() (Prefer: return=representation); sin él, data es null.
+      returning: false,
     }
     const exec = () => {
       const all = tables[table] ?? []
@@ -23,7 +26,7 @@ export function makeFakeSupabase(tables: Record<string, Row[]>) {
         (r) =>
           state.filters.every(([k, v]) => r[k] === v) &&
           state.inFilters.every(([k, vs]) => vs.includes(r[k])) &&
-          state.isFilters.every(([k, v]) => (r[k] ?? null) === v)
+          state.isFilters.every(([k, v]) => r[k] === v)
       )
       if (state.op === 'insert') {
         const row = { id: `new-${table}`, ...state.payload }
@@ -33,6 +36,7 @@ export function makeFakeSupabase(tables: Record<string, Row[]>) {
       if (state.op === 'update') rows.forEach((r) => Object.assign(r, state.payload))
       if (state.op === 'delete') tables[table] = all.filter((r) => !rows.includes(r))
       if (state.countOnly) return { data: null, count: rows.length, error: null }
+      if (state.op !== 'select' && !state.returning) return { data: null, error: null }
       if (state.single === 'single') {
         return rows.length
           ? { data: rows[0], error: null }
@@ -45,6 +49,7 @@ export function makeFakeSupabase(tables: Record<string, Row[]>) {
       select: (cols?: string, opts?: { count?: string; head?: boolean }) => {
         if (cols?.includes('(')) throw new Error(`fake supabase: embed no soportado en ${table}: ${cols}`)
         if (opts?.head) state.countOnly = true
+        if (state.op !== 'select') state.returning = true
         return b
       },
       eq: (k: string, v: unknown) => {
@@ -55,7 +60,8 @@ export function makeFakeSupabase(tables: Record<string, Row[]>) {
         state.inFilters.push([k, vs])
         return b
       },
-      // .is(col, null): el NULL de SQL es null o columna ausente en la fila.
+      // .is(col, null): estricto, la fila debe traer la columna en null. Una
+      // columna ausente NO cuenta como NULL (así un nombre mal escrito no pasa).
       is: (k: string, v: unknown) => {
         state.isFilters.push([k, v])
         return b

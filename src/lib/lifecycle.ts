@@ -14,8 +14,10 @@
 // BAW-2 (#177): archivar y restaurar exigen la org del caller y filtran por
 // ella en CADA escritura; este módulo nunca escribe por id a secas.
 //
-// `checkBlockers` se conserva solo como lectura informativa (qué registros
-// cuelgan de la entidad).
+// El preflight del borrado (`checkBlockers`, GET /api/lifecycle) también se
+// quitó: contaba dependientes por FK sin filtro de org (revelaba actividad de
+// otras orgs) y anunciaba `canDelete` / `canForce` para un borrado que el
+// servidor ya no ejecuta.
 
 import type { SupabaseClient } from '@supabase/supabase-js'
 
@@ -36,98 +38,6 @@ export const ENTITY_LABEL: Record<LifecycleEntity, string> = {
   unit: 'unidad',
   contract: 'contrato',
   occupant: 'inquilino',
-}
-
-export interface Blocker {
-  key: string
-  label: string // legible para el usuario (ej. "2 contratos")
-  count: number
-  hardFloor: boolean // true = ni siquiera force-delete puede pasarlo (pagos)
-}
-
-export interface DeletePreflight {
-  canDelete: boolean // sin bloqueadores → eliminar directo
-  canForce: boolean // hay bloqueadores pero ninguno es piso duro → force posible
-  blockers: Blocker[]
-}
-
-// ── helpers de conteo ────────────────────────────────────────────────────────
-
-async function countWhere(db: DB, table: string, col: string, val: string): Promise<number> {
-  const { count } = await db.from(table).select('id', { count: 'exact', head: true }).eq(col, val)
-  return count ?? 0
-}
-
-async function contractIdsForUnit(db: DB, unitId: string): Promise<string[]> {
-  const { data } = await db.from('contracts').select('id').eq('unit_id', unitId)
-  return (data || []).map((r: { id: string }) => r.id)
-}
-
-async function contractIdsForOccupant(db: DB, occupantId: string): Promise<string[]> {
-  const { data } = await db.from('contracts').select('id').eq('occupant_id', occupantId)
-  return (data || []).map((r: { id: string }) => r.id)
-}
-
-async function countPaymentsForContracts(db: DB, contractIds: string[]): Promise<number> {
-  if (contractIds.length === 0) return 0
-  const { count } = await db
-    .from('payments')
-    .select('id', { count: 'exact', head: true })
-    .in('contract_id', contractIds)
-  return count ?? 0
-}
-
-function plural(n: number, singular: string, plural_: string): string {
-  return `${n} ${n === 1 ? singular : plural_}`
-}
-
-// ── preflight: qué bloquea el borrado ────────────────────────────────────────
-
-export async function checkBlockers(
-  db: DB,
-  entity: LifecycleEntity,
-  id: string
-): Promise<DeletePreflight> {
-  const blockers: Blocker[] = []
-
-  if (entity === 'building') {
-    const units = await countWhere(db, 'units', 'building_id', id)
-    if (units > 0) blockers.push({ key: 'units', label: plural(units, 'unidad', 'unidades'), count: units, hardFloor: false })
-  } else if (entity === 'unit') {
-    const [contracts, reservations, incidents] = await Promise.all([
-      countWhere(db, 'contracts', 'unit_id', id),
-      countWhere(db, 'reservations', 'unit_id', id),
-      countWhere(db, 'incidents', 'unit_id', id),
-    ])
-    const contractIds = await contractIdsForUnit(db, id)
-    const payments = await countPaymentsForContracts(db, contractIds)
-    if (payments > 0) blockers.push({ key: 'payments', label: plural(payments, 'pago', 'pagos'), count: payments, hardFloor: true })
-    if (contracts > 0) blockers.push({ key: 'contracts', label: plural(contracts, 'contrato', 'contratos'), count: contracts, hardFloor: false })
-    if (reservations > 0) blockers.push({ key: 'reservations', label: plural(reservations, 'reserva', 'reservas'), count: reservations, hardFloor: false })
-    if (incidents > 0) blockers.push({ key: 'incidents', label: plural(incidents, 'incidencia', 'incidencias'), count: incidents, hardFloor: false })
-  } else if (entity === 'contract') {
-    const payments = await countPaymentsForContracts(db, [id])
-    if (payments > 0) blockers.push({ key: 'payments', label: plural(payments, 'pago', 'pagos'), count: payments, hardFloor: true })
-  } else if (entity === 'occupant') {
-    const [contracts, reservations, incidents] = await Promise.all([
-      countWhere(db, 'contracts', 'occupant_id', id),
-      countWhere(db, 'reservations', 'guest_id', id),
-      countWhere(db, 'incidents', 'reported_by', id),
-    ])
-    const contractIds = await contractIdsForOccupant(db, id)
-    const payments = await countPaymentsForContracts(db, contractIds)
-    if (payments > 0) blockers.push({ key: 'payments', label: plural(payments, 'pago', 'pagos'), count: payments, hardFloor: true })
-    if (contracts > 0) blockers.push({ key: 'contracts', label: plural(contracts, 'contrato', 'contratos'), count: contracts, hardFloor: false })
-    if (reservations > 0) blockers.push({ key: 'reservations', label: plural(reservations, 'reserva', 'reservas'), count: reservations, hardFloor: false })
-    if (incidents > 0) blockers.push({ key: 'incidents', label: plural(incidents, 'incidencia', 'incidencias'), count: incidents, hardFloor: false })
-  }
-
-  const hasHardFloor = blockers.some((b) => b.hardFloor)
-  return {
-    canDelete: blockers.length === 0,
-    canForce: blockers.length > 0 && !hasHardFloor,
-    blockers,
-  }
 }
 
 // ── pertenencia a la org ─────────────────────────────────────────────────────
@@ -193,14 +103,16 @@ export async function archiveEntity(
   const now = new Date().toISOString()
   await setArchivedAt(db, entity, id, orgId, now)
   // Archivar un edificio archiva en cascada sus unidades (solo las de la org:
-  // una unidad de otra org colgada de este edificio por FK no se toca).
+  // una unidad de otra org colgada de este edificio por FK no se toca). Las ya
+  // archivadas conservan su fecha.
   if (entity === 'building') {
-    await db
+    const { error } = await db
       .from('units')
       .update({ archived_at: now })
       .eq('building_id', id)
       .eq('org_id', orgId)
       .is('archived_at', null)
+    if (error) throw cascadeError('archivó', error.message)
   }
 }
 
@@ -212,6 +124,18 @@ export async function restoreEntity(
 ): Promise<void> {
   await setArchivedAt(db, entity, id, orgId, null)
   if (entity === 'building') {
-    await db.from('units').update({ archived_at: null }).eq('building_id', id).eq('org_id', orgId)
+    const { error } = await db
+      .from('units')
+      .update({ archived_at: null })
+      .eq('building_id', id)
+      .eq('org_id', orgId)
+    if (error) throw cascadeError('restauró', error.message)
   }
+}
+
+// Las dos escrituras (edificio, luego unidades) no son una transacción: si la
+// segunda falla, el edificio ya cambió. El error se propaga para que la UI y el
+// dispatcher NO reporten éxito; reintentar la misma acción completa la cascada.
+function cascadeError(verb: string, detail: string): Error {
+  return new Error(`El edificio se ${verb}, pero sus unidades no: ${detail}. Reintenta la acción.`)
 }

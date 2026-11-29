@@ -3,6 +3,8 @@
 //  - #169: POST /api/lifecycle ya no ejecuta `delete` ni `force_delete`. Un id
 //    propio responde 409 y un id ajeno 404; en ambos casos TODAS las tablas
 //    quedan idénticas (ni la fila, ni sus hijos, ni los hijos de otra org).
+//    El GET de preflight del borrado tampoco existe ya (contaba dependientes
+//    sin filtro de org).
 //  - #177: archivar / restaurar filtran por la org del caller en cada escritura:
 //    en la API de la UI, en el handler directo de /v1/lifecycle, en el
 //    dispatcher de aprobaciones y en el propio src/lib/lifecycle.ts.
@@ -61,6 +63,8 @@ const TABLE = lifecycle.ENTITY_TABLE
 let tables: Record<string, Row[]>
 /** Tablas sobre las que se INTENTÓ un update (aunque no alcanzara filas). */
 let updatesAttempted: string[]
+/** Si es true, todo update sobre `units` responde con error de PostgREST. */
+let failUnitUpdates: boolean
 
 function loginAs(id: string | null, activeOrg?: string) {
   h.user = id ? { id } : null
@@ -94,6 +98,8 @@ beforeEach(() => {
     units: [
       { id: 'unit-a', org_id: ORG_A, number: 'A-101', building_id: 'bld-a', archived_at: null },
       { id: 'unit-a2', org_id: ORG_A, number: 'A-102', building_id: 'bld-a', archived_at: null },
+      // Unidad propia archivada ANTES que su edificio: debe conservar su fecha.
+      { id: 'unit-a-prearch', org_id: ORG_A, number: 'A-103', building_id: 'bld-a', archived_at: ARCHIVED_BEFORE },
       { id: 'unit-b', org_id: ORG_B, number: 'B-201', building_id: 'bld-b', archived_at: null },
       // Unidades de B colgadas de edificios de A (FK por id, sin (org_id, id)).
       { id: 'unit-b-in-bld-a', org_id: ORG_B, number: 'B-202', building_id: 'bld-a', archived_at: null },
@@ -135,8 +141,17 @@ beforeEach(() => {
   }
   // Espía de updates: el chequeo de pertenencia de cada caller debe cortar
   // ANTES de intentar escribir; el filtro de org del lib es la segunda capa.
+  // También permite inyectar un error en la escritura de unidades (cascada).
   const fake = makeFakeSupabase(tables)
   updatesAttempted = []
+  failUnitUpdates = false
+  const failing = () => {
+    const f: Record<string, unknown> = {}
+    for (const m of ['eq', 'is', 'in', 'select']) f[m] = () => f
+    f.then = (res: (v: unknown) => unknown) =>
+      Promise.resolve({ data: null, error: { message: 'units write failed' } }).then(res)
+    return f
+  }
   h.db = {
     ...fake,
     from: (table: string) => {
@@ -144,6 +159,7 @@ beforeEach(() => {
       const update = b.update
       b.update = (p: Row) => {
         updatesAttempted.push(table)
+        if (table === 'units' && failUnitUpdates) return failing() as unknown as typeof b
         return update(p)
       }
       return b
@@ -163,9 +179,6 @@ const post = (body: unknown, init?: ConstructorParameters<typeof NextRequest>[1]
       ...init,
     }),
   )
-const get = (entity: string, id: string) =>
-  lifecycleRoute.GET(new NextRequest(`http://localhost/api/lifecycle?entity=${entity}&id=${id}`))
-
 // entidad → [id propio (A), id ajeno (B), id propio archivado, id ajeno archivado]
 const CASES: [Entity, string, string, string, string][] = [
   ['building', 'bld-a', 'bld-b', 'bld-a-arch', 'bld-b-arch'],
@@ -232,10 +245,14 @@ describe('#169 · POST /api/lifecycle sin borrado físico', () => {
     }
   })
 
-  it('el módulo ya no expone ninguna función de borrado físico', () => {
-    for (const name of ['deleteClean', 'forceDelete', 'hardDelete', 'forceDeleteContract']) {
+  it('el módulo ya no expone ninguna función de borrado físico ni su preflight', () => {
+    for (const name of ['deleteClean', 'forceDelete', 'hardDelete', 'forceDeleteContract', 'checkBlockers']) {
       expect(lifecycle).not.toHaveProperty(name)
     }
+  })
+
+  it('la ruta ya no expone el GET de preflight (contaba dependientes sin filtro de org)', () => {
+    expect(Object.keys(lifecycleRoute).sort()).toEqual(['POST', 'dynamic'])
   })
 
   it('action desconocida → 400', async () => {
@@ -308,8 +325,19 @@ describe('#177 · archivar / restaurar acotados a la org (API de la UI)', () => 
     expect(res.status).toBe(200)
     expect(archivedAt('units', 'unit-a')).toEqual(expect.any(String))
     expect(archivedAt('units', 'unit-a2')).toEqual(expect.any(String))
+    expect(archivedAt('units', 'unit-a')).not.toBe(ARCHIVED_BEFORE)
     expect(archivedAt('units', 'unit-b-in-bld-a')).toBeNull()
     expect(archivedAt('units', 'unit-b')).toBeNull()
+  })
+
+  it('archivar un edificio no pisa la fecha de una unidad que ya estaba archivada', async () => {
+    const res = await post({ entity: 'building', id: 'bld-a', action: 'archive' })
+    expect(res.status).toBe(200)
+    expect(archivedAt('units', 'unit-a-prearch')).toBe(ARCHIVED_BEFORE)
+  })
+
+  it('todas las unidades de la fixture traen archived_at (el doble no trata columna ausente como NULL)', () => {
+    for (const u of tables.units) expect(u).toHaveProperty('archived_at')
   })
 
   it('restaurar un edificio restaura sus unidades de la org, no la unidad archivada de otra org', async () => {
@@ -333,13 +361,59 @@ describe('#177 · archivar / restaurar acotados a la org (API de la UI)', () => 
     expect((await post({ entity: 'unit', id: 'unit-b', action: 'archive' })).status).toBe(404)
     expect(tables).toEqual(before)
   })
+})
 
-  it('GET (lectura de dependientes): entidad de otra org → 404, igual que inexistente', async () => {
-    const foreign = await get('unit', 'unit-b')
-    const missing = await get('unit', 'no-existe')
-    expect(foreign.status).toBe(404)
-    expect(await foreign.json()).toEqual(await missing.json())
-    expect((await get('unit', 'unit-a')).status).toBe(200)
+describe('cascada edificio → unidades: un error en las unidades no se reporta como éxito', () => {
+  it.each(['archive', 'restore'] as const)('API de la UI (%s): 500 con el motivo, no 200', async (action) => {
+    failUnitUpdates = true
+    const id = action === 'archive' ? 'bld-a' : 'bld-a-arch'
+    const res = await post({ entity: 'building', id, action })
+    expect(res.status).toBe(500)
+    const json = await res.json()
+    expect(json.success).toBe(false)
+    expect(json.error).toMatch(/unidades no.*units write failed.*Reintenta/)
+  })
+
+  it('reintentar tras el fallo completa la cascada', async () => {
+    failUnitUpdates = true
+    expect((await post({ entity: 'building', id: 'bld-a', action: 'archive' })).status).toBe(500)
+    expect(archivedAt('units', 'unit-a')).toBeNull()
+    failUnitUpdates = false
+    expect((await post({ entity: 'building', id: 'bld-a', action: 'archive' })).status).toBe(200)
+    expect(archivedAt('buildings', 'bld-a')).toEqual(expect.any(String))
+    expect(archivedAt('units', 'unit-a')).toEqual(expect.any(String))
+    expect(archivedAt('units', 'unit-a2')).toEqual(expect.any(String))
+    expect(archivedAt('units', 'unit-b-in-bld-a')).toBeNull()
+  })
+
+  it('dispatcher: ok false con el motivo', async () => {
+    failUnitUpdates = true
+    const res = await dispatchApprovedAction({
+      approvalId: 'ap-1',
+      orgId: ORG_A,
+      agentId: 'alicia-ops',
+      actionType: 'lifecycle.archive',
+      payload: { entity: 'building', id: 'bld-a' },
+      resolvedBy: null,
+    })
+    expect(res.ok).toBe(false)
+    expect(res.error).toMatch(/unidades no/)
+  })
+
+  it('handler v1: lanza (el wrapper responde 500) y no audita éxito', async () => {
+    failUnitUpdates = true
+    const recordAction = vi.fn(async () => {})
+    const handler = (
+      v1LifecycleRoute.POST as unknown as { handler: (ctx: unknown) => Promise<Response> }
+    ).handler
+    await expect(
+      handler({
+        auth: { orgId: ORG_A, agentId: 'alicia-ops' },
+        body: { entity: 'building', id: 'bld-a', action: 'archive' },
+        recordAction,
+      }),
+    ).rejects.toThrow(/unidades no/)
+    expect(recordAction).not.toHaveBeenCalled()
   })
 })
 

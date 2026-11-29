@@ -1,6 +1,5 @@
 // BaW OS — API unificada de ciclo de vida (Archivar / Restaurar)
 //
-// GET  /api/lifecycle?entity=&id=        → lectura: qué registros cuelgan de la entidad
 // POST /api/lifecycle  { entity, id, action: 'archive'|'restore' }
 //
 // Solo owner/admin del tenant (o platform admin). Scoping estricto por org:
@@ -9,7 +8,8 @@
 //
 // BAW-2 (#169): `delete` y `force_delete` están DESHABILITADOS (409). Las FKs
 // son por id, no por (org_id, id): un borrado físico podía borrar o modificar
-// filas de otra org por cascada. Ver src/lib/lifecycle.ts.
+// filas de otra org por cascada. Ver src/lib/lifecycle.ts. El GET de preflight
+// del borrado también se quitó (contaba dependientes sin filtro de org).
 
 import { NextRequest, NextResponse } from 'next/server'
 import { createServiceClient } from '@/lib/supabase'
@@ -17,7 +17,6 @@ import { requireAdminCaller } from '@/lib/admin-auth'
 import {
   archiveEntity,
   restoreEntity,
-  checkBlockers,
   entityBelongsToOrg,
   ENTITY_LABEL,
   LifecycleNotFoundError,
@@ -39,23 +38,6 @@ function isEntity(v: unknown): v is LifecycleEntity {
 
 function notFound(entity: LifecycleEntity) {
   return NextResponse.json({ success: false, error: `${ENTITY_LABEL[entity]} no encontrado` }, { status: 404 })
-}
-
-export async function GET(req: NextRequest) {
-  const auth = await requireAdminCaller()
-  if (!auth.ok) return NextResponse.json({ success: false, error: auth.message }, { status: auth.status })
-
-  const entity = req.nextUrl.searchParams.get('entity')
-  const id = req.nextUrl.searchParams.get('id')
-  if (!isEntity(entity) || !id) {
-    return NextResponse.json({ success: false, error: 'entity e id requeridos' }, { status: 400 })
-  }
-
-  const db = createServiceClient()
-  if (!(await entityBelongsToOrg(db, entity, id, auth.orgId))) return notFound(entity)
-
-  const preflight = await checkBlockers(db, entity, id)
-  return NextResponse.json({ success: true, data: preflight })
 }
 
 export async function POST(req: NextRequest) {
