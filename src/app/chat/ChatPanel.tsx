@@ -58,8 +58,11 @@ export default function ChatPanel({ dark = false, onClose }: { dark?: boolean; o
   const [picking, setPicking] = useState(false)
   const scrollRef = useRef<HTMLDivElement>(null)
 
+  const [pinnedConv, setPinnedConv] = useState<Conversation | null>(null)
   const selectedIdRef = useRef<string | null>(null)
   selectedIdRef.current = selectedId
+  const conversationsRef = useRef<Conversation[]>([])
+  conversationsRef.current = conversations
 
   const loadConversations = useCallback(async () => {
     try {
@@ -69,12 +72,16 @@ export default function ChatPanel({ dark = false, onClose }: { dark?: boolean; o
         // La API devuelve solo los 100 hilos más recientes: si el hilo abierto
         // sale de esa ventana, conservamos su último estado conocido (si no, su
         // ausencia se leería como «disponible» y reaparecería el composer).
-        setConversations((prev) => {
-          const open = selectedIdRef.current
-          const next: Conversation[] = json.data.conversations
-          const kept = open && !next.some((cv) => cv.id === open) ? prev.find((cv) => cv.id === open) : undefined
-          return kept ? [...next, kept] : next
-        })
+        // Va aparte de la lista (no se mezcla con los hilos listados) y se
+        // descarta al salir del hilo.
+        const next: Conversation[] = json.data.conversations
+        const open = selectedIdRef.current
+        setPinnedConv((prev) =>
+          open && !next.some((cv) => cv.id === open)
+            ? conversationsRef.current.find((cv) => cv.id === open) ?? (prev?.id === open ? prev : null)
+            : null
+        )
+        setConversations(next)
         setAgents(json.data.agents)
         setCanSend(json.data.can_send !== false)
       }
@@ -108,7 +115,7 @@ export default function ChatPanel({ dark = false, onClose }: { dark?: boolean; o
   // Al abrir un hilo refrescamos la disponibilidad del agente; si el hilo está en
   // solo-lectura (agente sin conector de chat) la revisamos cada 15s por si
   // renuevan la credencial con el panel abierto.
-  const unavailableOpen = conversations.find((cv) => cv.id === selectedId)?.agent_chateable === false
+  const unavailableOpen = (conversations.find((cv) => cv.id === selectedId) ?? (pinnedConv?.id === selectedId ? pinnedConv : undefined))?.agent_chateable === false
   useEffect(() => {
     if (!selectedId) return
     loadConversations()
@@ -175,7 +182,7 @@ export default function ChatPanel({ dark = false, onClose }: { dark?: boolean; o
     }
   }
 
-  const selectedConv = conversations.find((cv) => cv.id === selectedId)
+  const selectedConv = conversations.find((cv) => cv.id === selectedId) ?? (pinnedConv?.id === selectedId ? pinnedConv : undefined)
   const selectedUnavailable = !!selectedConv && selectedConv.agent_chateable === false
   const noAgents = !loadingList && agents.length === 0
   const agentShort = selectedConv?.agent_short_name || selectedConv?.agent_name || 'El agente'
@@ -186,7 +193,7 @@ export default function ChatPanel({ dark = false, onClose }: { dark?: boolean; o
       <div className="shrink-0 flex items-center gap-2 px-3 py-2.5" style={{ borderBottom: `1px solid ${c.border}` }}>
         {selectedId ? (
           <>
-            <button onClick={() => setSelectedId(null)} className="p-1 rounded hover:opacity-70" style={{ color: c.muted }} title="Volver">
+            <button onClick={() => { setSelectedId(null); setPinnedConv(null) }} className="p-1 rounded hover:opacity-70" style={{ color: c.muted }} title="Volver">
               <ChevronLeft className="w-4 h-4" />
             </button>
             <ActorAvatar type="agent" name={selectedConv?.agent_name || selectedConv?.agent_id || 'Agente'} size={26} />
