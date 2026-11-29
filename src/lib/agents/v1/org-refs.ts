@@ -9,7 +9,14 @@ import type { createServiceClient } from '@/lib/supabase'
 
 type DB = ReturnType<typeof createServiceClient>
 
-type OrgTable = 'units' | 'occupants' | 'contracts' | 'incidents' | 'payments'
+type OrgTable =
+  | 'units'
+  | 'occupants'
+  | 'contracts'
+  | 'incidents'
+  | 'payments'
+  | 'buildings'
+  | 'ancillary_assets'
 
 export interface OrgRef {
   table: OrgTable

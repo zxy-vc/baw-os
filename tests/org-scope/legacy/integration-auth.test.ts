@@ -1,0 +1,273 @@
+// BAW-2 (#72) · El resolver de org de los endpoints legacy.
+//
+// Integración: API key + org explícita validada. Sesión: membresía activa.
+// Nunca estado global del proceso.
+import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { makeFakeSupabase } from '../../helpers/fake-supabase'
+import {
+  ORG_A,
+  ORG_B,
+  ORG_MISSING,
+  SLUG_A,
+  SLUG_B,
+  LEGACY_KEY,
+  seedTables,
+  buildRequest,
+  type Tables,
+} from './fixtures'
+
+const h = vi.hoisted(() => ({
+  user: null as null | { id: string },
+  cookies: {} as Record<string, string>,
+  db: null as unknown,
+}))
+
+vi.mock('next/headers', () => ({
+  cookies: () => ({
+    get: (name: string) => (name in h.cookies ? { name, value: h.cookies[name] } : undefined),
+    getAll: () => Object.entries(h.cookies).map(([name, value]) => ({ name, value })),
+    set: () => {},
+  }),
+}))
+vi.mock('@/lib/supabase-server', () => ({
+  createSupabaseServer: () => ({
+    auth: { getUser: async () => ({ data: { user: h.user }, error: null }) },
+  }),
+}))
+vi.mock('@/lib/api-auth', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/api-auth')>()),
+  createServiceClient: () => h.db,
+}))
+vi.mock('@/lib/supabase', () => ({ createServiceClient: () => h.db }))
+
+import {
+  resolveExplicitOrgId,
+  requireIntegrationCaller,
+  requireSessionOrIntegrationCaller,
+  resolveOrgForRead,
+  pickAllowedFields,
+} from '@/lib/integration-auth'
+
+let tables: Tables
+
+function loginAs(id: string | null, activeOrg?: string) {
+  h.user = id ? { id } : null
+  h.cookies = activeOrg ? { baw_active_org_id: activeOrg } : {}
+}
+
+beforeEach(() => {
+  vi.clearAllMocks()
+  process.env.BAWOS_API_KEY = LEGACY_KEY
+  delete process.env.BAWOS_API_KEY_ORG_IDS
+  loginAs(null)
+  tables = seedTables()
+  h.db = makeFakeSupabase(tables)
+})
+
+const get = (init: Parameters<typeof buildRequest>[2]) => buildRequest('GET', '/api/x', init)
+const post = (init: Parameters<typeof buildRequest>[2]) => buildRequest('POST', '/api/x', init)
+
+describe('resolveExplicitOrgId', () => {
+  it.each([
+    ['header x-baw-org-id', { headers: { 'x-baw-org-id': ORG_A } }],
+    ['header x-baw-org-id en mayúsculas', { headers: { 'x-baw-org-id': ORG_A.toUpperCase() } }],
+    ['header x-baw-org-slug', { headers: { 'x-baw-org-slug': SLUG_A } }],
+    ['query ?org_id=', { query: `org_id=${ORG_A}` }],
+    ['query ?org=', { query: `org=${SLUG_A}` }],
+  ])('%s → org A', async (_name, init) => {
+    expect(await resolveExplicitOrgId(get(init))).toEqual({ ok: true, orgId: ORG_A })
+  })
+
+  it('body org_id y body org_slug → org A', async () => {
+    expect(await resolveExplicitOrgId(get({}), { org_id: ORG_A })).toEqual({ ok: true, orgId: ORG_A })
+    expect(await resolveExplicitOrgId(get({}), { org_slug: SLUG_A })).toEqual({ ok: true, orgId: ORG_A })
+  })
+
+  it('varios selectores que coinciden → org A', async () => {
+    const res = await resolveExplicitOrgId(
+      get({ headers: { 'x-baw-org-id': ORG_A, 'x-baw-org-slug': SLUG_A }, query: `org=${SLUG_A}` }),
+      { org_id: ORG_A },
+    )
+    expect(res).toEqual({ ok: true, orgId: ORG_A })
+  })
+
+  it('sin ningún selector → 400', async () => {
+    expect(await resolveExplicitOrgId(get({}), { name: 'x' })).toMatchObject({ ok: false, status: 400 })
+  })
+
+  it.each([
+    ['header A + query slug B', { headers: { 'x-baw-org-id': ORG_A }, query: `org=${SLUG_B}` }, undefined],
+    ['header A + body B', { headers: { 'x-baw-org-id': ORG_A } }, { org_id: ORG_B }],
+    ['header slug A + query id B', { headers: { 'x-baw-org-slug': SLUG_A }, query: `org_id=${ORG_B}` }, undefined],
+    ['body id A + body slug B', {}, { org_id: ORG_A, org_slug: SLUG_B }],
+  ])('conflicto (%s) → 400, no gana ninguno', async (_name, init, body) => {
+    const res = await resolveExplicitOrgId(get(init), body)
+    expect(res).toMatchObject({ ok: false, status: 400 })
+    expect((res as { message: string }).message).toMatch(/organizaciones distintas/)
+  })
+
+  it.each([
+    ['UUID inexistente', { headers: { 'x-baw-org-id': ORG_MISSING } }, undefined],
+    ['slug inexistente', { headers: { 'x-baw-org-slug': 'nope' } }, undefined],
+    ['id mal formado', { headers: { 'x-baw-org-id': 'baw' } }, undefined],
+    ['id legacy "baw" en query', { query: 'org_id=baw' }, undefined],
+    ['body org_id no string', {}, { org_id: 42 }],
+    ['body org_id null', {}, { org_id: null }],
+    ['body org_slug vacío', {}, { org_slug: '  ' }],
+  ])('selector inválido (%s) → 400', async (_name, init, body) => {
+    expect(await resolveExplicitOrgId(get(init), body as Record<string, unknown>)).toMatchObject({
+      ok: false,
+      status: 400,
+    })
+  })
+
+  it('un selector inválido NO se ignora aunque otro sea válido', async () => {
+    const res = await resolveExplicitOrgId(get({ headers: { 'x-baw-org-id': ORG_MISSING }, query: `org=${SLUG_A}` }))
+    expect(res).toMatchObject({ ok: false, status: 400 })
+  })
+
+  it('BAWOS_API_KEY_ORG_IDS restringe la llave a su lista', async () => {
+    process.env.BAWOS_API_KEY_ORG_IDS = ` ${ORG_A.toUpperCase()} , `
+    expect(await resolveExplicitOrgId(get({ headers: { 'x-baw-org-id': ORG_A } }))).toEqual({ ok: true, orgId: ORG_A })
+    expect(await resolveExplicitOrgId(get({ headers: { 'x-baw-org-id': ORG_B } }))).toMatchObject({
+      ok: false,
+      status: 403,
+    })
+  })
+})
+
+describe('requireIntegrationCaller', () => {
+  it('sin llave → 401 aunque traiga org', async () => {
+    const res = await requireIntegrationCaller(get({ headers: { 'x-baw-org-id': ORG_A } }))
+    expect(res.ok).toBe(false)
+    expect((res as { response: Response }).response.status).toBe(401)
+  })
+
+  it('sin BAWOS_API_KEY configurada nadie pasa', async () => {
+    delete process.env.BAWOS_API_KEY
+    const res = await requireIntegrationCaller(get({ key: '', headers: { 'x-baw-org-id': ORG_A } }))
+    expect((res as { response: Response }).response.status).toBe(401)
+  })
+
+  it('una sesión no sustituye a la llave', async () => {
+    loginAs('u-owner-a')
+    const res = await requireIntegrationCaller(get({ headers: { 'x-baw-org-id': ORG_A } }))
+    expect((res as { response: Response }).response.status).toBe(401)
+  })
+
+  it('llave + org → ok; el body llega sin los selectores de org', async () => {
+    const res = await requireIntegrationCaller(
+      post({ key: LEGACY_KEY, body: { org_id: ORG_A, org_slug: SLUG_A, name: 'x' } }),
+      { withBody: true },
+    )
+    expect(res).toEqual({ ok: true, via: 'integration', orgId: ORG_A, body: { name: 'x' } })
+  })
+
+  it.each([
+    ['JSON inválido', '{nope'],
+    ['arreglo', '[1,2]'],
+    ['null', 'null'],
+    ['texto', '"hola"'],
+  ])('body %s → 400', async (_name, raw) => {
+    const res = await requireIntegrationCaller(
+      post({ key: LEGACY_KEY, headers: { 'x-baw-org-id': ORG_A }, body: raw }),
+      { withBody: true },
+    )
+    expect((res as { response: Response }).response.status).toBe(400)
+  })
+
+  it('dos requests seguidos en el mismo proceso: cada uno recibe SU org (no hay estado pegajoso)', async () => {
+    const a1 = await requireIntegrationCaller(get({ key: LEGACY_KEY, headers: { 'x-baw-org-id': ORG_A } }))
+    const b = await requireIntegrationCaller(get({ key: LEGACY_KEY, headers: { 'x-baw-org-id': ORG_B } }))
+    const a2 = await requireIntegrationCaller(get({ key: LEGACY_KEY, headers: { 'x-baw-org-id': ORG_A } }))
+    const none = await requireIntegrationCaller(get({ key: LEGACY_KEY }))
+    expect([a1, b, a2].map((r) => (r as { orgId: string }).orgId)).toEqual([ORG_A, ORG_B, ORG_A])
+    expect((none as { response: Response }).response.status).toBe(400)
+  })
+})
+
+describe('requireSessionOrIntegrationCaller', () => {
+  it('sesión de miembro → su org activa; ignora selectores de org del request', async () => {
+    loginAs('u-viewer-a')
+    const res = await requireSessionOrIntegrationCaller(
+      post({ headers: { 'x-baw-org-id': ORG_B }, query: `org=${SLUG_B}`, body: { org_id: ORG_B, name: 'x' } }),
+      { withBody: true },
+    )
+    expect(res).toMatchObject({ ok: true, via: 'session', orgId: ORG_A, userId: 'u-viewer-a', body: { name: 'x' } })
+  })
+
+  it('la cookie de org activa decide entre las orgs del usuario', async () => {
+    loginAs('u-multi', ORG_B)
+    expect(await requireSessionOrIntegrationCaller(get({}))).toMatchObject({ ok: true, via: 'session', orgId: ORG_B })
+    loginAs('u-multi')
+    expect(await requireSessionOrIntegrationCaller(get({}))).toMatchObject({ ok: true, via: 'session', orgId: ORG_A })
+  })
+
+  it('una cookie hacia una org sin membresía no la selecciona', async () => {
+    loginAs('u-owner-a', ORG_B)
+    expect(await requireSessionOrIntegrationCaller(get({}))).toMatchObject({ ok: true, orgId: ORG_A })
+  })
+
+  it('membresía revocada → 401; sin sesión → 401', async () => {
+    loginAs('u-revoked-a')
+    const revoked = await requireSessionOrIntegrationCaller(get({}))
+    expect((revoked as { response: Response }).response.status).toBe(401)
+    loginAs(null)
+    const anon = await requireSessionOrIntegrationCaller(get({}))
+    expect((anon as { response: Response }).response.status).toBe(401)
+  })
+
+  it("session: 'admin' rechaza a un operador (403) y acepta a un owner", async () => {
+    loginAs('u-operator-a')
+    const op = await requireSessionOrIntegrationCaller(get({}), { session: 'admin' })
+    expect((op as { response: Response }).response.status).toBe(403)
+    loginAs('u-owner-a')
+    expect(await requireSessionOrIntegrationCaller(get({}), { session: 'admin' })).toMatchObject({ ok: true, orgId: ORG_A })
+  })
+
+  it('con llave válida aplica el camino de integración: exige org explícita aunque haya sesión', async () => {
+    loginAs('u-owner-a')
+    const noOrg = await requireSessionOrIntegrationCaller(get({ key: LEGACY_KEY }))
+    expect((noOrg as { response: Response }).response.status).toBe(400)
+    const withOrg = await requireSessionOrIntegrationCaller(get({ key: LEGACY_KEY, headers: { 'x-baw-org-id': ORG_B } }))
+    expect(withOrg).toMatchObject({ ok: true, via: 'integration', orgId: ORG_B })
+  })
+
+  it('llave incorrecta + sin sesión → 401', async () => {
+    const res = await requireSessionOrIntegrationCaller(get({ key: 'nope', headers: { 'x-baw-org-id': ORG_A } }))
+    expect((res as { response: Response }).response.status).toBe(401)
+  })
+})
+
+describe('resolveOrgForRead', () => {
+  it('sesión → org activa; llave → org explícita; nada → 401; llave sin org → 400', async () => {
+    loginAs('u-viewer-a')
+    expect(await resolveOrgForRead(get({}))).toEqual({ ok: true, orgId: ORG_A })
+    loginAs(null)
+    expect(await resolveOrgForRead(get({ key: LEGACY_KEY, headers: { 'x-baw-org-id': ORG_B } }))).toEqual({
+      ok: true,
+      orgId: ORG_B,
+    })
+    expect(((await resolveOrgForRead(get({}))) as { response: Response }).response.status).toBe(401)
+    expect(((await resolveOrgForRead(get({ key: LEGACY_KEY }))) as { response: Response }).response.status).toBe(400)
+    loginAs('u-revoked-a')
+    expect(((await resolveOrgForRead(get({}))) as { response: Response }).response.status).toBe(401)
+  })
+})
+
+describe('pickAllowedFields', () => {
+  it('deja pasar solo lo permitido', () => {
+    expect(pickAllowedFields({ a: 1, b: null }, ['a', 'b', 'c'])).toEqual({ ok: true, values: { a: 1, b: null } })
+  })
+
+  it.each([['id'], ['org_id_x'], ['created_at'], ['archived_at'], ['__proto__x'], ['constructor']])(
+    'un campo fuera de la lista (%s) → 400 que lo nombra',
+    async (field) => {
+      const res = pickAllowedFields({ a: 1, [field]: 'x' }, ['a'])
+      expect(res.ok).toBe(false)
+      const response = (res as { response: Response }).response
+      expect(response.status).toBe(400)
+      expect((await response.json()).error).toContain(field)
+    },
+  )
+})
