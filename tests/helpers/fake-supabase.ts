@@ -1,5 +1,5 @@
-// Supabase en memoria para tests de org scoping. Solo aplica filtros .eq() e
-// .in(); el resto de modificadores (order, gt, gte, lt, lte, limit, range) son
+// Supabase en memoria para tests de org scoping. Aplica filtros .eq(), .is() e
+// .in(), .gt(), .or() y paginación .range(); los modificadores order, gte, lt, lte y limit son
 // no-op. Basta para verificar que una query acotada a otra org no encuentra la
 // fila.
 // No resuelve embeds (`x:tabla(...)`): pedir uno lanza, porque con service-role
@@ -15,13 +15,18 @@ export function makeFakeSupabase(tables: Record<string, Row[]>) {
       payload: null as Row | null,
       single: null as null | 'single' | 'maybeSingle',
       countOnly: false,
+      range: null as [number, number] | null,
+      greaterThan: [] as [string, string][],
+      alternatives: [] as Array<Array<(row: Row) => boolean>>,
     }
     const exec = () => {
       const all = tables[table] ?? []
       let rows = all.filter(
         (r) =>
           state.filters.every(([k, v]) => r[k] === v) &&
-          state.inFilters.every(([k, vs]) => vs.includes(r[k]))
+          state.inFilters.every(([k, vs]) => vs.includes(r[k])) &&
+          state.greaterThan.every(([k, v]) => typeof r[k] === 'string' && r[k] > v) &&
+          state.alternatives.every((clauses) => clauses.some((matches) => matches(r)))
       )
       if (state.op === 'insert') {
         const row = { id: `new-${table}`, ...state.payload }
@@ -31,6 +36,7 @@ export function makeFakeSupabase(tables: Record<string, Row[]>) {
       if (state.op === 'update') rows.forEach((r) => Object.assign(r, state.payload))
       if (state.op === 'delete') tables[table] = all.filter((r) => !rows.includes(r))
       if (state.countOnly) return { data: null, count: rows.length, error: null }
+      if (state.range) rows = rows.slice(state.range[0], state.range[1] + 1)
       if (state.single === 'single') {
         return rows.length
           ? { data: rows[0], error: null }
@@ -53,13 +59,34 @@ export function makeFakeSupabase(tables: Record<string, Row[]>) {
         state.inFilters.push([k, vs])
         return b
       },
+      is: (k: string, v: null) => {
+        state.filters.push([k, v])
+        return b
+      },
       order: () => b,
-      gt: () => b,
+      gt: (k: string, v: string) => {
+        state.greaterThan.push([k, v])
+        return b
+      },
+      or: (expression: string) => {
+        const clauses = expression.split(',').map((clause) => {
+          const [field, operator, value] = clause.split('.')
+          if (operator === 'is' && value === 'null') return (row: Row) => row[field] === null
+          if (operator === 'eq') return (row: Row) => row[field] === value
+          if (operator === 'gte') return (row: Row) => typeof row[field] === 'string' && row[field] >= value
+          throw new Error(`fake supabase: filtro OR no soportado en ${table}: ${clause}`)
+        })
+        state.alternatives.push(clauses)
+        return b
+      },
       gte: () => b,
       lt: () => b,
       lte: () => b,
       limit: () => b,
-      range: () => b,
+      range: (start: number, end: number) => {
+        state.range = [start, end]
+        return b
+      },
       insert: (p: Row) => {
         state.op = 'insert'
         state.payload = p
