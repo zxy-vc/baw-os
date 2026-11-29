@@ -429,6 +429,52 @@ describe('#190 · dos reintentos simultáneos ejecutan una sola vez', () => {
     expect(tables.idempotency_keys[0]).toMatchObject({ response_status: 200 })
   })
 
+  it('timeout → relectura → el INSERT de la reserva se confirma tarde: la misma llamada la reconoce y ejecuta', async () => {
+    let stash: Row | null = null
+    let n = 0
+    injectFaults((table, op, p) => {
+      if (table !== 'idempotency_keys' || op !== 'insert') return
+      n++
+      if (n === 1) {
+        stash = p // el primer INSERT «sigue en curso»: la relectura no lo ve
+        return 'fail'
+      }
+      if (n === 2 && stash) tables.idempotency_keys.push({ ...stash }) // se confirma antes del segundo intento
+    })
+    const res = await createOccupant({ 'idempotency-key': 'k-16' })
+    expect(res.status).toBe(200)
+    expect(tables.occupants).toHaveLength(1)
+    expect(tables.idempotency_keys).toHaveLength(1)
+    expect(tables.idempotency_keys[0]).toMatchObject({ response_status: 200 })
+  })
+
+  it('filas guardadas antes del despliegue con la plantilla /v1/agents/:id/run: replay solo si nombran el mismo agente', async () => {
+    const ctxFor = (slug: string) => ({
+      orgId: ORG_A,
+      agentId: AGENT,
+      credentialId: 'c',
+      endpoint: `/v1/agents/${slug}/run`,
+      legacyEndpoint: '/v1/agents/:id/run',
+      method: 'POST' as const,
+    })
+    const req = new NextRequest('https://baw-os.test/x', { headers: { 'idempotency-key': 'k-17' } })
+    const { hashApiKey: hash } = await import('@/lib/agents/auth')
+    tables.idempotency_keys.push({
+      id: 'legacy',
+      org_id: ORG_A,
+      agent_id: AGENT,
+      idempotency_key: 'k-17',
+      endpoint: '/v1/agents/:id/run',
+      method: 'POST',
+      request_hash: await hash('{}'),
+      response_status: 200,
+      response_body: { success: true, data: { agent_id: AGENT, run_id: 'r-1' } },
+      expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+    })
+    expect(await checkIdempotency(req, ctxFor(AGENT), '{}')).toMatchObject({ hit: true, status: 200 })
+    expect(await checkIdempotency(req, ctxFor('hugo-cos'), '{}')).toEqual({ conflict: true })
+  })
+
   it('misma clave en otro destino de una ruta con parámetros (agents/:id/run) → conflict, no el 403 cacheado', async () => {
     const run = (slug: string) =>
       agentRunRoute.POST(
@@ -658,7 +704,7 @@ describe('#182 · una sola ejecución por aprobación', () => {
     expect(tables.occupants).toHaveLength(1)
   })
 
-  it('el reclamo falla sin aplicarse → 503 reintentable (no «ya resuelta»), y el reintento ejecuta una vez', async () => {
+  it('el reclamo falla una vez sin aplicarse → se reintenta en la misma llamada y ejecuta una vez', async () => {
     seedApproval()
     let once = true
     injectFaults((table, op, p) => {
@@ -667,13 +713,39 @@ describe('#182 · una sola ejecución por aprobación', () => {
         return 'fail'
       }
     })
+    expect((await adminGrant()).status).toBe(200)
+    expect(tables.occupants).toHaveLength(1)
+  })
+
+  it('el reclamo falla siempre → 503 reintentable (no «ya resuelta»), sigue pending y nada se ejecutó', async () => {
+    seedApproval()
+    injectFaults((table, op, p) => (table === 'agent_approvals' && op === 'update' && p.status === 'granted' ? 'fail' : undefined))
     const first = await adminGrant()
     expect(first.status).toBe(503)
     expect((await first.json()).error.code).toBe('persist_error')
     expect(approval().status).toBe('pending')
     expect(tables.occupants).toHaveLength(0)
+    h.db = baseDb
     expect((await adminGrant()).status).toBe(200)
     expect(tables.occupants).toHaveLength(1)
+  })
+
+  it('timeout → relectura → el reclamo se confirma tarde: la misma llamada lo reconoce y ejecuta una vez', async () => {
+    seedApproval()
+    let stash: Row | null = null
+    let n = 0
+    injectFaults((table, op, p) => {
+      if (table !== 'agent_approvals' || op !== 'update' || p.status !== 'granted') return
+      n++
+      if (n === 1) {
+        stash = p // el primer UPDATE «sigue en curso»: no se aplica todavía
+        return 'fail'
+      }
+      if (n === 2 && stash) Object.assign(approval(), stash) // …y se confirma antes del reintento
+    })
+    expect((await adminGrant()).status).toBe(200)
+    expect(tables.occupants).toHaveLength(1)
+    expect(approval()).toMatchObject({ status: 'granted', result: { id: 'new-occupants' } })
   })
 
   it('reencolar confirmado con respuesta perdida → informa requeued (sigue pendiente)', async () => {

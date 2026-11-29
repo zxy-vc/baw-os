@@ -173,6 +173,7 @@ export function v1Write<TBody = Record<string, unknown>>(opts: {
       endpoint: opts.endpoint.includes(':')
         ? req.nextUrl.pathname.replace(/^\/api(?=\/v1\/)/, '')
         : opts.endpoint,
+      ...(opts.endpoint.includes(':') ? { legacyEndpoint: opts.endpoint } : {}),
       method,
     }
 

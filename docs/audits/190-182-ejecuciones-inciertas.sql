@@ -50,12 +50,21 @@ SELECT 'auditoria',
  WHERE a.status = 'granted'
    AND coalesce(a.result->>'execution', '') NOT IN ('in_progress', 'unknown')
    AND a.resolved_at < now() - interval '10 minutes'
+   -- La auditoría de la resolución: run de la misma org y agente, con el
+   -- approval_id y el action_type de la aprobación, y su acción 'ok' del mismo
+   -- tipo. Un run ajeno que solo mencione el approval_id no la oculta.
    AND NOT EXISTS (
          SELECT 1
            FROM public.agent_runs r
            JOIN public.agent_actions x ON x.run_id = r.id
-          WHERE r.input->>'approval_id' = a.id::text
-            AND r.status = 'succeeded')
+          WHERE r.org_id = a.org_id
+            AND r.agent_id = a.agent_id
+            AND r.input->>'approval_id' = a.id::text
+            AND r.input->>'action_type' = a.action_type
+            AND r.status = 'succeeded'
+            AND x.org_id = a.org_id
+            AND x.action_type = a.action_type
+            AND x.status = 'ok')
 UNION ALL
 SELECT 'idempotencia',
        k.idempotency_key,

@@ -66,6 +66,9 @@ export interface ApprovalGrantInput {
 
 type DB = ReturnType<typeof createServiceClient>
 
+/** Reintentos del reclamo condicional mientras la fila siga 'pending'. */
+const CLAIM_ATTEMPTS = 3
+
 async function readApproval(db: DB, approvalId: string, orgId: string | null) {
   let read = db
     .from('agent_approvals')
@@ -156,43 +159,53 @@ export async function executeApprovalGrant(input: ApprovalGrantInput): Promise<A
   }
 
   // 1. Reclamo atómico: solo un UPDATE concurrente encuentra la fila en 'pending'.
+  //    Si el UPDATE falla o no toca filas, releer decide: con NUESTRO claim
+  //    (se confirmó y se perdió la respuesta, o se confirmó tarde) seguimos; si
+  //    sigue 'pending' (no se aplicó, u otro grant la reencoló) se reintenta el
+  //    MISMO reclamo, acotado; con otro estado, ya la resolvió alguien más.
   const claim = crypto.randomUUID()
-  const { data: claimed, error: claimErr } = await db
-    .from('agent_approvals')
-    .update({
-      status: 'granted',
-      resolved_at: nowIso,
-      ...(input.resolvedBy !== undefined ? { resolved_by: input.resolvedBy } : {}),
-      ...(input.resolvedByDiscordUser !== undefined
-        ? { resolved_by_discord_user: input.resolvedByDiscordUser }
-        : {}),
-      ...(input.resolutionNote !== undefined ? { resolution_note: input.resolutionNote } : {}),
-      result: { execution: 'in_progress', claim, claimed_at: nowIso } as object,
-    })
-    .eq('id', approval.id)
-    .eq('org_id', approval.org_id)
-    .eq('status', 'pending')
-    .gt('expires_at', nowIso)
-    .select('id')
-    .maybeSingle()
-  if (claimErr || !claimed) {
-    // Sin fila o con error: el UPDATE pudo confirmarse y perderse la respuesta.
-    // Releer decide: si la fila trae NUESTRO claim, somos dueños y seguimos.
+  const claimPatch = {
+    status: 'granted',
+    resolved_at: nowIso,
+    ...(input.resolvedBy !== undefined ? { resolved_by: input.resolvedBy } : {}),
+    ...(input.resolvedByDiscordUser !== undefined ? { resolved_by_discord_user: input.resolvedByDiscordUser } : {}),
+    ...(input.resolutionNote !== undefined ? { resolution_note: input.resolutionNote } : {}),
+    result: { execution: 'in_progress', claim, claimed_at: nowIso } as object,
+  }
+  let owned = false
+  let lastErr: { message?: string } | null = null
+  for (let attempt = 0; attempt < CLAIM_ATTEMPTS && !owned; attempt++) {
+    const { data: claimed, error: claimErr } = await db
+      .from('agent_approvals')
+      .update(claimPatch)
+      .eq('id', approval.id)
+      .eq('org_id', approval.org_id)
+      .eq('status', 'pending')
+      .gt('expires_at', new Date().toISOString())
+      .select('id')
+      .maybeSingle()
+    if (claimed && !claimErr) {
+      owned = true
+      break
+    }
+    if (claimErr) lastErr = claimErr as { message?: string }
     const { data: now, error: rereadErr } = await db
       .from('agent_approvals')
-      .select('status, result')
+      .select('status, result, expires_at')
       .eq('id', approval.id)
       .maybeSingle()
     if (rereadErr) throw rereadErr
-    const row = now as { status?: string; result?: { claim?: string } | null } | null
-    const owned = row?.status === 'granted' && row.result?.claim === claim
-    if (!owned) {
-      // Sigue 'pending' tras un error: el reclamo no se aplicó y nada se ejecutó.
-      if (row?.status === 'pending' && claimErr) {
-        return { kind: 'persist_error', error: (claimErr as { message?: string }).message || 'claim failed' }
-      }
-      return { kind: 'not_pending', status: row?.status ?? 'unknown' }
+    const row = now as { status?: string; result?: { claim?: string } | null; expires_at?: string } | null
+    if (row?.status === 'granted' && row.result?.claim === claim) {
+      owned = true
+      break
     }
+    if (row?.status !== 'pending') return { kind: 'not_pending', status: row?.status ?? 'unknown' }
+    if (row.expires_at && new Date(row.expires_at).getTime() < Date.now()) return { kind: 'expired' }
+  }
+  if (!owned) {
+    // Sigue 'pending' tras los reintentos: nada se ejecutó; reintentable.
+    return { kind: 'persist_error', error: lastErr?.message || 'could not claim the approval' }
   }
 
   // 2. Solo el que reclamó ejecuta.

@@ -36,6 +36,19 @@ export interface IdempotencyContext {
   credentialId: string
   endpoint: string
   method: 'POST' | 'PATCH' | 'PUT' | 'DELETE'
+  /**
+   * Solo rutas con parámetros: la plantilla ('/v1/agents/:id/run') con la que
+   * se guardaban las filas antes de #198. Una fila así se reconoce como la
+   * misma operación solo si su respuesta guardada nombra el mismo destino.
+   */
+  legacyEndpoint?: string
+}
+
+/** ¿Una fila guardada con la plantilla vieja apunta al mismo destino concreto? */
+function legacyRowTargets(ctx: IdempotencyContext, row: { endpoint: string; response_body: unknown }): boolean {
+  if (!ctx.legacyEndpoint || row.endpoint !== ctx.legacyEndpoint) return false
+  const agentId = (row.response_body as { data?: { agent_id?: unknown } } | null)?.data?.agent_id
+  return typeof agentId === 'string' && agentId.length > 0 && ctx.endpoint.split('/').includes(agentId)
 }
 
 export interface IdempotencyHit {
@@ -99,11 +112,12 @@ export async function checkIdempotency(
   const bodyHash = await hashApiKey(rawBody) // SHA-256 helper reutilizado
   const supabase = createServiceClient()
 
+  // Un id por INVOCACIÓN (no por intento): si un INSERT anterior de esta misma
+  // llamada se confirma tarde, la fila que encontremos traerá NUESTRO id.
+  const reservationId = crypto.randomUUID()
+
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
     // 1. Intentar reservar (INSERT, no upsert: el UNIQUE decide quién gana).
-    //    El id lo generamos aquí: si se pierde la respuesta de un INSERT que sí
-    //    se confirmó, releer la fila y ver NUESTRO id basta para seguir.
-    const reservationId = crypto.randomUUID()
     const { data: inserted, error: insertErr } = await supabase
       .from('idempotency_keys')
       .insert(placeholder(ctx, key, bodyHash, reservationId))
@@ -145,6 +159,9 @@ export async function checkIdempotency(
       expires_at: string
     }
 
+    // Es nuestra (un INSERT previo de esta invocación se confirmó tarde).
+    if (row.id === reservationId) return { hit: false, key, bodyHash, reservationId }
+
     // 3. Vencida. Una reserva EN CURSO no se retoma nunca (su efecto es
     //    incierto). Una terminada se borra con compare-and-swap (misma fila,
     //    mismo vencimiento, mismo estado) y se vuelve a reservar con INSERT:
@@ -162,7 +179,8 @@ export async function checkIdempotency(
 
     // Misma clave en otro endpoint/método, o con otro body = conflict (no se
     // devuelve la respuesta de otra operación).
-    if (row.endpoint !== ctx.endpoint || row.method !== ctx.method) return { conflict: true }
+    const sameOp = (row.endpoint === ctx.endpoint || legacyRowTargets(ctx, row)) && row.method === ctx.method
+    if (!sameOp) return { conflict: true }
     if (row.request_hash !== bodyHash) return { conflict: true }
     // Otra llamada con esta clave sigue en curso.
     if (row.response_status === IDEMPOTENCY_IN_PROGRESS) return { inProgress: true }
