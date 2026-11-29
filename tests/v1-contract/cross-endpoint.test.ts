@@ -41,6 +41,7 @@ describe('Idempotency-Key', () => {
       const incidentsBefore = w.db.count('incidents')
       const first = await call(incidents.POST, { method: 'POST', path: '/incidents', key, body, idempotencyKey: 'misma-llave' })
       const tasksBefore = w.db.count('tasks')
+      const taskIdsBefore = w.db.rows('tasks').map((r) => r.id as string)
       const second = await call(tasks.POST, { method: 'POST', path: '/tasks', key, body, idempotencyKey: 'misma-llave' })
       const tasksCreated = w.db.count('tasks') - tasksBefore
       // reintentos de ambos: con llaves bien acotadas cada endpoint recupera SU respuesta
@@ -50,6 +51,7 @@ describe('Idempotency-Key', () => {
         first, second, replayFirst, replaySecond, tasksCreated,
         incidentsCreated: w.db.count('incidents') - incidentsBefore,
         tasksTotalCreated: w.db.count('tasks') - tasksBefore,
+        taskIdsBefore,
         taskRow: second.json.data?.id ? w.db.rows('tasks', { id: second.json.data.id })[0] : undefined,
       }
     },
@@ -58,21 +60,22 @@ describe('Idempotency-Key', () => {
       expect(second).toEqual(first) // replay de la incidencia
       expect(tasksCreated).toBe(0)
     },
-    // correcto: (a) la 2ª ejecuta SU acción (200 con una task real) y cada endpoint recupera su
-    // respuesta al reintentar sin ejecutar de nuevo; o (b) se rechaza con 409 SIN crear la task.
+    // correcto: (a) la 2ª ejecuta SU acción: 200 cuyo id es el de la task NUEVA (no una sembrada) y
+    // cada endpoint recupera su respuesta al reintentar sin ejecutar de nuevo; o (b) se rechaza con
+    // 409 SIN crear la task. En ambos casos la respuesta cacheada de la incidencia sigue intacta.
     (x) => {
       expect([200, 409]).toContain(x.second.status)
       expect(x.second.json).not.toEqual(x.first.json)
       expect(x.incidentsCreated).toBe(1)
+      expect(x.replayFirst).toEqual(x.first) // el conflicto no invalida la caché de la incidencia
       if (x.second.status === 409) {
         expect(x.tasksTotalCreated).toBe(0)
       } else {
         expect(x.tasksCreated).toBe(1)
-        expect(x.taskRow).toBeDefined()
-        expect(x.replayFirst).toEqual(x.first)
+        expect(x.taskIdsBefore).not.toContain(x.second.json.data.id) // no es una task sembrada
+        expect(x.taskRow).toMatchObject({ title: 'Revisar boiler', org_id: ORG_A, created_by: 'agent:alicia-ops' })
         expect(x.replaySecond).toEqual(x.second)
         expect(x.tasksTotalCreated).toBe(1) // los reintentos no ejecutan otra vez
-        expect(x.incidentsCreated).toBe(1)
       }
     }
   )

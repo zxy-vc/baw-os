@@ -297,18 +297,20 @@ export function snapshot(db: FakeDb): string {
 /**
  * Barrera: las primeras n llamadas esperan hasta que llegan las n; las siguientes pasan.
  * Si una corrección serializa las requests (la 2ª no puede llegar mientras la 1ª espera),
- * `fallbackMs` libera la barrera para no colgar el test: el escenario sigue siendo
+ * `fallbackMs` (contado desde la primera llegada, holgado para CI cargado) libera la barrera para no colgar el test: el escenario sigue siendo
  * determinista para el bug (ambas llegan de inmediato) y la espera solo ocurre con una corrección.
  */
-export function barrier(n: number, fallbackMs = 150): () => Promise<void> {
+export function barrier(n: number, fallbackMs = 1500): () => Promise<void> {
   let arrived = 0
   let release!: () => void
+  let timer: ReturnType<typeof setTimeout> | undefined
   const gate = new Promise<void>((r) => (release = r))
-  const timer = setTimeout(() => release(), fallbackMs)
   return () => {
     arrived++
+    // el plazo corre desde la PRIMERA llegada a la consulta (no desde que se crea la barrera)
+    if (arrived === 1) timer = setTimeout(() => release(), fallbackMs)
     if (arrived >= n) {
-      clearTimeout(timer)
+      if (timer) clearTimeout(timer)
       release()
     }
     return gate

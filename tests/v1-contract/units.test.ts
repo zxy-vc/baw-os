@@ -154,11 +154,12 @@ describe('POST /v1/units', () => {
     }
   )
 
-  // Guarda para la corrección de arriba: si el dispatcher copia building_id del payload SIN
-  // verificar la org (la FK real solo comprueba que el edificio exista), conceder una aprobación
-  // con el edificio de B crearía una unidad de A colgando de un edificio de B. Hoy no se crea
-  // nada (por el NOT NULL); tras la corrección debe seguir sin crearse.
-  it('conceder una aprobación unit.create con un building_id de OTRA org NO crea la unidad', async () => {
+  // GUARDA DE REGRESIÓN para la corrección de arriba (hoy pasa porque el insert sin building_id
+  // choca con el NOT NULL, no porque se valide la org). Si el dispatcher copia building_id del
+  // payload SIN verificar la org (la FK real solo comprueba que el edificio exista), conceder una
+  // aprobación con el edificio de B crearía una unidad de A colgando de un edificio de B y este
+  // test se pone rojo. Debe fallar el grant (dispatch_failed), no crear la unidad y dejarla pending.
+  it('conceder una aprobación unit.create con un building_id de OTRA org NO crea la unidad (guarda de regresión)', async () => {
     const w = await realSchemaWorld()
     const resolver = await resolverKey(w)
     w.db.tables.agent_approvals.push({
@@ -168,7 +169,9 @@ describe('POST /v1/units', () => {
     })
     const g = await call(grantRoute.POST, { method: 'POST', path: '/approvals/00000000-0000-4000-8000-000000000501/grant', key: resolver })
     expect(g.status).toBe(500)
+    expect(g.json.error.code).toBe('dispatch_failed')
     expect(w.db.rows('units', { number: 'NEW-9' })).toHaveLength(0)
+    expect(w.db.rows('agent_approvals', { id: '00000000-0000-4000-8000-000000000501' })[0].status).toBe('pending')
   })
 
   it('la aprobación encolada por la credencial A queda en la org A (no en B)', async () => {

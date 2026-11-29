@@ -180,15 +180,21 @@ describe('POST /v1/agents/:id/run', () => {
         w.db.tables.agent_policies.push({ org_id: ORG_A, agent_id: 'cobranza', autonomy_level: 0, per_action: {}, active: true })
         const key = await w.key(COBRANZA)
         const r = await post(key, 'cobranza', {})
-        return { r, calls: run.mock.calls.length }
+        return { r, calls: run.mock.calls.length, policyReadsFailed: w.db.failedReads.agent_policies ?? 0, runs: w.db.count('agent_runs') }
       },
-      ({ r, calls }) => {
+      ({ r, calls, policyReadsFailed }) => {
+        expect(policyReadsFailed).toBeGreaterThanOrEqual(1) // sí intentó leer la policy y falló
         expect(r.status).toBe(200)
         expect(calls).toBe(1)
       },
-      ({ r, calls }) => {
-        expect(r.status).toBeGreaterThanOrEqual(400) // 403/500/503: cualquier cosa menos ejecutar
+      // correcto: habiendo intentado leer la policy (falló), NO ejecuta: responde con un error
+      // de disponibilidad/deshabilitado (no 401 de auth ni 501 de registro) y el runner no corre.
+      ({ r, calls, policyReadsFailed, runs }) => {
+        expect(policyReadsFailed).toBeGreaterThanOrEqual(1)
+        expect([403, 500, 503]).toContain(r.status)
+        expect(r.json.success).toBe(false)
         expect(calls).toBe(0)
+        expect(runs).toBe(4) // ningún run nuevo (solo los sembrados)
       }
     )
 

@@ -14,7 +14,7 @@ import * as grantRoute from '@/app/api/v1/approvals/[id]/grant/route'
 import * as denyRoute from '@/app/api/v1/approvals/[id]/deny/route'
 import * as incidentsRoute from '@/app/api/v1/incidents/route'
 import * as messagesRoute from '@/app/api/v1/messages/route'
-import { barrier, call, ids, newWorld, ORG_A, ORG_B, AGENT } from './harness'
+import { barrier, call, ids, newWorld, resolverKey, type World, ORG_A, ORG_B, AGENT } from './harness'
 import { useWorld, describeRead, describeAuth, knownBug } from './contract'
 
 const ctx = useWorld()
@@ -73,19 +73,20 @@ describe('bodies y ids mal formados en grant/deny', () => {
     'grant con body array ejecuta la acción como si el body fuera válido',
     async () => {
       const w = ctx.w
-      const key = await w.key({ scopes: ['approvals:resolve'] })
+      const key = await resolverKey(w)
       const n = w.db.count('incidents')
       const r = await grant(key, ids.apprA1, undefined, { rawBody: '[]' })
-      return { status: r.status, executed: w.db.count('incidents') - n }
+      return { status: r.status, executed: w.db.count('incidents') - n, approval: appr(ids.apprA1).status }
     },
-    (x) => expect(x).toEqual({ status: 200, executed: 1 }),
-    (x) => expect(x).toEqual({ status: 400, executed: 0 })
+    (x) => expect(x).toEqual({ status: 200, executed: 1, approval: 'granted' }),
+    // correcto: se rechaza SIN consumir la aprobación (sigue pending y reintentable con un body válido)
+    (x) => expect(x).toEqual({ status: 400, executed: 0, approval: 'pending' })
   )
 
   knownBug(
     'deny con body array resuelve la aprobación como si el body fuera válido',
     async () => {
-      const key = await ctx.w.key({ scopes: ['approvals:resolve'] })
+      const key = await resolverKey(ctx.w)
       const r = await deny(key, ids.apprA1, undefined, { rawBody: '[]' })
       return { status: r.status, approval: appr(ids.apprA1).status }
     },
@@ -96,14 +97,14 @@ describe('bodies y ids mal formados en grant/deny', () => {
   // BUG: el id de la ruta se pasa tal cual a `.eq('id', …)` sobre una PK uuid: un id malformado
   // revienta en Postgres (22P02) y la API responde 500 query_error en vez de 404/400.
   // Fuente: approvals/[id]/route.ts:30, grant/route.ts:38, deny/route.ts:35.
-  for (const [name, call_] of [
-    ['GET /v1/approvals/:id', (k: string) => call(itemRoute.GET, { path: '/approvals/no-es-uuid', key: k })],
-    ['POST /v1/approvals/:id/grant', (k: string) => grant(k, 'no-es-uuid')],
-    ['POST /v1/approvals/:id/deny', (k: string) => deny(k, 'no-es-uuid')],
-  ] as [string, (k: string) => Promise<{ status: number; json: { error?: { code: string } } }>][]) {
+  for (const [name, mkKey, call_] of [
+    ['GET /v1/approvals/:id', (w: World) => w.key({ scopes: ['approvals:read'] }), (k: string) => call(itemRoute.GET, { path: '/approvals/no-es-uuid', key: k })],
+    ['POST /v1/approvals/:id/grant', (w: World) => resolverKey(w), (k: string) => grant(k, 'no-es-uuid')],
+    ['POST /v1/approvals/:id/deny', (w: World) => resolverKey(w), (k: string) => deny(k, 'no-es-uuid')],
+  ] as [string, (w: World) => Promise<string>, (k: string) => Promise<{ status: number; json: { error?: { code: string } } }>][]) {
     knownBug(
       `${name} con un id que no es uuid responde 500 query_error`,
-      async () => call_(await ctx.w.key({ scopes: ['approvals:read', 'approvals:resolve'] })),
+      async () => call_(await mkKey(ctx.w)),
       (r) => {
         expect(r.status).toBe(500)
         expect(r.json.error?.code).toBe('query_error')
@@ -166,7 +167,7 @@ describe('POST /v1/approvals/:id/grant', () => {
 
   it('conceder una aprobación sembrada ejecuta incident.create en la org A, guarda resultado y nota', async () => {
     const w = ctx.w
-    const key = await w.key({ scopes: ['approvals:resolve'] })
+    const key = await resolverKey(w)
     const n = w.db.count('incidents')
     const r = await grant(key, ids.apprA1, { resolution_note: 'sí, adelante' })
     expect(r.status).toBe(200)
@@ -176,14 +177,14 @@ describe('POST /v1/approvals/:id/grant', () => {
   })
 
   it('nota de resolución ausente se guarda como null', async () => {
-    const key = await ctx.w.key({ scopes: ['approvals:resolve'] })
+    const key = await resolverKey(ctx.w)
     await grant(key, ids.apprA1)
     expect(appr(ids.apprA1).resolution_note).toBeNull()
   })
 
   it('JSON inválido → 400 y no ejecuta', async () => {
     const w = ctx.w
-    const key = await w.key({ scopes: ['approvals:resolve'] })
+    const key = await resolverKey(w)
     const r = await grant(key, ids.apprA1, undefined, { rawBody: '{' })
     expect(r.status).toBe(400)
     expect(r.json.error.code).toBe('invalid_json')
@@ -192,13 +193,13 @@ describe('POST /v1/approvals/:id/grant', () => {
   })
 
   it('aprobación inexistente → 404', async () => {
-    const key = await ctx.w.key({ scopes: ['approvals:resolve'] })
+    const key = await resolverKey(ctx.w)
     expect((await grant(key, '99999999-9999-4999-8999-999999999999')).status).toBe(404)
   })
 
   it('una aprobación de OTRA org → 404, sin ejecutar y sin cambiar su estado', async () => {
     const w = ctx.w
-    const key = await w.key({ scopes: ['approvals:resolve'] })
+    const key = await resolverKey(w)
     const before = JSON.stringify(appr(ids.apprB1))
     const n = w.db.count('incidents')
     const r = await grant(key, ids.apprB1)
@@ -211,7 +212,7 @@ describe('POST /v1/approvals/:id/grant', () => {
   it.each(['granted', 'denied', 'expired', 'canceled'])('una aprobación en estado %s → 409 invalid_state, sin ejecutar', async (status) => {
     const w = ctx.w
     appr(ids.apprA1).status = status
-    const key = await w.key({ scopes: ['approvals:resolve'] })
+    const key = await resolverKey(w)
     const n = w.db.count('incidents')
     const r = await grant(key, ids.apprA1)
     expect(r.status).toBe(409)
@@ -223,7 +224,7 @@ describe('POST /v1/approvals/:id/grant', () => {
   it('una aprobación vencida → 410, se marca expired y NO se ejecuta', async () => {
     const w = ctx.w
     appr(ids.apprA1).expires_at = '2020-01-01T00:00:00.000Z'
-    const key = await w.key({ scopes: ['approvals:resolve'] })
+    const key = await resolverKey(w)
     const n = w.db.count('incidents')
     const r = await grant(key, ids.apprA1)
     expect(r.status).toBe(410)
@@ -236,7 +237,7 @@ describe('POST /v1/approvals/:id/grant', () => {
   it('un action_type sin dispatcher → 500 dispatch_failed; la aprobación sigue pending con el error guardado', async () => {
     const w = ctx.w
     appr(ids.apprA1).action_type = 'cfdi.emit' // ejecutor aún no implementado (Fase 5)
-    const key = await w.key({ scopes: ['approvals:resolve'] })
+    const key = await resolverKey(w)
     const r = await grant(key, ids.apprA1)
     expect(r.status).toBe(500)
     expect(r.json.error.code).toBe('dispatch_failed')
@@ -249,7 +250,7 @@ describe('POST /v1/approvals/:id/grant', () => {
 
   it('los irreversibles (payment.charge, cfdi.emit, contract.sign…) no ejecutan nada externo al conceder', async () => {
     const w = ctx.w
-    const key = await w.key({ scopes: ['approvals:resolve'] })
+    const key = await resolverKey(w)
     for (const [i, action] of Array.from(['payment.charge', 'payment.refund', 'cfdi.emit', 'contract.sign', 'contract.terminate'].entries())) {
       w.db.tables.agent_approvals.push({
         id: `00000000-0000-4000-8000-00000000031${i}`, org_id: ORG_A, agent_id: AGENT, action_type: action, payload: {}, status: 'pending',
@@ -265,7 +266,7 @@ describe('POST /v1/approvals/:id/grant', () => {
   it('aprobar un message.send_to_tenant encolado por /v1/messages devuelve el mensaje en cola, sin entregarlo', async () => {
     const w = ctx.w
     const writer = await w.key({ scopes: ['messages:send'] })
-    const resolver = await w.key({ scopes: ['approvals:resolve'] })
+    const resolver = await resolverKey(w)
     const p = await call(messagesRoute.POST, {
       method: 'POST', path: '/messages', key: writer,
       body: { channel: 'whatsapp', to: '+52555', body: 'hola', audience: 'tenant' },
@@ -283,7 +284,7 @@ describe('POST /v1/approvals/:id/grant', () => {
     'grant con body JSON null ejecuta la acción, lanza TypeError y deja la aprobación pending',
     async () => {
       const w = ctx.w
-      const key = await w.key({ scopes: ['approvals:resolve'] })
+      const key = await resolverKey(w)
       const n = w.db.count('incidents')
       const r = await grant(key, ids.apprA1, undefined, { rawBody: 'null' }).catch(() => ({ status: 0 }))
       return { status: r.status, executed: w.db.count('incidents') - n, approval: w.db.rows('agent_approvals', { id: ids.apprA1 })[0].status }
@@ -299,7 +300,7 @@ describe('POST /v1/approvals/:id/grant', () => {
     'grant: si falla la persistencia de la resolución, responde 200 con la acción ejecutada y la aprobación pending',
     async () => {
       const w = await newWorld({}, { failWrites: new Set(['agent_approvals']) })
-      const key = await w.key({ scopes: ['approvals:resolve'] })
+      const key = await resolverKey(w)
       const n = w.db.count('incidents')
       const r = await grant(key, ids.apprA1)
       return { status: r.status, executed: w.db.count('incidents') - n, approval: w.db.rows('agent_approvals', { id: ids.apprA1 })[0].status }
@@ -323,18 +324,34 @@ describe('POST /v1/approvals/:id/grant', () => {
     async () => {
       const gate = barrier(2) // ambos grants leen la aprobación (aún pending) antes de que alguno la actualice
       const w = await newWorld({}, { beforeExec: (t, op) => (t === 'agent_approvals' && op === 'select' ? gate() : undefined) })
-      const key = await w.key({ scopes: ['approvals:resolve'] })
-      const n = w.db.count('incidents')
-      const [a, b] = await Promise.all([grant(key, ids.apprA1), grant(key, ids.apprA1)])
-      return { statuses: [a.status, b.status].sort(), executed: w.db.count('incidents') - n, approval: w.db.rows('agent_approvals', { id: ids.apprA1 })[0].status }
+      const key = await resolverKey(w)
+      const before = new Set(w.db.rows('incidents').map((r) => r.id))
+      const res = await Promise.all([grant(key, ids.apprA1), grant(key, ids.apprA1)])
+      const created = w.db.rows('incidents').filter((r) => !before.has(r.id)).map((r) => r.id)
+      const approval = w.db.rows('agent_approvals', { id: ids.apprA1 })[0]
+      return {
+        statuses: res.map((r) => r.status),
+        resultIds: res.map((r) => (r.status === 200 ? r.json.data.result.id : null)),
+        created,
+        approvalStatus: approval.status,
+        approvalResult: approval.result as { id?: string } | null,
+      }
     },
-    (x) => expect(x).toEqual({ statuses: [200, 200], executed: 2, approval: 'granted' }),
-    // correcto: una gana (200) y ejecuta; la otra no ejecuta (409 invalid_state / conflicto)
     (x) => {
-      expect(x.executed).toBe(1)
-      expect(x.approval).toBe('granted')
-      expect(x.statuses.filter((st) => st === 200)).toHaveLength(1)
-      expect(x.statuses.filter((st) => st !== 200).every((st) => st === 409)).toBe(true)
+      expect(x.statuses).toEqual([200, 200])
+      expect(x.created).toHaveLength(2)
+      expect([...x.resultIds].sort()).toEqual([...x.created].sort()) // cada 200 ejecutó la suya
+    },
+    // correcto: exactamente un 200, que corresponde a la ÚNICA incidencia creada y al resultado
+    // persistido; el otro es un 409 y no ejecuta
+    (x) => {
+      const winners = x.statuses.map((st, i) => (st === 200 ? i : -1)).filter((i) => i >= 0)
+      expect(winners).toHaveLength(1)
+      expect(x.created).toHaveLength(1)
+      expect(x.resultIds[winners[0]]).toBe(x.created[0])
+      expect(x.approvalStatus).toBe('granted')
+      expect(x.approvalResult?.id).toBe(x.created[0])
+      expect(x.statuses.filter((st) => st !== 200)).toEqual([409])
     }
   )
 
@@ -345,7 +362,7 @@ describe('POST /v1/approvals/:id/grant', () => {
     async () => {
       const gate = barrier(2)
       const w = await newWorld({}, { beforeExec: (t, op) => (t === 'agent_approvals' && op === 'select' ? gate() : undefined) })
-      const key = await w.key({ scopes: ['approvals:resolve'] })
+      const key = await resolverKey(w)
       const n = w.db.count('incidents')
       const [g, d] = await Promise.all([grant(key, ids.apprA1), deny(key, ids.apprA1)])
       return { grant: g.status, deny: d.status, executed: w.db.count('incidents') - n, approval: w.db.rows('agent_approvals', { id: ids.apprA1 })[0].status }
@@ -369,7 +386,7 @@ describe('POST /v1/approvals/:id/deny', () => {
 
   it('deniega: status denied, resolved_at y nota; NO ejecuta ni audita acciones', async () => {
     const w = ctx.w
-    const key = await w.key({ scopes: ['approvals:resolve'] })
+    const key = await resolverKey(w)
     const n = w.db.count('incidents')
     const r = await deny(key, ids.apprA1, { resolution_note: 'no procede' })
     expect(r.status).toBe(200)
@@ -386,7 +403,7 @@ describe('POST /v1/approvals/:id/deny', () => {
   knownBug(
     'deny con body JSON null lanza TypeError',
     async () => {
-      const key = await ctx.w.key({ scopes: ['approvals:resolve'] })
+      const key = await resolverKey(ctx.w)
       return (await deny(key, ids.apprA1, undefined, { rawBody: 'null' }).catch(() => ({ status: 0 }))).status // 0 = la ruta lanzó
     },
     (status) => expect(status).toBe(0),
@@ -399,7 +416,7 @@ describe('POST /v1/approvals/:id/deny', () => {
     'deny: si falla la persistencia, responde 200 "denied" con la aprobación aún pending',
     async () => {
       const w = await newWorld({}, { failWrites: new Set(['agent_approvals']) })
-      const key = await w.key({ scopes: ['approvals:resolve'] })
+      const key = await resolverKey(w)
       const r = await deny(key, ids.apprA1)
       return { status: r.status, approval: w.db.rows('agent_approvals', { id: ids.apprA1 })[0].status }
     },
@@ -409,7 +426,7 @@ describe('POST /v1/approvals/:id/deny', () => {
 
   it('JSON inválido → 400, aprobación inexistente → 404, sin cambios', async () => {
     const w = ctx.w
-    const key = await w.key({ scopes: ['approvals:resolve'] })
+    const key = await resolverKey(w)
     expect((await deny(key, ids.apprA1, undefined, { rawBody: '{' })).status).toBe(400)
     expect((await deny(key, '99999999-9999-4999-8999-999999999999')).status).toBe(404)
     expect(appr(ids.apprA1).status).toBe('pending')
@@ -418,7 +435,7 @@ describe('POST /v1/approvals/:id/deny', () => {
 
   it('una aprobación de OTRA org → 404 y sigue pendiente', async () => {
     const w = ctx.w
-    const key = await w.key({ scopes: ['approvals:resolve'] })
+    const key = await resolverKey(w)
     const r = await deny(key, ids.apprB1)
     expect(r.status).toBe(404)
     expect(appr(ids.apprB1).status).toBe('pending')
@@ -428,7 +445,7 @@ describe('POST /v1/approvals/:id/deny', () => {
   it.each(['granted', 'denied', 'expired', 'canceled'])('una aprobación en estado %s → 409 y no cambia', async (status) => {
     const w = ctx.w
     appr(ids.apprA1).status = status
-    const key = await w.key({ scopes: ['approvals:resolve'] })
+    const key = await resolverKey(w)
     const r = await deny(key, ids.apprA1)
     expect(r.status).toBe(409)
     expect(r.json.error.code).toBe('invalid_state')
@@ -437,7 +454,7 @@ describe('POST /v1/approvals/:id/deny', () => {
   })
 
   it('denegar dos veces: la segunda llamada → 409', async () => {
-    const key = await ctx.w.key({ scopes: ['approvals:resolve'] })
+    const key = await resolverKey(ctx.w)
     expect((await deny(key, ids.apprA1)).status).toBe(200)
     expect((await deny(key, ids.apprA1)).status).toBe(409)
   })

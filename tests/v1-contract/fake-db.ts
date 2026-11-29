@@ -210,12 +210,15 @@ export interface FakeDb {
   writesTo: (...tables: string[]) => WriteLog[]
   count: (table: string, where?: Row) => number
   rows: (table: string, where?: Row) => Row[]
+  /** Cuántas lecturas fallaron por `failReads`, por tabla (prueba que el código SÍ intentó leer). */
+  failedReads: Record<string, number>
 }
 
 export function makeFakeDb(tables: Tables, opts: FakeDbOptions = {}): FakeDb {
   const strict = opts.strictColumns !== false
   const schema = strict ? loadSchema() : new Map<string, Set<string>>()
   const writes: WriteLog[] = []
+  const failedReads: Record<string, number> = {}
   let seq = 0
 
   const nextId = () => {
@@ -277,6 +280,7 @@ export function makeFakeDb(tables: Tables, opts: FakeDbOptions = {}): FakeDb {
       }
 
       if (st.op === 'select' && opts.failReads?.has(table)) {
+        failedReads[table] = (failedReads[table] ?? 0) + 1
         return { data: null, error: { code: 'XX000', message: `read of ${table} failed` } }
       }
 
@@ -412,7 +416,10 @@ export function makeFakeDb(tables: Tables, opts: FakeDbOptions = {}): FakeDb {
         st.filters.push((r) => subs.some((f) => f(r)))
         return b
       },
-      in: (c: string, vs: unknown[]) => addFilter(c, (r) => vs.includes(r[c])),
+      in: (c: string, vs: unknown[]) => {
+        for (const v of vs) st.eqs.push({ col: c, val: v })
+        return addFilter(c, (r) => vs.includes(r[c]))
+      },
       is: (c: string, v: unknown) => addFilter(c, (r) => (r[c] ?? null) === v),
       lt: (c: string, v: unknown) => addFilter(c, (r) => r[c] != null && cmp(r[c], v) < 0),
       lte: (c: string, v: unknown) => addFilter(c, (r) => r[c] != null && cmp(r[c], v) <= 0),
@@ -471,6 +478,7 @@ export function makeFakeDb(tables: Tables, opts: FakeDbOptions = {}): FakeDb {
     rpc: async () => ({ data: null, error: null }),
     tables,
     writes,
+    failedReads,
     writesTo: (...ts) => writes.filter((w) => w.table !== 'agent_credentials' && (ts.length === 0 || ts.includes(w.table))),
     count: (table, where) => (tables[table] ?? []).filter((r) => matches(r, where)).length,
     rows: (table, where) => (tables[table] ?? []).filter((r) => matches(r, where)),

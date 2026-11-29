@@ -570,8 +570,10 @@ export function describeWrite(ctx: Ctx, cfg: WriteCfg) {
       const bodyB = (cfg.bodyB ?? cfg.body)()
       const a1 = await post(keyA, bodyA, { idempotencyKey: 'pend-compartida' })
       const b1 = await post(keyB, bodyB, { idempotencyKey: 'pend-compartida' })
+      const approvalsBeforeReplay = n('agent_approvals')
       const a2 = await post(keyA, bodyA, { idempotencyKey: 'pend-compartida' })
       const b2 = await post(keyB, bodyB, { idempotencyKey: 'pend-compartida' })
+      expect(n('agent_approvals')).toBe(approvalsBeforeReplay) // los replays no encolan nada
 
       expect([a1.status, b1.status]).toEqual([202, 202])
       expect(b1.json.data.approval_id).not.toBe(a1.json.data.approval_id)

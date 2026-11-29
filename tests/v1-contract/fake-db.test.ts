@@ -168,4 +168,18 @@ describe('doble de Supabase', () => {
     await p
     expect(done).toBe(true)
   })
+
+  it('uuidCols: eq e in con un valor que no es uuid → 22P02 (como Postgres), no "sin filas"', async () => {
+    const db = mk({ t: [{ id: '00000000-0000-4000-8000-000000000001' }] }, { uuidCols: { t: ['id'] } })
+    expect((await q(db, 't').select('id').eq('id', 'no-es-uuid')).error).toMatchObject({ code: '22P02' })
+    expect((await q(db, 't').select('id').in('id', ['00000000-0000-4000-8000-000000000001', 'x'])).error).toMatchObject({ code: '22P02' })
+    expect((await q(db, 't').select('id').eq('id', '00000000-0000-4000-8000-000000000001')).data).toHaveLength(1)
+  })
+
+  it('failedReads cuenta los intentos de lectura fallidos por tabla', async () => {
+    const db = mk({ a: [] }, { failReads: new Set(['a']) })
+    await q(db, 'a').select('id')
+    await q(db, 'a').select('id')
+    expect(db.failedReads).toEqual({ a: 2 })
+  })
 })
