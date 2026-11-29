@@ -94,6 +94,18 @@ export default function ChatPanel({ dark = false, onClose }: { dark?: boolean; o
     return () => clearInterval(t)
   }, [selectedId, loadThread])
 
+  // Al abrir un hilo refrescamos la disponibilidad del agente; si el hilo está en
+  // solo-lectura (agente sin conector de chat) la revisamos cada 15s por si
+  // renuevan la credencial con el panel abierto.
+  const unavailableOpen = conversations.find((cv) => cv.id === selectedId)?.agent_chateable === false
+  useEffect(() => {
+    if (!selectedId) return
+    loadConversations()
+    if (!unavailableOpen) return
+    const t = setInterval(loadConversations, 15000)
+    return () => clearInterval(t)
+  }, [selectedId, unavailableOpen, loadConversations])
+
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' })
   }, [messages])
