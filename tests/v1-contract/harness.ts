@@ -87,7 +87,7 @@ export function seedTables(): Tables {
     ],
     agent_actions: [],
     agent_approvals: [
-      { id: ids.apprA1, org_id: ORG_A, agent_id: AGENT, credential_id: null, action_type: 'incident.create', resource_type: 'incident', resource_id: null, payload: { title: 'Fuga' }, reason: null, status: 'pending', requested_at: ts(1), expires_at: '2099-01-01T00:00:00.000Z', resolved_at: null, resolved_by: null, resolution_note: null, result: null },
+      { id: ids.apprA1, org_id: ORG_A, agent_id: AGENT, credential_id: null, action_type: 'incident.create', resource_type: 'incident', resource_id: null, payload: { title: 'Fuga', priority: 'medium' }, reason: null, status: 'pending', requested_at: ts(1), expires_at: '2099-01-01T00:00:00.000Z', resolved_at: null, resolved_by: null, resolution_note: null, result: null },
       { id: ids.apprA2, org_id: ORG_A, agent_id: AGENT, credential_id: null, action_type: 'task.create', resource_type: 'task', resource_id: null, payload: { title: 'Llamar' }, reason: null, status: 'granted', requested_at: ts(2), expires_at: '2099-01-01T00:00:00.000Z', resolved_at: ts(2), resolved_by: null, resolution_note: null, result: null },
       { id: ids.apprA3, org_id: ORG_A, agent_id: OTHER_AGENT, credential_id: null, action_type: 'unit.create', resource_type: 'unit', resource_id: null, payload: { number: '999' }, reason: null, status: 'pending', requested_at: ts(3), expires_at: '2099-01-01T00:00:00.000Z', resolved_at: null, resolved_by: null, resolution_note: null, result: null },
       { id: ids.apprB1, org_id: ORG_B, agent_id: AGENT, credential_id: null, action_type: 'incident.create', resource_type: 'incident', resource_id: null, payload: { title: 'SECRETO-B' }, reason: null, status: 'pending', requested_at: ts(4), expires_at: '2099-01-01T00:00:00.000Z', resolved_at: null, resolved_by: null, resolution_note: null, result: null },
@@ -127,7 +127,7 @@ export function seedTables(): Tables {
     incidents: [
       { id: ids.incidentA1, org_id: ORG_A, unit_id: ids.unitA1, reported_by: null, title: 'Fuga', description: null, status: 'open', priority: 'urgent', assigned_to: null, assigned_phone: null, estimated_cost: null, actual_cost: null, created_at: ts(1), updated_at: ts(1) },
       { id: ids.incidentA2, org_id: ORG_A, unit_id: ids.unitA2, reported_by: null, title: 'Foco', description: null, status: 'resolved', priority: 'low', assigned_to: null, assigned_phone: null, estimated_cost: null, actual_cost: null, created_at: ts(2), updated_at: ts(2) },
-      { id: ids.incidentA3, org_id: ORG_A, unit_id: ids.unitA1, reported_by: null, title: 'Cerradura', description: null, status: 'open', priority: 'normal', assigned_to: null, assigned_phone: null, estimated_cost: null, actual_cost: null, created_at: ts(3), updated_at: ts(3) },
+      { id: ids.incidentA3, org_id: ORG_A, unit_id: ids.unitA1, reported_by: null, title: 'Cerradura', description: null, status: 'open', priority: 'medium', assigned_to: null, assigned_phone: null, estimated_cost: null, actual_cost: null, created_at: ts(3), updated_at: ts(3) },
       { id: ids.incidentB1, org_id: ORG_B, unit_id: ids.unitB1, reported_by: null, title: 'SECRETO-B', description: null, status: 'open', priority: 'urgent', assigned_to: null, assigned_phone: null, estimated_cost: null, actual_cost: null, created_at: ts(4), updated_at: ts(4) },
     ],
     tasks: [
@@ -154,6 +154,15 @@ export const DEFAULT_DB_OPTIONS: FakeDbOptions = {
   // deliberadamente permisivo para que el resto del contrato de units sea ejercitable, y el
   // bug se prueba aparte con notNull/unique reales (ver units.test.ts).
   unique: { units: [['org_id', 'number']], idempotency_keys: [['org_id', 'agent_id', 'idempotency_key']] },
+  // Valores válidos según las migraciones: incidents (enums incident_status / incident_priority,
+  // 20260328010000) y tasks (CHECK, 20260403050000).
+  enums: {
+    incidents: {
+      status: ['open', 'in_progress', 'waiting_parts', 'resolved', 'cancelled'],
+      priority: ['low', 'medium', 'high', 'urgent'],
+    },
+    tasks: { status: ['pending', 'in_progress', 'done'], priority: ['urgent', 'normal', 'low'] },
+  },
   defaults: {
     agent_approvals: () => ({
       status: 'pending',

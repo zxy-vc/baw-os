@@ -26,6 +26,24 @@ export function useWorld(): Ctx {
   return ctx
 }
 
+/**
+ * Bug conocido, en DOS tests para que un `it.fails` no pueda quedar verde por un error del arnés:
+ *  1. «BUG CONOCIDO (hoy)»: fija el SÍNTOMA exacto actual (passing). Si el bug se arregla, o si
+ *     el arnés/la API cambia de forma, este test se pone rojo.
+ *  2. «BUG … (correcto)»: afirma el comportamiento correcto con `it.fails`. Al corregir el bug,
+ *     vitest avisa «Expect test to fail»: borrar el test 1 y quitar `.fails` del 2.
+ * `run` se ejecuta en un mundo nuevo en cada test; no hace aserciones.
+ */
+export function knownBug<T>(
+  name: string,
+  run: () => Promise<T>,
+  symptom: (r: T) => void,
+  correct: (r: T) => void
+) {
+  it(`BUG CONOCIDO (hoy): ${name}`, async () => symptom(await run()))
+  it.fails(`BUG: ${name} (comportamiento correcto)`, async () => correct(await run()))
+}
+
 const WRITE_TABLES_NOTHING = (w: World) => expect(w.db.writesTo()).toEqual([])
 
 function credOf(w: World, key: string): Row {
@@ -146,7 +164,8 @@ export interface ReadCfg {
   /** Texto que solo aparece en datos de la org B (no debe filtrarse jamás). */
   secretB: string
   /** Filtros por query string → ids esperados (de la org A). */
-  filters?: { name: string; query: Record<string, string>; ids: string[] }[]
+  /** `idsB`: lo que debe devolver el MISMO filtro con la credencial de la org B (exacto, puede ser []). */
+  filters?: { name: string; query: Record<string, string>; ids: string[]; idsB: string[] }[]
 }
 
 export function describeRead(ctx: Ctx, cfg: ReadCfg) {
@@ -229,9 +248,7 @@ export function describeRead(ctx: Ctx, cfg: ReadCfg) {
         const key = await ctx.w.key({ org: ORG_B, scopes: [cfg.scope] })
         const r = await get(key, { ...f.query, limit: 200 })
         expect(r.status).toBe(200)
-        const got = r.json.data.map((x: Row) => x.id as string)
-        for (const id of got) expect(cfg.idsB).toContain(id)
-        for (const id of f.ids) expect(got).not.toContain(id)
+        expect(r.json.data.map((x: Row) => x.id)).toEqual(f.idsB)
       })
     }
   })
@@ -445,7 +462,12 @@ export function describeWrite(ctx: Ctx, cfg: WriteCfg) {
       WRITE_TABLES_NOTHING(w)
     })
 
-    for (const bad of cfg.invalidBodies) {
+    // Bodies que ningún endpoint de escritura v1 debe aceptar, además de los propios del endpoint.
+    const standardBad = [
+      { name: 'body JSON null', body: null },
+      { name: 'body array', body: [] },
+    ]
+    for (const bad of [...cfg.invalidBodies, ...standardBad]) {
       it(`${bad.name} → 400 invalid_body, sin aprobación ni ejecución (aunque la acción sea AUTO)`, async () => {
         const w = ctx.w
         const key = await w.key({ scopes: [cfg.scope] })

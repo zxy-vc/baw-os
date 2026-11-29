@@ -19,7 +19,7 @@ describe('GET /v1/occupants', () => {
     idsB: [ids.occB1],
     shape: ['id', 'org_id', 'name', 'phone', 'email', 'type', 'notes', 'rfc', 'requiere_factura', 'created_at'],
     secretB: 'SECRETO-B',
-    filters: [{ name: 'type=str', query: { type: 'str' }, ids: [ids.occA2] }],
+    filters: [{ name: 'type=str', query: { type: 'str' }, ids: [ids.occA2], idsB: [] }],
   })
 
   it('el RFC de un inquilino de la org B no se filtra a la org A', async () => {

@@ -8,7 +8,7 @@ vi.mock('@/lib/payment-receipt', async () => ({ sendPaymentReceipt: (await impor
 
 import * as route from '@/app/api/v1/payments/route'
 import { call, ids, ORG_A, ORG_B, receiptSpy } from './harness'
-import { useWorld, describeRead, describeWrite, describeForeignRefs } from './contract'
+import { useWorld, describeRead, describeWrite, describeForeignRefs, knownBug } from './contract'
 
 const ctx = useWorld()
 const MISSING = '99999999-9999-4999-8999-999999999999'
@@ -25,10 +25,10 @@ describe('GET /v1/payments', () => {
     shape: ['id', 'org_id', 'contract_id', 'amount', 'amount_paid', 'late_fee_amount', 'due_date', 'paid_date', 'status', 'method', 'reference', 'notes', 'created_at'],
     secretB: 'SECRETO-B',
     filters: [
-      { name: 'status=paid', query: { status: 'paid' }, ids: [ids.paymentA1] },
-      { name: 'contract_id', query: { contract_id: ids.contractA1 }, ids: [ids.paymentA2, ids.paymentA1] },
-      { name: 'due_from (inclusivo)', query: { due_from: '2026-04-05' }, ids: [ids.paymentA3, ids.paymentA2] },
-      { name: 'due_to (inclusivo)', query: { due_to: '2026-04-05' }, ids: [ids.paymentA2, ids.paymentA1] },
+      { name: 'status=paid', query: { status: 'paid' }, ids: [ids.paymentA1], idsB: [ids.paymentB1] },
+      { name: 'contract_id', query: { contract_id: ids.contractA1 }, ids: [ids.paymentA2, ids.paymentA1], idsB: [] },
+      { name: 'due_from (inclusivo)', query: { due_from: '2026-04-05' }, ids: [ids.paymentA3, ids.paymentA2], idsB: [] },
+      { name: 'due_to (inclusivo)', query: { due_to: '2026-04-05' }, ids: [ids.paymentA2, ids.paymentA1], idsB: [ids.paymentB1] },
     ],
   })
 
@@ -38,28 +38,38 @@ describe('GET /v1/payments', () => {
     expect(r.json.data).toEqual([])
   })
 
-  // BUG (ver descripción del PR): el orden es due_date DESC pero el cursor filtra por
-  // created_at < último.created_at. Con pagos cuyo due_date y created_at no coinciden en
-  // orden (p. ej. un pago retroactivo cargado después), la paginación omite filas.
+  // BUG: el orden es due_date DESC pero el cursor filtra por created_at < último.created_at.
+  // Con pagos cuyo due_date y created_at no coinciden en orden (p. ej. un pago retroactivo
+  // cargado después), la paginación omite filas.
   // Fuente: src/app/api/v1/payments/route.ts:24 (order due_date) y :32 (cursor created_at).
-  it.fails('BUG: paginar con cursor no omite pagos cuando due_date y created_at van en orden distinto', async () => {
-    const w = ctx.w
-    // A1 vence primero pero se creó al final; A3 vence al final pero se creó primero.
-    w.db.rows('payments', { id: ids.paymentA1 })[0].created_at = '2026-06-03T00:00:00.000Z'
-    w.db.rows('payments', { id: ids.paymentA2 })[0].created_at = '2026-06-02T00:00:00.000Z'
-    w.db.rows('payments', { id: ids.paymentA3 })[0].created_at = '2026-06-01T00:00:00.000Z'
-    const key = await w.key({ scopes: ['payments:read'] })
-    const seen: string[] = []
-    let cursor: string | null = null
-    let pages = 0
-    do {
-      const r = await call(route.GET, { path: '/payments', key, query: { limit: 1, ...(cursor ? { cursor } : {}) } })
-      seen.push(...r.json.data.map((x: { id: string }) => x.id))
-      cursor = r.json.pagination.next_cursor
-      pages++
-    } while (cursor && pages < 10)
-    expect([...seen].sort()).toEqual([ids.paymentA1, ids.paymentA2, ids.paymentA3].sort())
-  })
+  knownBug(
+    'payments: paginar con cursor omite pagos cuando due_date y created_at van en orden distinto',
+    async () => {
+      const w = ctx.w
+      // A1 vence primero pero se creó al final; A3 vence al final pero se creó primero.
+      w.db.rows('payments', { id: ids.paymentA1 })[0].created_at = '2026-06-03T00:00:00.000Z'
+      w.db.rows('payments', { id: ids.paymentA2 })[0].created_at = '2026-06-02T00:00:00.000Z'
+      w.db.rows('payments', { id: ids.paymentA3 })[0].created_at = '2026-06-01T00:00:00.000Z'
+      const key = await w.key({ scopes: ['payments:read'] })
+      const seen: string[] = []
+      const statuses: number[] = []
+      let cursor: string | null = null
+      let pages = 0
+      do {
+        const r = await call(route.GET, { path: '/payments', key, query: { limit: 1, ...(cursor ? { cursor } : {}) } })
+        statuses.push(r.status)
+        seen.push(...r.json.data.map((x: { id: string }) => x.id))
+        cursor = r.json.pagination.next_cursor
+        pages++
+      } while (cursor && pages < 10)
+      return { seen, statuses }
+    },
+    ({ seen, statuses }) => {
+      expect(statuses).toEqual([200, 200]) // la 2ª página responde bien… pero vacía
+      expect(seen).toEqual([ids.paymentA3]) // …y A2 y A1 se perdieron
+    },
+    ({ seen }) => expect(seen).toEqual([ids.paymentA3, ids.paymentA2, ids.paymentA1]) // orden due_date desc, sin omitir
+  )
 })
 
 describe('POST /v1/payments', () => {

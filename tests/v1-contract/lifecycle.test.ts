@@ -9,7 +9,7 @@ vi.mock('@/lib/supabase', async () => (await import('./harness')).supabaseMock)
 import * as route from '@/app/api/v1/lifecycle/route'
 import * as grantRoute from '@/app/api/v1/approvals/[id]/grant/route'
 import { call, ids, ORG_A, ORG_B, AGENT } from './harness'
-import { useWorld, describeAuth } from './contract'
+import { useWorld, describeAuth, knownBug } from './contract'
 
 const ctx = useWorld()
 const post = (key: string | undefined, body: unknown, extra: Record<string, unknown> = {}) =>
@@ -92,20 +92,31 @@ describe('POST /v1/lifecycle', () => {
       expect(r.json.error.code).toBe('invalid_json')
     })
 
-    // BUG (ver descripción del PR): validate usa `b.entity in ENTITY_TABLE` (cadena de
-    // prototipos): 'constructor', 'toString', '__proto__'… pasan la validación y se
-    // encolan como aprobación; al concederla, el dispatcher hace from(<función>).
+    // BUG: validate usa `b.entity in ENTITY_TABLE` (cadena de prototipos): 'constructor',
+    // 'toString', '__proto__'… pasan la validación y se encolan como aprobación; al concederla,
+    // el dispatcher hace from(<función>). Mismo patrón que org-refs.ts resolvió con hasOwnProperty.
     // Fuente: src/app/api/v1/lifecycle/route.ts:26 (y dispatcher.ts:264, case 'lifecycle.archive').
-    // Mismo patrón que org-refs.ts resolvió con hasOwnProperty.
-    it.fails('BUG: entity del prototipo ("constructor") se rechaza con 400', async () => {
-      const w = ctx.w
-      const key = await w.key({ scopes: ['lifecycle:archive'] })
-      for (const entity of ['constructor', 'toString', 'hasOwnProperty']) {
-        const r = await post(key, { entity, id: ids.unitA1 })
-        expect(r.status, entity).toBe(400)
+    knownBug(
+      'entity del prototipo ("constructor", "toString") pasa la validación y se encola',
+      async () => {
+        const w = ctx.w
+        const key = await w.key({ scopes: ['lifecycle:archive'] })
+        const approvals = w.db.count('agent_approvals')
+        const statuses: number[] = []
+        for (const entity of ['constructor', 'toString', 'hasOwnProperty']) {
+          statuses.push((await post(key, { entity, id: ids.unitA1 })).status)
+        }
+        return { statuses, queued: w.db.count('agent_approvals') - approvals }
+      },
+      ({ statuses, queued }) => {
+        expect(statuses).toEqual([202, 202, 202])
+        expect(queued).toBe(3)
+      },
+      ({ statuses, queued }) => {
+        expect(statuses).toEqual([400, 400, 400])
+        expect(queued).toBe(0)
       }
-      expect(w.db.count('agent_approvals')).toBe(4) // solo las sembradas
-    })
+    )
   })
 
   describe('aprobar → archivar', () => {
@@ -189,17 +200,25 @@ describe('POST /v1/lifecycle', () => {
     // .eq('building_id', id) SIN org_id. Si una unidad de otra org quedó ligada a un edificio
     // (los ids se enlazan sin FK compuesta con org), el archivado de A la archiva también.
     // Fuente: src/lib/lifecycle.ts:134 (cascada sin filtro de org; restoreEntity :142 igual).
-    it.fails('BUG: la cascada de un edificio de A no archiva unidades de OTRA org ligadas a él', async () => {
-      const w = ctx.w
-      const BLD = '00000000-0000-4000-8000-0000000000b1'
-      w.db.tables.buildings.push({ id: BLD, org_id: ORG_A, archived_at: null })
-      w.db.rows('units', { id: ids.unitB1 })[0].building_id = BLD
-      const key = await w.key({ scopes: ['lifecycle:archive'] })
-      const resolver = await w.key({ scopes: ['approvals:resolve'] })
-      const p = await post(key, { entity: 'building', id: BLD })
-      await grant(resolver, p.json.data.approval_id)
-      expect(archivedAt(ids.unitB1)).toBeNull()
-    })
+    knownBug(
+      'la cascada de archivado de un edificio de A archiva unidades de OTRA org ligadas a él',
+      async () => {
+        const w = ctx.w
+        const BLD = '00000000-0000-4000-8000-0000000000b1'
+        w.db.tables.buildings.push({ id: BLD, org_id: ORG_A, archived_at: null })
+        w.db.rows('units', { id: ids.unitB1 })[0].building_id = BLD
+        const key = await w.key({ scopes: ['lifecycle:archive'] })
+        const resolver = await w.key({ scopes: ['approvals:resolve'] })
+        const p = await post(key, { entity: 'building', id: BLD })
+        const g = await grant(resolver, p.json.data.approval_id)
+        return { g, unitB1: archivedAt(ids.unitB1) }
+      },
+      ({ g, unitB1 }) => {
+        expect(g.status).toBe(200)
+        expect(unitB1).toBeTruthy()
+      },
+      ({ unitB1 }) => expect(unitB1).toBeNull()
+    )
   })
 
   describe('Idempotency-Key', () => {

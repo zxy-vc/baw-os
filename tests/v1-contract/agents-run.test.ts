@@ -14,7 +14,7 @@ vi.mock('@/lib/agents/registry', async () => {
 import * as route from '@/app/api/v1/agents/[id]/run/route'
 import * as grantRoute from '@/app/api/v1/approvals/[id]/grant/route'
 import { call, runners, ORG_A, ORG_B } from './harness'
-import { useWorld, describeAuth } from './contract'
+import { useWorld, describeAuth, knownBug } from './contract'
 
 const ctx = useWorld()
 const run = vi.fn()
@@ -140,20 +140,57 @@ describe('POST /v1/agents/:id/run', () => {
       expect(w.db.writesTo()).toEqual([])
     })
 
-    // BUG (ver descripción del PR): agent.run se puede encolar como REQUIRE_APPROVAL
-    // (override por org), pero el dispatcher no tiene case 'agent.run': conceder la
-    // aprobación falla con "No dispatcher registered" y la aprobación queda colgada
-    // en pending para siempre. Fuente: src/lib/agents/v1/dispatcher.ts:297 (el switch cae a `default` para 'agent.run').
-    it.fails('BUG: conceder una aprobación agent.run ejecuta el runner', async () => {
-      const w = ctx.w
-      const key = await w.key(COBRANZA)
-      const resolver = await w.key({ scopes: ['approvals:resolve'] })
-      w.policy(ORG_A, 'cobranza', { autonomy_level: 2, per_action: { 'agent.run': 'REQUIRE_APPROVAL' } })
-      const pending = await post(key, 'cobranza', { input: {} })
-      const g = await call(grantRoute.POST, { method: 'POST', path: `/approvals/${pending.json.data.approval_id}/grant`, key: resolver })
-      expect(g.status).toBe(200)
-      expect(run).toHaveBeenCalledTimes(1)
-    })
+    // BUG: agent.run se puede encolar como REQUIRE_APPROVAL (override por org), pero el
+    // dispatcher no tiene case 'agent.run': conceder la aprobación falla con "No dispatcher
+    // registered" y la aprobación queda colgada en pending para siempre.
+    // Fuente: src/lib/agents/v1/dispatcher.ts:297 (el switch cae a `default` para 'agent.run').
+    knownBug(
+      'conceder una aprobación agent.run falla (sin dispatcher) y la deja pending',
+      async () => {
+        const w = ctx.w
+        const key = await w.key(COBRANZA)
+        const resolver = await w.key({ scopes: ['approvals:resolve'] })
+        w.policy(ORG_A, 'cobranza', { autonomy_level: 2, per_action: { 'agent.run': 'REQUIRE_APPROVAL' } })
+        const pending = await post(key, 'cobranza', { input: {} })
+        const g = await call(grantRoute.POST, { method: 'POST', path: `/approvals/${pending.json.data.approval_id}/grant`, key: resolver })
+        return { g, status: w.db.rows('agent_approvals', { id: pending.json.data.approval_id })[0].status, calls: run.mock.calls.length }
+      },
+      ({ g, status, calls }) => {
+        expect(g.status).toBe(500)
+        expect(g.json.error.code).toBe('dispatch_failed')
+        expect(g.json.error.message).toContain("No dispatcher registered for action_type='agent.run'")
+        expect(status).toBe('pending')
+        expect(calls).toBe(0)
+      },
+      ({ g, calls }) => {
+        expect(g.status).toBe(200)
+        expect(calls).toBe(1)
+      }
+    )
+
+    // BUG: el classifier evalúa `active:false` ANTES que L0: una policy inactiva con
+    // autonomy_level=0 deja de bloquear (agent.run, que es LOG, se ejecuta; una acción
+    // que requiere aprobación encola en vez de responder agent_disabled).
+    // Fuente: src/lib/agents/v1/classifier.ts:189 (!isActive) antes de :198 (autonomyLevel === 0).
+    knownBug(
+      'una policy con autonomy_level 0 pero active:false NO deshabilita al agente (el runner corre)',
+      async () => {
+        const w = ctx.w
+        const key = await w.key(COBRANZA)
+        w.policy(ORG_A, 'cobranza', { autonomy_level: 0, active: false })
+        const r = await post(key, 'cobranza', {})
+        return { r, calls: run.mock.calls.length }
+      },
+      ({ r, calls }) => {
+        expect(r.status).toBe(200)
+        expect(calls).toBe(1)
+      },
+      ({ r, calls }) => {
+        expect(r.status).toBe(403)
+        expect(r.json.error.code).toBe('agent_disabled')
+        expect(calls).toBe(0)
+      }
+    )
   })
 
   describe('restricciones del endpoint', () => {
@@ -195,25 +232,42 @@ describe('POST /v1/agents/:id/run', () => {
     // consulta la caché y clasifica. Con override REQUIRE_APPROVAL, pedirle a otro agente que
     // corra se ENCOLA (202) en vez de rechazarse; y con la misma Idempotency-Key una llamada a
     // otro slug recibe el replay 200 del primero. Fuente: src/lib/agents/v1/handler.ts:159-200
-    // (caché y approval) vs src/app/api/v1/agents/[id]/run/route.ts (check del slug).
-    it.fails('BUG: con REQUIRE_APPROVAL, un slug ajeno se rechaza (403) y NO se encola aprobación', async () => {
-      const w = ctx.w
-      const key = await w.key(COBRANZA)
-      w.policy(ORG_A, 'cobranza', { autonomy_level: 2, per_action: { 'agent.run': 'REQUIRE_APPROVAL' } })
-      const appr = w.db.count('agent_approvals')
-      const r = await post(key, 'renovaciones', {})
-      expect(r.status).toBe(403)
-      expect(w.db.count('agent_approvals')).toBe(appr)
-    })
+    // (caché y approval) vs src/app/api/v1/agents/[id]/run/route.ts:43 (check del slug).
+    knownBug(
+      'con REQUIRE_APPROVAL, un slug ajeno se encola (202) en vez de rechazarse (403)',
+      async () => {
+        const w = ctx.w
+        const key = await w.key(COBRANZA)
+        w.policy(ORG_A, 'cobranza', { autonomy_level: 2, per_action: { 'agent.run': 'REQUIRE_APPROVAL' } })
+        const before = w.db.count('agent_approvals')
+        const r = await post(key, 'renovaciones', {})
+        return { r, queued: w.db.count('agent_approvals') - before }
+      },
+      ({ r, queued }) => {
+        expect(r.status).toBe(202)
+        expect(queued).toBe(1)
+      },
+      ({ r, queued }) => {
+        expect(r.status).toBe(403)
+        expect(queued).toBe(0)
+      }
+    )
 
-    it.fails('BUG: con la misma Idempotency-Key, un slug ajeno no recibe el replay del propio (403)', async () => {
-      const w = ctx.w
-      const key = await w.key(COBRANZA)
-      const own = await post(key, 'cobranza', {}, { idempotencyKey: 'run-slug' })
-      expect(own.status).toBe(200)
-      const other = await post(key, 'renovaciones', {}, { idempotencyKey: 'run-slug' })
-      expect(other.status).toBe(403)
-    })
+    knownBug(
+      'con la misma Idempotency-Key, un slug ajeno recibe el replay 200 del propio en vez de 403',
+      async () => {
+        const w = ctx.w
+        const key = await w.key(COBRANZA)
+        const own = await post(key, 'cobranza', {}, { idempotencyKey: 'run-slug' })
+        const other = await post(key, 'renovaciones', {}, { idempotencyKey: 'run-slug' })
+        return { own, other }
+      },
+      ({ own, other }) => {
+        expect(own.status).toBe(200)
+        expect(other).toEqual(own)
+      },
+      ({ other }) => expect(other.status).toBe(403)
+    )
 
     it('sin caché ni aprobación previas, el slug ajeno → 403 sin escrituras (ya cubierto arriba)', async () => {
       const key = await ctx.w.key(COBRANZA)

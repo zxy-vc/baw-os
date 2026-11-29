@@ -21,8 +21,8 @@ describe('GET /v1/runs', () => {
     shape: ['id', 'org_id', 'agent_id', 'status', 'triggered_by', 'input', 'output', 'started_at', 'finished_at', 'duration_ms', 'metrics', 'error'],
     secretB: 'org-b',
     filters: [
-      { name: 'agent_id', query: { agent_id: 'hugo-cos' }, ids: [ids.runA3] },
-      { name: 'status=failed', query: { status: 'failed' }, ids: [ids.runA2] },
+      { name: 'agent_id', query: { agent_id: 'hugo-cos' }, ids: [ids.runA3], idsB: [] },
+      { name: 'status=failed', query: { status: 'failed' }, ids: [ids.runA2], idsB: [] },
     ],
   })
 

@@ -7,7 +7,7 @@ vi.mock('@/lib/supabase', async () => (await import('./harness')).supabaseMock)
 import * as route from '@/app/api/v1/units/route'
 import * as grantRoute from '@/app/api/v1/approvals/[id]/grant/route'
 import { call, ids, newWorld, DEFAULT_DB_OPTIONS, ORG_A, ORG_B } from './harness'
-import { useWorld, describeRead, describeWrite } from './contract'
+import { useWorld, describeRead, describeWrite, knownBug } from './contract'
 
 const ctx = useWorld()
 
@@ -21,7 +21,7 @@ describe('GET /v1/units', () => {
     idsB: [ids.unitB2, ids.unitB1],
     shape: ['id', 'org_id', 'number', 'floor', 'type', 'status', 'area_m2', 'bedrooms', 'bathrooms', 'amenities', 'notes', 'created_at', 'updated_at'],
     secretB: 'SECRETO-B',
-    filters: [{ name: 'status=available', query: { status: 'available' }, ids: [ids.unitA3, ids.unitA2] }],
+    filters: [{ name: 'status=available', query: { status: 'available' }, ids: [ids.unitA3, ids.unitA2], idsB: [ids.unitB2] }],
   })
 
   it('limit se acota a [1, 200] y un valor no numérico cae al default 50', async () => {
@@ -77,28 +77,79 @@ describe('POST /v1/units', () => {
   })
 
   // BUG: el esquema real exige units.building_id NOT NULL (migración 20260429041233:108-114;
-  // la unicidad pasó a UNIQUE (building_id, number)), pero ni POST /v1/units ni el
-  // dispatcher de 'unit.create' envían building_id: contra la BD real el insert falla
-  // (23502) y la API responde 500 insert_error SIEMPRE. El resto de este archivo usa el doble
-  // permisivo por defecto (ver harness.ts) para poder ejercitar el contrato; aquí el doble
-  // aplica el NOT NULL real. Fuente: src/app/api/v1/units/route.ts:87 (insert) y dispatcher.ts:100 (case 'unit.create').
-  it.fails('BUG: POST /v1/units crea la unidad con el esquema real (building_id NOT NULL)', async () => {
-    const w = await newWorld({}, { ...DEFAULT_DB_OPTIONS, notNull: { units: ['building_id'] } })
-    const key = await w.key({ scopes: ['units:write'] })
-    w.policy(ORG_A, 'alicia-ops', { autonomy_level: 2, per_action: { 'unit.create': 'AUTO' } })
-    const r = await call(route.POST, { method: 'POST', path: '/units', key, body: { number: 'NEW-9' } })
-    expect(r.status).toBe(200)
-  })
+  // la unicidad pasó a UNIQUE (building_id, number)), pero ni POST /v1/units ni el dispatcher de
+  // 'unit.create' reciben ni envían building_id: contra la BD real el insert falla (23502) y la
+  // API responde 500 insert_error SIEMPRE. El resto de este archivo usa el doble permisivo por
+  // defecto (ver harness.ts) para ejercitar el contrato; los casos de abajo usan un mundo con
+  // el NOT NULL / UNIQUE reales y edificios de ambas orgs, de modo que una corrección que
+  // agregue building_id al body (validado contra la org) los vuelva verdes.
+  // Fuente: src/app/api/v1/units/route.ts:87 (insert) y dispatcher.ts:100 (case 'unit.create').
+  const BLD_A = '00000000-0000-4000-8000-0000000000a1'
+  const BLD_B = '00000000-0000-4000-8000-0000000000b2'
+  const realSchemaWorld = () =>
+    newWorld(
+      { buildings: [{ id: BLD_A, org_id: ORG_A, name: 'Mateos 809P' }, { id: BLD_B, org_id: ORG_B, name: 'Edificio B' }] },
+      { ...DEFAULT_DB_OPTIONS, notNull: { units: ['building_id'] }, unique: { ...DEFAULT_DB_OPTIONS.unique, units: [['building_id', 'number']] } }
+    )
+  const autoUnits = { autonomy_level: 2, per_action: { 'unit.create': 'AUTO' } }
 
-  it.fails('BUG: conceder una aprobación unit.create crea la unidad con el esquema real (building_id NOT NULL)', async () => {
-    const w = await newWorld({}, { ...DEFAULT_DB_OPTIONS, notNull: { units: ['building_id'] } })
-    const key = await w.key({ scopes: ['units:write'] })
-    const resolver = await w.key({ scopes: ['approvals:resolve'] })
-    const pending = await call(route.POST, { method: 'POST', path: '/units', key, body: { number: 'NEW-9' } })
-    expect(pending.status).toBe(202)
-    const g = await call(grantRoute.POST, { method: 'POST', path: `/approvals/${pending.json.data.approval_id}/grant`, key: resolver })
-    expect(g.status).toBe(200)
-  })
+  knownBug(
+    'POST /v1/units con el building_id de la org no crea la unidad (insert sin building_id → 500)',
+    async () => {
+      const w = await realSchemaWorld()
+      const key = await w.key({ scopes: ['units:write'] })
+      w.policy(ORG_A, 'alicia-ops', autoUnits)
+      const r = await call(route.POST, { method: 'POST', path: '/units', key, body: { number: 'NEW-9', building_id: BLD_A } })
+      return { r, w }
+    },
+    ({ r, w }) => {
+      expect(r.status).toBe(500)
+      expect(r.json.error.code).toBe('insert_error')
+      expect(w.db.rows('units', { number: 'NEW-9' })).toHaveLength(0)
+    },
+    ({ r, w }) => {
+      expect(r.status).toBe(200)
+      expect(w.db.rows('units', { id: r.json.data.id })[0]).toMatchObject({ org_id: ORG_A, building_id: BLD_A, number: 'NEW-9' })
+    }
+  )
+
+  knownBug(
+    'POST /v1/units con un building_id de OTRA org: debería ser 404 y no crear nada (hoy 500 por el NOT NULL)',
+    async () => {
+      const w = await realSchemaWorld()
+      const key = await w.key({ scopes: ['units:write'] })
+      w.policy(ORG_A, 'alicia-ops', autoUnits)
+      const r = await call(route.POST, { method: 'POST', path: '/units', key, body: { number: 'NEW-9', building_id: BLD_B } })
+      return { r, w }
+    },
+    ({ r }) => expect(r.status).toBe(500),
+    ({ r, w }) => {
+      expect(r.status).toBe(404)
+      expect(w.db.rows('units', { number: 'NEW-9' })).toHaveLength(0)
+    }
+  )
+
+  knownBug(
+    'conceder una aprobación unit.create no crea la unidad (el dispatcher tampoco envía building_id)',
+    async () => {
+      const w = await realSchemaWorld()
+      const key = await w.key({ scopes: ['units:write'] })
+      const resolver = await w.key({ scopes: ['approvals:resolve'] })
+      const p = await call(route.POST, { method: 'POST', path: '/units', key, body: { number: 'NEW-9', building_id: BLD_A } })
+      const g = await call(grantRoute.POST, { method: 'POST', path: `/approvals/${p.json.data.approval_id}/grant`, key: resolver })
+      return { p, g, w }
+    },
+    ({ p, g, w }) => {
+      expect(p.status).toBe(202)
+      expect(g.status).toBe(500)
+      expect(g.json.error.code).toBe('dispatch_failed')
+      expect(w.db.rows('units', { number: 'NEW-9' })).toHaveLength(0)
+    },
+    ({ g, w }) => {
+      expect(g.status).toBe(200)
+      expect(w.db.rows('units', { number: 'NEW-9' })[0]).toMatchObject({ org_id: ORG_A, building_id: BLD_A })
+    }
+  )
 
   it('la aprobación encolada por la credencial A queda en la org A (no en B)', async () => {
     const w = ctx.w

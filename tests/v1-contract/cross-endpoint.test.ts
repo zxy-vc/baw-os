@@ -2,9 +2,10 @@
 // idempotencia entre endpoints / concurrente, empates en la paginación y lo que la
 // documentación promete pero v1 aún no hace (it.todo).
 //
-// Los it.fails son BUGS REALES descubiertos al escribir los contratos: afirman el
-// comportamiento correcto y hoy fallan. NO se arreglan en este PR (solo tests); el día
-// que se corrijan, vitest avisa ("Expect test to fail") y hay que quitar el `.fails`.
+// Los `knownBug(...)` son BUGS REALES descubiertos al escribir los contratos. Cada uno son dos
+// tests: «BUG CONOCIDO (hoy)» fija el síntoma exacto y «(comportamiento correcto)» es un
+// `it.fails`. NO se arreglan en este PR (solo tests); al corregir, ambos se ponen rojos: borrar
+// el primero y quitar `.fails` del segundo (ver contract.ts: knownBug).
 import { describe, it, expect, vi } from 'vitest'
 
 vi.mock('@/lib/supabase', async () => (await import('./harness')).supabaseMock)
@@ -20,55 +21,70 @@ import * as runs from '@/app/api/v1/runs/route'
 import * as approvals from '@/app/api/v1/approvals/route'
 import * as interactions from '@/app/api/v1/interactions/route'
 import { barrier, call, newWorld, ORG_A, AGENT, type RouteFn } from './harness'
-import { useWorld } from './contract'
+import { useWorld, knownBug } from './contract'
 
 const ctx = useWorld()
 
 describe('Idempotency-Key', () => {
-  // BUG: la caché de idempotencia es por (org, agent, key) y NO por endpoint, aunque la
-  // fila guarda `endpoint`. Con un body textualmente igual, la misma llave usada en otro
-  // endpoint devuelve la respuesta cacheada del primero y la segunda acción NO se ejecuta
-  // (el agente cree que creó la task; solo existe la incidencia).
+  // BUG: la caché de idempotencia es por (org, agent, key) y NO por endpoint, aunque la fila guarda
+  // `endpoint`. Con un body textualmente igual, la misma llave usada en otro endpoint devuelve la
+  // respuesta cacheada del primero y la segunda acción NO se ejecuta (el agente cree que creó la
+  // task; solo existe la incidencia).
   // Fuente: src/lib/agents/v1/idempotency.ts:44-66 (el SELECT no filtra ni compara endpoint/method).
-  it.fails('BUG: la misma llave en OTRO endpoint no devuelve la respuesta cacheada del primero', async () => {
-    const w = ctx.w
-    const key = await w.key({ scopes: ['incidents:write', 'tasks:write'] })
-    w.policy(ORG_A, AGENT, { autonomy_level: 2 })
-    const body = { title: 'Revisar boiler' }
-    const first = await call(incidents.POST, { method: 'POST', path: '/incidents', key, body, idempotencyKey: 'misma-llave' })
-    expect(first.status).toBe(200)
-    const tasksBefore = w.db.count('tasks')
+  knownBug(
+    'la misma Idempotency-Key en OTRO endpoint devuelve la respuesta cacheada del primero y no ejecuta la acción',
+    async () => {
+      const w = ctx.w
+      const key = await w.key({ scopes: ['incidents:write', 'tasks:write'] })
+      w.policy(ORG_A, AGENT, { autonomy_level: 2 })
+      const body = { title: 'Revisar boiler', priority: 'low' } // válido como incidencia y como task
+      const first = await call(incidents.POST, { method: 'POST', path: '/incidents', key, body, idempotencyKey: 'misma-llave' })
+      const tasksBefore = w.db.count('tasks')
+      const second = await call(tasks.POST, { method: 'POST', path: '/tasks', key, body, idempotencyKey: 'misma-llave' })
+      return { first, second, tasksCreated: w.db.count('tasks') - tasksBefore }
+    },
+    ({ first, second, tasksCreated }) => {
+      expect(first.status).toBe(200)
+      expect(second).toEqual(first) // replay de la incidencia
+      expect(tasksCreated).toBe(0)
+    },
+    // correcto: se ejecuta la task, o se rechaza con 409; nunca el replay de la incidencia
+    ({ first, second, tasksCreated }) => {
+      expect(second.status === 409 || tasksCreated === 1).toBe(true)
+      expect(second.json).not.toEqual(first.json)
+    }
+  )
 
-    const second = await call(tasks.POST, { method: 'POST', path: '/tasks', key, body, idempotencyKey: 'misma-llave' })
-
-    // correcto: o se ejecuta la task, o se rechaza con 409; nunca el replay de la incidencia
-    expect(second.status === 409 || w.db.count('tasks') === tasksBefore + 1).toBe(true)
-    expect(second.json).not.toEqual(first.json)
-  })
-
-  // BUG: check-then-act sin reserva atómica: dos requests concurrentes con la misma llave
-  // pasan ambas por checkIdempotency (miss) y ejecutan la acción dos veces; el upsert final
-  // solo sobrescribe la caché. Un reintento del agente por timeout duplica la escritura.
+  // BUG: check-then-act sin reserva atómica: dos requests concurrentes con la misma llave pasan
+  // ambas por checkIdempotency (miss) y ejecutan la acción dos veces; el upsert final solo
+  // sobrescribe la caché. Un reintento del agente por timeout duplica la escritura. La barrera
+  // retiene a ambas en la consulta de la caché hasta que las dos llegan (determinista).
   // Fuente: src/lib/agents/v1/handler.ts:159 (check) y :292 (persist, después de ejecutar).
-  it.fails('BUG: dos requests concurrentes con la misma Idempotency-Key ejecutan UNA sola vez', async () => {
-    // barrera determinista: ambas requests consultan la caché (miss) antes de que alguna guarde
-    const gate = barrier(2)
-    const w = await newWorld({}, { beforeExec: (t, op) => (t === 'idempotency_keys' && op === 'select' ? gate() : undefined) })
-    const key = await w.key({ scopes: ['incidents:write'] })
-    w.policy(ORG_A, AGENT, { autonomy_level: 2 })
-    const n = w.db.count('incidents')
-    const send = () => call(incidents.POST, { method: 'POST', path: '/incidents', key, body: { title: 'Fuga' }, idempotencyKey: 'concurrente' })
-
-    await Promise.all([send(), send()])
-
-    expect(w.db.count('incidents')).toBe(n + 1)
-  })
+  knownBug(
+    'dos requests concurrentes con la misma Idempotency-Key ejecutan la acción DOS veces',
+    async () => {
+      const gate = barrier(2)
+      const w = await newWorld({}, { beforeExec: (t, op) => (t === 'idempotency_keys' && op === 'select' ? gate() : undefined) })
+      const key = await w.key({ scopes: ['incidents:write'] })
+      w.policy(ORG_A, AGENT, { autonomy_level: 2 })
+      const n = w.db.count('incidents')
+      const send = () => call(incidents.POST, { method: 'POST', path: '/incidents', key, body: { title: 'Fuga', priority: 'high' }, idempotencyKey: 'concurrente' })
+      const [a, b] = await Promise.all([send(), send()])
+      return { statuses: [a.status, b.status], created: w.db.count('incidents') - n, ids: [a.json.data.id, b.json.data.id] }
+    },
+    ({ statuses, created, ids: got }) => {
+      expect(statuses).toEqual([200, 200])
+      expect(created).toBe(2)
+      expect(got[0]).not.toBe(got[1])
+    },
+    ({ created }) => expect(created).toBe(1)
+  )
 
   it('misma llave en otro endpoint con body distinto → 409 (el body protege aunque la llave se reutilice)', async () => {
     const w = ctx.w
     const key = await w.key({ scopes: ['incidents:write', 'tasks:write'] })
     w.policy(ORG_A, AGENT, { autonomy_level: 2 })
-    await call(incidents.POST, { method: 'POST', path: '/incidents', key, body: { title: 'A' }, idempotencyKey: 'k' })
+    await call(incidents.POST, { method: 'POST', path: '/incidents', key, body: { title: 'A', priority: 'low' }, idempotencyKey: 'k' })
     const tasksBefore = w.db.count('tasks')
     const r = await call(tasks.POST, { method: 'POST', path: '/tasks', key, body: { title: 'B' }, idempotencyKey: 'k' })
     expect(r.status).toBe(409)
@@ -79,7 +95,7 @@ describe('Idempotency-Key', () => {
     const w = ctx.w
     const key = await w.key({ scopes: ['incidents:write'] })
     w.policy(ORG_A, AGENT, { autonomy_level: 2 })
-    const body = { title: 'Fuga' }
+    const body = { title: 'Fuga', priority: 'low' }
     const first = await call(incidents.POST, { method: 'POST', path: '/incidents', key, body, idempotencyKey: 'vieja' })
     w.db.rows('idempotency_keys')[0].expires_at = '2020-01-01T00:00:00.000Z'
     const second = await call(incidents.POST, { method: 'POST', path: '/incidents', key, body, idempotencyKey: 'vieja' })
@@ -93,7 +109,7 @@ describe('Idempotency-Key', () => {
     const key = await w.key({ scopes: ['incidents:write'] })
     w.policy(ORG_A, AGENT, { autonomy_level: 2 })
     const t0 = Date.now()
-    await call(incidents.POST, { method: 'POST', path: '/incidents', key, body: { title: 'x' }, idempotencyKey: 'ttl' })
+    await call(incidents.POST, { method: 'POST', path: '/incidents', key, body: { title: 'x', priority: 'low' }, idempotencyKey: 'ttl' })
     const ttl = Date.parse(w.db.rows('idempotency_keys')[0].expires_at as string) - t0
     expect(ttl).toBeGreaterThan(24 * 3600_000 - 5000)
     expect(ttl).toBeLessThan(24 * 3600_000 + 5000)
@@ -103,7 +119,7 @@ describe('Idempotency-Key', () => {
     const w = ctx.w
     const key = await w.key({ scopes: ['incidents:write'] })
     w.policy(ORG_A, AGENT, { autonomy_level: 2 })
-    const send = () => call(incidents.POST, { method: 'POST', path: '/incidents', key, body: { title: 'x' }, headers: { 'idempotency-key': '   ' } })
+    const send = () => call(incidents.POST, { method: 'POST', path: '/incidents', key, body: { title: 'x', priority: 'low' }, headers: { 'idempotency-key': '   ' } })
     await send()
     await send()
     expect(w.db.rows('idempotency_keys')).toHaveLength(0)
@@ -126,12 +142,14 @@ const LIST_ENDPOINTS: {
   table: string
   orgCol: string
   keyCol: string
+  /** Otras columnas por las que también se empata (p. ej. el orden real del endpoint). */
+  alsoTie?: string[]
   query?: Record<string, string>
 }[] = [
   { name: 'units', route: units.GET, path: '/units', scope: 'units:read', table: 'units', orgCol: 'org_id', keyCol: 'created_at' },
   { name: 'contracts', route: contracts.GET, path: '/contracts', scope: 'contracts:read', table: 'contracts', orgCol: 'org_id', keyCol: 'created_at' },
   { name: 'occupants', route: occupants.GET, path: '/occupants', scope: 'occupants:read', table: 'occupants', orgCol: 'org_id', keyCol: 'created_at' },
-  { name: 'payments', route: payments.GET, path: '/payments', scope: 'payments:read', table: 'payments', orgCol: 'org_id', keyCol: 'created_at' },
+  { name: 'payments', route: payments.GET, path: '/payments', scope: 'payments:read', table: 'payments', orgCol: 'org_id', keyCol: 'created_at', alsoTie: ['due_date'] },
   { name: 'incidents', route: incidents.GET, path: '/incidents', scope: 'incidents:read', table: 'incidents', orgCol: 'org_id', keyCol: 'created_at' },
   { name: 'tasks', route: tasks.GET, path: '/tasks', scope: 'tasks:read', table: 'tasks', orgCol: 'org_id', keyCol: 'created_at' },
   { name: 'reservations', route: reservations.GET, path: '/reservations', scope: 'reservations:read', table: 'reservations', orgCol: 'organization_id', keyCol: 'created_at' },
@@ -142,29 +160,43 @@ const LIST_ENDPOINTS: {
 
 describe('paginación con marcas de tiempo repetidas', () => {
   for (const e of LIST_ENDPOINTS) {
-    it.fails(`BUG: ${e.name} no pierde filas cuando varias comparten ${e.keyCol} a caballo entre páginas`, async () => {
-      const w = ctx.w
-      const rows = w.db.rows(e.table, { [e.orgCol]: ORG_A })
-      expect(rows.length).toBeGreaterThanOrEqual(3)
-      for (const r of rows) r[e.keyCol] = '2026-06-01T00:00:00.000Z'
-      const key = await w.key({ scopes: [e.scope] })
+    knownBug(
+      `${e.name}: con varias filas que comparten ${[e.keyCol, ...(e.alsoTie ?? [])].join('+')} a caballo entre páginas, la 2ª página se pierde filas`,
+      async () => {
+        const w = ctx.w
+        const rows = w.db.rows(e.table, { [e.orgCol]: ORG_A })
+        for (const r of rows) {
+          r[e.keyCol] = '2026-06-01T00:00:00.000Z'
+          for (const c of e.alsoTie ?? []) r[c] = '2026-06-01'
+        }
+        const key = await w.key({ scopes: [e.scope] })
+        const all = await call(e.route, { path: e.path, key, query: { ...e.query, limit: 200 } })
+        const expected: string[] = all.json.data.map((x: { id: string }) => x.id).sort()
 
-      const all = await call(e.route, { path: e.path, key, query: { ...e.query, limit: 200 } })
-      const expected = all.json.data.map((x: { id: string }) => x.id).sort()
-      expect(expected).toHaveLength(rows.filter((r) => e.name !== 'interactions' || r.status !== 'completed').length)
-
-      const seen: string[] = []
-      let cursor: string | null = null
-      let pages = 0
-      do {
-        const r = await call(e.route, { path: e.path, key, query: { ...e.query, limit: 2, ...(cursor ? { cursor } : {}) } })
-        seen.push(...r.json.data.map((x: { id: string }) => x.id))
-        cursor = r.json.pagination.next_cursor
-        pages++
-      } while (cursor && pages < 10)
-
-      expect([...seen].sort()).toEqual(expected)
-    })
+        const seen: string[] = []
+        const statuses: number[] = []
+        let cursor: string | null = null
+        let pages = 0
+        do {
+          const r = await call(e.route, { path: e.path, key, query: { ...e.query, limit: 2, ...(cursor ? { cursor } : {}) } })
+          statuses.push(r.status)
+          seen.push(...r.json.data.map((x: { id: string }) => x.id))
+          cursor = r.json.pagination.next_cursor
+          pages++
+        } while (cursor && pages < 10)
+        return { expected, seen: [...seen].sort(), statuses, total: rows.length }
+      },
+      // síntoma exacto de hoy: 3 filas, página 1 trae 2, la página 2 (cursor) responde 200 pero
+      // vacía; la fila hermana se pierde.
+      ({ expected, seen, statuses, total }) => {
+        expect(total).toBe(3)
+        expect(expected).toHaveLength(3)
+        expect(statuses).toEqual([200, 200])
+        expect(seen).toHaveLength(2)
+        for (const id of seen) expect(expected).toContain(id)
+      },
+      ({ expected, seen }) => expect(seen).toEqual(expected)
+    )
   }
 })
 

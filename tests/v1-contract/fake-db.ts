@@ -32,6 +32,8 @@ export interface FakeDbOptions {
   unique?: Record<string, string[][]>
   /** Columnas NOT NULL por tabla: un insert que las omita/nulee devuelve 23502 (como Postgres). */
   notNull?: Record<string, string[]>
+  /** Valores permitidos por columna (ENUM / CHECK IN): un insert/update fuera de la lista → 23514. */
+  enums?: Record<string, Record<string, string[]>>
   /** Hace fallar cualquier lectura (select) a estas tablas, como un error de PostgREST. */
   failReads?: Set<string>
   /** Defaults por tabla (además de id / created_at). */
@@ -150,6 +152,45 @@ function cmp(a: unknown, b: unknown): number {
   return (a as string | number) < (b as string | number) ? -1 : 1
 }
 
+// PostgREST .or('a.lt.1,and(b.eq.2,c.lt.3)'): parser mínimo (eq/neq/lt/lte/gt/gte/is; and()/or() anidados).
+function splitTop(s: string): string[] {
+  const parts: string[] = []
+  let depth = 0
+  let cur = ''
+  for (const ch of s) {
+    if (ch === '(') depth++
+    if (ch === ')') depth--
+    if (ch === ',' && depth === 0) {
+      parts.push(cur)
+      cur = ''
+    } else cur += ch
+  }
+  if (cur) parts.push(cur)
+  return parts
+}
+
+function parseCond(s: string, cols: string[]): Filter {
+  const grp = s.match(/^(and|or)\(([\s\S]*)\)$/)
+  if (grp) {
+    const subs = splitTop(grp[2]).map((p) => parseCond(p, cols))
+    return grp[1] === 'and' ? (r) => subs.every((f) => f(r)) : (r) => subs.some((f) => f(r))
+  }
+  const [col, op, ...rest] = s.split('.')
+  const val = rest.join('.')
+  cols.push(col)
+  const v = (r: Row) => (typeof r[col] === 'number' ? Number(val) : val)
+  switch (op) {
+    case 'eq': return (r) => r[col] === v(r)
+    case 'neq': return (r) => r[col] !== v(r)
+    case 'lt': return (r) => r[col] != null && cmp(r[col], v(r)) < 0
+    case 'lte': return (r) => r[col] != null && cmp(r[col], v(r)) <= 0
+    case 'gt': return (r) => r[col] != null && cmp(r[col], v(r)) > 0
+    case 'gte': return (r) => r[col] != null && cmp(r[col], v(r)) >= 0
+    case 'is': return (r) => (r[col] ?? null) === (val === 'null' ? null : val)
+    default: throw new Error(`fake db: operador .or() no soportado: ${op}`)
+  }
+}
+
 const T0 = Date.parse('2026-06-01T00:00:00.000Z')
 
 export interface FakeDb {
@@ -219,6 +260,17 @@ export function makeFakeDb(tables: Tables, opts: FakeDbOptions = {}): FakeDb {
 
       if (st.op === 'select' && opts.failReads?.has(table)) {
         return { data: null, error: { code: 'XX000', message: `read of ${table} failed` } }
+      }
+
+      const allowed = opts.enums?.[table]
+      if (allowed && st.payload && (st.op === 'insert' || st.op === 'upsert' || st.op === 'update')) {
+        for (const p of Array.isArray(st.payload) ? st.payload : [st.payload]) {
+          for (const [c, vals] of Object.entries(allowed)) {
+            if (p[c] !== undefined && p[c] !== null && !vals.includes(p[c] as string)) {
+              return { data: null, error: { code: '23514', message: `invalid value "${String(p[c])}" for ${table}.${c} (allowed: ${vals.join(', ')})` } }
+            }
+          }
+        }
       }
 
       const all = tables[table] ?? (tables[table] = [])
@@ -332,6 +384,13 @@ export function makeFakeDb(tables: Tables, opts: FakeDbOptions = {}): FakeDb {
       },
       eq: (c: string, v: unknown) => addFilter(c, (r) => r[c] === v),
       neq: (c: string, v: unknown) => addFilter(c, (r) => r[c] !== v),
+      or: (expr: string) => {
+        const cols: string[] = []
+        const subs = splitTop(expr).map((p) => parseCond(p, cols))
+        st.filterCols.push(...cols)
+        st.filters.push((r) => subs.some((f) => f(r)))
+        return b
+      },
       in: (c: string, vs: unknown[]) => addFilter(c, (r) => vs.includes(r[c])),
       is: (c: string, v: unknown) => addFilter(c, (r) => (r[c] ?? null) === v),
       lt: (c: string, v: unknown) => addFilter(c, (r) => r[c] != null && cmp(r[c], v) < 0),

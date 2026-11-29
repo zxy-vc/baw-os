@@ -135,4 +135,37 @@ describe('doble de Supabase', () => {
     const db = mk({ t: [] })
     expect((await q(db, 't').select('id, hijos(id)')).error).toBeTruthy()
   })
+
+  it('.or() entiende and()/or() anidados (para cursores compuestos tipo keyset)', async () => {
+    const rows = [
+      { id: 'a', ts: '2026-01-02', n: 1 }, { id: 'b', ts: '2026-01-01', n: 2 },
+      { id: 'c', ts: '2026-01-01', n: 1 }, { id: 'd', ts: '2026-01-03', n: 9 },
+    ]
+    const db = mk({ t: rows })
+    const r = await q(db, 't').select('id').or('ts.lt.2026-01-02,and(ts.eq.2026-01-02,n.lt.2)').order('id')
+    expect(r.data.map((x: { id: string }) => x.id)).toEqual(['a', 'b', 'c'])
+  })
+
+  it('ENUM/CHECK: un valor fuera de la lista → 23514 en insert y en update, y no escribe', async () => {
+    const db = mk({ i: [{ id: '1', priority: 'low' }] }, { enums: { i: { priority: ['low', 'medium'] } } })
+    const ins = await q(db, 'i').insert({ priority: 'normal' }).select('id').single()
+    expect(ins.error).toMatchObject({ code: '23514' })
+    const upd = await q(db, 'i').update({ priority: 'normal' }).eq('id', '1')
+    expect(upd.error).toMatchObject({ code: '23514' })
+    expect(db.tables.i).toEqual([{ id: '1', priority: 'low' }])
+    expect((await q(db, 'i').insert({ priority: 'medium' }).select('id').single()).error).toBeFalsy()
+  })
+
+  it('beforeExec retiene la consulta hasta que se resuelve (carreras deterministas)', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((r) => (release = r))
+    const db = mk({ t: [{ id: '1' }] }, { beforeExec: () => gate })
+    let done = false
+    const p = q(db, 't').select('id').then((r: unknown) => ((done = true), r))
+    await Promise.resolve()
+    expect(done).toBe(false)
+    release()
+    await p
+    expect(done).toBe(true)
+  })
 })

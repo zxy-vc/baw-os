@@ -26,9 +26,9 @@ describe('GET /v1/contracts', () => {
     shape: ['id', 'org_id', 'unit_id', 'occupant_id', 'start_date', 'end_date', 'monthly_amount', 'deposit_amount', 'deposit_paid', 'payment_day', 'status', 'drive_folder_url', 'created_at', 'updated_at'],
     secretB: '77777',
     filters: [
-      { name: 'status=active', query: { status: 'active' }, ids: [ids.contractA3, ids.contractA1] },
-      { name: 'unit_id', query: { unit_id: ids.unitA2 }, ids: [ids.contractA2] },
-      { name: 'occupant_id', query: { occupant_id: ids.occA3 }, ids: [ids.contractA3] },
+      { name: 'status=active', query: { status: 'active' }, ids: [ids.contractA3, ids.contractA1], idsB: [ids.contractB1] },
+      { name: 'unit_id', query: { unit_id: ids.unitA2 }, ids: [ids.contractA2], idsB: [] },
+      { name: 'occupant_id', query: { occupant_id: ids.occA3 }, ids: [ids.contractA3], idsB: [] },
     ],
   })
 

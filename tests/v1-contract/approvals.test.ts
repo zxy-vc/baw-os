@@ -15,7 +15,7 @@ import * as denyRoute from '@/app/api/v1/approvals/[id]/deny/route'
 import * as incidentsRoute from '@/app/api/v1/incidents/route'
 import * as messagesRoute from '@/app/api/v1/messages/route'
 import { barrier, call, ids, newWorld, ORG_A, ORG_B, AGENT } from './harness'
-import { useWorld, describeRead, describeAuth } from './contract'
+import { useWorld, describeRead, describeAuth, knownBug } from './contract'
 
 const ctx = useWorld()
 const grant = (key: string | undefined, id: string, body?: unknown, extra: Record<string, unknown> = {}) =>
@@ -35,9 +35,9 @@ describe('GET /v1/approvals', () => {
     shape: ['id', 'org_id', 'agent_id', 'action_type', 'resource_type', 'resource_id', 'reason', 'status', 'requested_at', 'expires_at', 'resolved_at', 'resolved_by', 'resolution_note', 'payload', 'created_at'],
     secretB: 'SECRETO-B',
     filters: [
-      { name: 'status=all', query: { status: 'all' }, ids: [ids.apprA3, ids.apprA2, ids.apprA1] },
-      { name: 'status=granted', query: { status: 'granted' }, ids: [ids.apprA2] },
-      { name: 'agent_id=hugo-cos', query: { agent_id: 'hugo-cos' }, ids: [ids.apprA3] },
+      { name: 'status=all', query: { status: 'all' }, ids: [ids.apprA3, ids.apprA2, ids.apprA1], idsB: [ids.apprB1] },
+      { name: 'status=granted', query: { status: 'granted' }, ids: [ids.apprA2], idsB: [] },
+      { name: 'agent_id=hugo-cos', query: { agent_id: 'hugo-cos' }, ids: [ids.apprA3], idsB: [] },
     ],
   })
 
@@ -231,46 +231,74 @@ describe('POST /v1/approvals/:id/grant', () => {
   // TypeError — DESPUÉS de ejecutar el dispatcher y ANTES de marcar la aprobación: la acción
   // se ejecutó, la respuesta es 500 y la aprobación sigue pending (el reintento ejecuta otra vez).
   // Fuente: src/app/api/v1/approvals/[id]/grant/route.ts:61 (dispatch) y :76 (bodyJson.resolution_note).
-  it.fails('BUG: grant con body JSON null responde 400 y NO ejecuta la acción', async () => {
-    const w = ctx.w
-    const key = await w.key({ scopes: ['approvals:resolve'] })
-    const n = w.db.count('incidents')
-    const r = await grant(key, ids.apprA1, undefined, { rawBody: 'null' }).catch(() => ({ status: 500 }))
-    expect(r.status).toBe(400)
-    expect(w.db.count('incidents')).toBe(n)
-  })
+  knownBug(
+    'grant con body JSON null ejecuta la acción, lanza TypeError y deja la aprobación pending',
+    async () => {
+      const w = ctx.w
+      const key = await w.key({ scopes: ['approvals:resolve'] })
+      const n = w.db.count('incidents')
+      const r = await grant(key, ids.apprA1, undefined, { rawBody: 'null' }).catch(() => ({ status: 0 }))
+      return { status: r.status, executed: w.db.count('incidents') - n, approval: appr(ids.apprA1).status }
+    },
+    (x) => expect(x).toEqual({ status: 0, executed: 1, approval: 'pending' }), // status 0 = la ruta lanzó
+    (x) => expect(x).toEqual({ status: 400, executed: 0, approval: 'pending' })
+  )
 
   // BUG: si el update que persiste la resolución falla, el error se ignora: responde 200
   // "granted" con la acción ya ejecutada y la aprobación sigue pending → re-concedible → doble
   // ejecución. Fuente: src/app/api/v1/approvals/[id]/grant/route.ts:72-82 (update sin revisar error).
-  it.fails('BUG: si no se puede persistir la resolución, grant no responde 200 dejando la aprobación pending', async () => {
-    const w = await newWorld({}, { failWrites: new Set(['agent_approvals']) })
-    const key = await w.key({ scopes: ['approvals:resolve'] })
-    const r = await grant(key, ids.apprA1)
-    const status = w.db.rows('agent_approvals', { id: ids.apprA1 })[0].status
-    expect(r.status === 200 && status === 'pending').toBe(false)
-  })
+  knownBug(
+    'grant: si falla la persistencia de la resolución, responde 200 con la acción ejecutada y la aprobación pending',
+    async () => {
+      const w = await newWorld({}, { failWrites: new Set(['agent_approvals']) })
+      const key = await w.key({ scopes: ['approvals:resolve'] })
+      const n = w.db.count('incidents')
+      const r = await grant(key, ids.apprA1)
+      return { status: r.status, executed: w.db.count('incidents') - n, approval: w.db.rows('agent_approvals', { id: ids.apprA1 })[0].status }
+    },
+    (x) => expect(x).toEqual({ status: 200, executed: 1, approval: 'pending' }),
+    // correcto: jamás "ejecutada y aún concedible"
+    (x) => expect(x.executed > 0 && x.approval === 'pending').toBe(false)
+  )
 
   // docs/AGENT_INTEGRATION.md:294 pide Idempotency-Key en TODOS los POST con replay de la
   // respuesta; grant/deny no usan v1Write: el reintento recibe 409 invalid_state, no el 200.
   it.todo('grant/deny con la misma Idempotency-Key devuelven el 200 original (hoy el reintento recibe 409)')
 
-  // BUG (ver descripción del PR): grant lee la aprobación (status=pending), ejecuta el
-  // dispatcher y SOLO DESPUÉS marca granted, con un update sin `.eq('status','pending')`.
-  // Dos grants concurrentes (doble clic, Discord + UI, reintento del skill) pasan los dos
-  // la validación y ejecutan la acción dos veces (dos incidencias).
-  // Fuente: src/app/api/v1/approvals/[id]/grant/route.ts:45 (check de estado) → :61 (dispatch)
-  // → :73 (update sin condicionar a status='pending').
-  it.fails('BUG: dos grants concurrentes de la misma aprobación ejecutan la acción UNA sola vez', async () => {
-    // barrera determinista: ambos grants leen la aprobación (aún pending) antes de que alguno la actualice
-    const gate = barrier(2)
-    const w = await newWorld({}, { beforeExec: (t, op) => (t === 'agent_approvals' && op === 'select' ? gate() : undefined) })
-    const key = await w.key({ scopes: ['approvals:resolve'] })
-    const n = w.db.count('incidents')
-    const [a, b] = await Promise.all([grant(key, ids.apprA1), grant(key, ids.apprA1)])
-    expect([a.status, b.status].sort()).toEqual([200, 409])
-    expect(w.db.count('incidents')).toBe(n + 1) // hoy: 2 incidencias
-  })
+  // BUG: grant lee la aprobación (status=pending), ejecuta el dispatcher y SOLO DESPUÉS marca
+  // granted, con un update sin `.eq('status','pending')`. Dos grants concurrentes (doble clic,
+  // Discord + UI, reintento del skill) pasan los dos la validación y ejecutan la acción dos
+  // veces (dos incidencias). La barrera hace la carrera determinista (sin temporizadores).
+  // Fuente: src/app/api/v1/approvals/[id]/grant/route.ts:45 (check) → :61 (dispatch) → :72 (update).
+  knownBug(
+    'dos grants concurrentes de la misma aprobación ejecutan la acción DOS veces',
+    async () => {
+      const gate = barrier(2) // ambos grants leen la aprobación (aún pending) antes de que alguno la actualice
+      const w = await newWorld({}, { beforeExec: (t, op) => (t === 'agent_approvals' && op === 'select' ? gate() : undefined) })
+      const key = await w.key({ scopes: ['approvals:resolve'] })
+      const n = w.db.count('incidents')
+      const [a, b] = await Promise.all([grant(key, ids.apprA1), grant(key, ids.apprA1)])
+      return { statuses: [a.status, b.status].sort(), executed: w.db.count('incidents') - n }
+    },
+    (x) => expect(x).toEqual({ statuses: [200, 200], executed: 2 }),
+    (x) => expect(x).toEqual({ statuses: [200, 409], executed: 1 })
+  )
+
+  // BUG: mismo check-then-act entre grant y deny: ambos leen pending; la acción se ejecuta y
+  // las dos peticiones confirman 200 con resoluciones incompatibles (granted y denied).
+  knownBug(
+    'grant y deny concurrentes de la misma aprobación confirman ambos 200',
+    async () => {
+      const gate = barrier(2)
+      const w = await newWorld({}, { beforeExec: (t, op) => (t === 'agent_approvals' && op === 'select' ? gate() : undefined) })
+      const key = await w.key({ scopes: ['approvals:resolve'] })
+      const n = w.db.count('incidents')
+      const [g, d] = await Promise.all([grant(key, ids.apprA1), deny(key, ids.apprA1)])
+      return { statuses: [g.status, d.status].sort(), executed: w.db.count('incidents') - n }
+    },
+    (x) => expect(x).toEqual({ statuses: [200, 200], executed: 1 }),
+    (x) => expect(x.statuses).toEqual([200, 409])
+  )
 })
 
 describe('POST /v1/approvals/:id/deny', () => {
@@ -294,11 +322,29 @@ describe('POST /v1/approvals/:id/deny', () => {
 
   // BUG: igual que grant: `bodyJson.resolution_note` con body JSON null lanza TypeError → 500
   // sin mensaje. Fuente: src/app/api/v1/approvals/[id]/deny/route.ts:46.
-  it.fails('BUG: deny con body JSON null responde 400', async () => {
-    const key = await ctx.w.key({ scopes: ['approvals:resolve'] })
-    const r = await deny(key, ids.apprA1, undefined, { rawBody: 'null' }).catch(() => ({ status: 500 }))
-    expect(r.status).toBe(400)
-  })
+  knownBug(
+    'deny con body JSON null lanza TypeError',
+    async () => {
+      const key = await ctx.w.key({ scopes: ['approvals:resolve'] })
+      return (await deny(key, ids.apprA1, undefined, { rawBody: 'null' }).catch(() => ({ status: 0 }))).status // 0 = la ruta lanzó
+    },
+    (status) => expect(status).toBe(0),
+    (status) => expect(status).toBe(400)
+  )
+
+  // BUG: deny descarta el error del UPDATE: si no persiste, responde 200 "denied" y la aprobación
+  // sigue pending (y concedible). Fuente: src/app/api/v1/approvals/[id]/deny/route.ts:41-48.
+  knownBug(
+    'deny: si falla la persistencia, responde 200 "denied" con la aprobación aún pending',
+    async () => {
+      const w = await newWorld({}, { failWrites: new Set(['agent_approvals']) })
+      const key = await w.key({ scopes: ['approvals:resolve'] })
+      const r = await deny(key, ids.apprA1)
+      return { status: r.status, approval: w.db.rows('agent_approvals', { id: ids.apprA1 })[0].status }
+    },
+    (x) => expect(x).toEqual({ status: 200, approval: 'pending' }),
+    (x) => expect(x.status === 200 && x.approval === 'pending').toBe(false)
+  )
 
   it('JSON inválido → 400, aprobación inexistente → 404, sin cambios', async () => {
     const w = ctx.w

@@ -5,7 +5,8 @@ vi.mock('@/lib/supabase', async () => (await import('./harness')).supabaseMock)
 
 import * as route from '@/app/api/v1/tasks/route'
 import { call, ids, ORG_A } from './harness'
-import { useWorld, describeRead, describeWrite, describeForeignRefs } from './contract'
+import * as grantRoute from '@/app/api/v1/approvals/[id]/grant/route'
+import { useWorld, describeRead, describeWrite, describeForeignRefs, knownBug } from './contract'
 
 const ctx = useWorld()
 const MISSING = '99999999-9999-4999-8999-999999999999'
@@ -21,9 +22,9 @@ describe('GET /v1/tasks', () => {
     shape: ['id', 'org_id', 'title', 'description', 'assigned_to', 'created_by', 'entity_type', 'entity_id', 'due_date', 'status', 'priority', 'created_at'],
     secretB: 'SECRETO-B',
     filters: [
-      { name: 'status=pending', query: { status: 'pending' }, ids: [ids.taskA3, ids.taskA1] },
-      { name: 'priority=urgent', query: { priority: 'urgent' }, ids: [ids.taskA1] },
-      { name: 'assigned_to=fran', query: { assigned_to: 'fran' }, ids: [ids.taskA3, ids.taskA2] },
+      { name: 'status=pending', query: { status: 'pending' }, ids: [ids.taskA3, ids.taskA1], idsB: [ids.taskB1] },
+      { name: 'priority=urgent', query: { priority: 'urgent' }, ids: [ids.taskA1], idsB: [] },
+      { name: 'assigned_to=fran', query: { assigned_to: 'fran' }, ids: [ids.taskA3, ids.taskA2], idsB: [] },
     ],
   })
 })
@@ -105,4 +106,48 @@ describe('POST /v1/tasks', () => {
     const r = await call(route.POST, { method: 'POST', path: '/tasks', key, body: { title: 'x', entity_type: 'lo-que-sea' } })
     expect(r.status).toBe(200)
   })
+
+  knownBug(
+    'una priority fuera del CHECK de tasks (urgent|normal|low) llega al INSERT (500) en vez de rechazarse con 400',
+    async () => {
+      const w = ctx.w
+      const key = await w.key({ scopes: ['tasks:write'] })
+      w.policy(ORG_A, 'alicia-ops', { autonomy_level: 2 })
+      return call(route.POST, { method: 'POST', path: '/tasks', key, body: { title: 'x', priority: 'high' } })
+    },
+    (r) => {
+      expect(r.status).toBe(500)
+      expect(r.json.error.code).toBe('insert_error')
+    },
+    (r) => expect(r.status).toBe(400)
+  )
+
+  // BUG: igual que incidents: AGENTS.md exige created_by_agent_id en la fila de tasks; la ruta
+  // (tasks/route.ts:88) y el dispatcher (dispatcher.ts:87) solo escriben created_by='agent:<id>'.
+  knownBug(
+    'la task creada por un agente no guarda created_by_agent_id (directo y vía aprobación)',
+    async () => {
+      const w = ctx.w
+      w.policy(ORG_A, 'alicia-ops', { autonomy_level: 2 })
+      const direct = await call(route.POST, { method: 'POST', path: '/tasks', key: await w.key({ scopes: ['tasks:write'] }), body: { title: 'directa' } })
+      const hugo = await w.key({ agent: 'hugo-cos', scopes: ['tasks:write'] })
+      const p = await call(route.POST, { method: 'POST', path: '/tasks', key: hugo, body: { title: 'aprobada' } })
+      const g = await call(grantRoute.POST, { method: 'POST', path: `/approvals/${p.json.data.approval_id}/grant`, key: await w.key({ scopes: ['approvals:resolve'] }) })
+      return {
+        direct: w.db.rows('tasks', { id: direct.json.data.id })[0],
+        approved: w.db.rows('tasks', { id: g.json.data.result.id })[0],
+      }
+    },
+    ({ direct, approved }) => {
+      expect(direct.created_by_agent_id ?? null).toBeNull()
+      expect(approved.created_by_agent_id ?? null).toBeNull()
+      // lo que sí se escribe hoy: created_by="agent:<id>"
+      expect(direct.created_by).toBe('agent:alicia-ops')
+      expect(approved.created_by).toBe('agent:hugo-cos')
+    },
+    ({ direct, approved }) => {
+      expect(direct.created_by_agent_id).toBe('alicia-ops')
+      expect(approved.created_by_agent_id).toBe('hugo-cos')
+    }
+  )
 })

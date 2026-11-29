@@ -8,7 +8,7 @@ vi.mock('@/lib/supabase', async () => (await import('./harness')).supabaseMock)
 import * as listRoute from '@/app/api/v1/interactions/route'
 import * as itemRoute from '@/app/api/v1/interactions/[id]/route'
 import { call, ids, ORG_A, ORG_B, AGENT, OTHER_AGENT } from './harness'
-import { useWorld, describeRead, describeAuth } from './contract'
+import { useWorld, describeRead, describeAuth, knownBug } from './contract'
 
 const ctx = useWorld()
 
@@ -23,9 +23,9 @@ describe('GET /v1/interactions', () => {
     shape: ['id', 'agent_id', 'org_id', 'channel', 'channel_id', 'interaction_type', 'interaction_id', 'discord_guild_id', 'discord_user_id', 'payload', 'status', 'error', 'created_at', 'completed_at'],
     secretB: 'SECRETO-B',
     filters: [
-      { name: 'status=processing', query: { status: 'processing' }, ids: [ids.intA2] },
-      { name: 'status=deferred', query: { status: 'deferred' }, ids: [ids.intA1, ids.intA3] },
-      { name: 'status CSV (deferred,processing)', query: { status: 'deferred,processing' }, ids: [ids.intA1, ids.intA2, ids.intA3] },
+      { name: 'status=processing', query: { status: 'processing' }, ids: [ids.intA2], idsB: [] },
+      { name: 'status=deferred', query: { status: 'deferred' }, ids: [ids.intA1, ids.intA3], idsB: [ids.intB1] },
+      { name: 'status CSV (deferred,processing)', query: { status: 'deferred,processing' }, ids: [ids.intA1, ids.intA2, ids.intA3], idsB: [ids.intB1] },
     ],
   })
 
@@ -109,6 +109,21 @@ describe('PATCH /v1/interactions/:id', () => {
     expect(r.status).toBe(400)
     expect(r.json.error.code).toBe('invalid_json')
   })
+
+  // BUG: un body JSON `null` pasa `req.json()` y `body.status` lanza TypeError (la ruta no
+  // valida que el body sea un objeto): 500 sin código en vez de 400.
+  // Fuente: src/app/api/v1/interactions/[id]/route.ts:30-35.
+  knownBug(
+    'PATCH con body JSON null lanza TypeError (la ruta no valida que sea objeto)',
+    async () => {
+      const w = ctx.w
+      const key = await w.key({ scopes: ['interactions:write'] })
+      const r = await patch(key, ids.intA1, undefined, { rawBody: 'null' }).catch(() => ({ status: 0 })) // 0 = la ruta lanzó
+      return { status: r.status, interaction: w.db.rows('agent_interactions', { id: ids.intA1 })[0].status }
+    },
+    (x) => expect(x).toEqual({ status: 0, interaction: 'deferred' }),
+    (x) => expect(x).toEqual({ status: 400, interaction: 'deferred' })
+  )
 
   it('una interacción de OTRA org → 404 y NO se modifica', async () => {
     const w = ctx.w

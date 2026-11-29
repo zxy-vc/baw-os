@@ -5,7 +5,7 @@ vi.mock('@/lib/supabase', async () => (await import('./harness')).supabaseMock)
 
 import * as route from '@/app/api/v1/insights/summary/route'
 import { call, newWorld, ORG_A, ORG_B } from './harness'
-import { useWorld, describeAuth } from './contract'
+import { useWorld, describeAuth, knownBug } from './contract'
 
 const ctx = useWorld()
 const get = (key?: string) => call(route.GET, { path: '/insights/summary', key })
@@ -29,7 +29,7 @@ describe('GET /v1/insights/summary', () => {
       overdue: { count: 1, total: 12000 },
     })
     // resolved/closed no cuentan como abiertas
-    expect(d.incidents).toEqual({ open_total: 2, open_by_priority: { urgent: 1, normal: 1 } })
+    expect(d.incidents).toEqual({ open_total: 2, open_by_priority: { urgent: 1, medium: 1 } })
     expect(d.tasks.by_status).toEqual({ pending: 2, done: 1 })
   })
 
@@ -71,11 +71,35 @@ describe('GET /v1/insights/summary', () => {
   // si esa consulta falla, el resumen responde 200 con contracts.active = 0 — un dato falso
   // que un agente tomaría por real. Fuente: src/app/api/v1/insights/summary/route.ts:32 (el if
   // de errores omite activeContractsRes.error) y :80 (usa ?? 0).
-  it.fails('BUG: si falla la lectura de contracts → 500, no 200 con active=0', async () => {
-    const w = await newWorld({}, { failReads: new Set(['contracts']) })
-    const r = await get(await w.key({ scopes: ['insights:read'] }))
-    expect(r.status).toBe(500)
-  })
+  knownBug(
+    'si falla la lectura de contracts, responde 200 con active=0 en vez de 500',
+    async () => {
+      const w = await newWorld({}, { failReads: new Set(['contracts']) })
+      return get(await w.key({ scopes: ['insights:read'] }))
+    },
+    (r) => {
+      expect(r.status).toBe(200)
+      expect(r.json.data.contracts).toEqual({ active: 0 })
+    },
+    (r) => expect(r.status).toBe(500)
+  )
+
+  // BUG: el estado 'cancelled' (enum incident_status: open|in_progress|waiting_parts|resolved|
+  // cancelled) cuenta como incidencia ABIERTA: solo se excluyen 'resolved' y 'closed', y 'closed'
+  // no existe en el enum. Fuente: src/app/api/v1/insights/summary/route.ts:60.
+  knownBug(
+    'una incidencia cancelled cuenta como abierta en incidents.open_total',
+    async () => {
+      const w = ctx.w
+      w.db.tables.incidents.push({
+        id: '00000000-0000-4000-8000-0000000000c1', org_id: ORG_A, unit_id: null, reported_by: null, title: 'Cancelada',
+        status: 'cancelled', priority: 'low', created_at: '2026-05-02T00:00:00.000Z',
+      })
+      return get(await w.key({ scopes: ['insights:read'] }))
+    },
+    (r) => expect(r.json.data.incidents).toEqual({ open_total: 3, open_by_priority: { urgent: 1, medium: 1, low: 1 } }),
+    (r) => expect(r.json.data.incidents.open_total).toBe(2)
+  )
 
   it('una excepción inesperada en la consulta cae en el wrapper: 500 internal_error', async () => {
     const w = ctx.w

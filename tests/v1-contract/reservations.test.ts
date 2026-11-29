@@ -23,9 +23,9 @@ describe('GET /v1/reservations', () => {
     shape: ['id', 'organization_id', 'unit_id', 'guest_name', 'check_in', 'check_out', 'guests_count', 'price_per_night', 'total_price', 'status', 'payment_status', 'channel', 'external_id', 'created_at'],
     secretB: 'SECRETO-B',
     filters: [
-      { name: 'status=confirmed', query: { status: 'confirmed' }, ids: [ids.resA3, ids.resA1] },
-      { name: 'unit_id', query: { unit_id: ids.unitA2 }, ids: [ids.resA2, ids.resA1] },
-      { name: 'from_date (check_in >=)', query: { from_date: '2026-07-01' }, ids: [ids.resA3, ids.resA2] },
+      { name: 'status=confirmed', query: { status: 'confirmed' }, ids: [ids.resA3, ids.resA1], idsB: [ids.resB1] },
+      { name: 'unit_id', query: { unit_id: ids.unitA2 }, ids: [ids.resA2, ids.resA1], idsB: [] },
+      { name: 'from_date (check_in >=)', query: { from_date: '2026-07-01' }, ids: [ids.resA3, ids.resA2], idsB: [] },
     ],
   })
 
