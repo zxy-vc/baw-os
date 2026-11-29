@@ -7,15 +7,15 @@
 ## 0 · Resumen
 
 1. **Tablas cubiertas: 51, todas las que tienen datos de tenant.** Son 48 tablas con `org_id`/`organization_id`, más `organizations` y 2 tablas por usuario, generadas desde el catálogo.
-   - El descubrimiento también incluye tablas cuyo alcance se hereda por FK obligatoria; hoy no hay ninguna.
+   - El descubrimiento también incluye cualquier columna con FK a `organizations`, aunque no se llame `org_id`, y tablas cuyo alcance se hereda por FK a otra tabla tenant; hoy no hay ninguna de estas.
    - Además se cubren las 8 tablas sin tenant, las 4 vistas expuestas y las RPC `SECURITY DEFINER` ejecutables por clientes.
-   - Total: **2 662 casos por corrida**.
-2. **El aislamiento de lectura entre miembros activos funciona.** Un usuario de la org A no ve ni una fila de la org B en ninguna de las 51 tablas, y viceversa, con `pm_owner` y con el rol legacy `owner`. `tasks` (incluido housekeeping) y `tenant_applications` (incluido `/apply/<token>` como anon) están aislados en todas las operaciones.
-3. **Huecos reales: 8 (H1–H8). Ninguno se parchó en silencio.** Quedan como 367 fallos esperados documentados (`XFAIL`), cada uno fijado a un caso exacto. Los más graves:
+   - Total: **2 868 casos por corrida**.
+2. **El aislamiento de lectura entre miembros activos funciona.** Un usuario de la org A no ve ni una fila de la org B en ninguna de las 50 tablas con RLS, y viceversa. La excepción es `organizations`, que no tiene RLS en la cadena (H1). Vale con `pm_owner` y con el rol legacy `owner`. `tasks` (incluido housekeeping) y `tenant_applications` (incluido `/apply/<token>` como anon) están aislados en todas las operaciones.
+3. **Huecos reales: 8 (H1–H8). Ninguno se parchó en silencio.** Quedan como 511 fallos esperados documentados (`XFAIL`), cada uno fijado a un caso exacto. Los más graves:
    - **H4:** un miembro desactivado conserva acceso en 28 tablas. Un ex-admin legacy puede incluso **crear credenciales de agente** para la org que lo desactivó.
-   - **H5:** una org puede escribir o re-apuntar filas hacia unidades de otra en 21 tablas. Probado: bloquea la disponibilidad pública de la unidad ajena.
+   - **H5:** una org puede escribir o re-apuntar filas hacia unidades, contratos, espacios, etc. de otra en 23 tablas. Probado: bloquea la disponibilidad pública de la unidad ajena.
    - **H1:** `organizations` queda sin RLS en cualquier base reconstruida desde el repo.
-4. **La propuesta `20261129030000` cierra H1, H2, H3, H7 y H8** (68 casos), sin cambiar ninguno de los otros 426 resultados positivos o informativos. Hay **un cambio aceptado y declarado**: el kiosco conserje sin sesión, si prod hoy no tiene RLS en `organizations`. H4, H5 y H6 no son pequeños y quedan como follow-up.
+4. **La propuesta `20261129030000` cierra H1, H2, H3, H7 y H8** (68 casos), sin cambiar ninguno de los otros 428 resultados positivos o informativos. Hay **un cambio aceptado y declarado**: el kiosco conserje sin sesión, si prod hoy no tiene RLS en `organizations`. H4, H5 y H6 no son pequeños y quedan como follow-up.
 5. **Qué falta para cerrar BAW-1:**
    - el OK de Fran a este PR;
    - el PRE-FLIGHT de solo lectura de la propuesta en prod, más la decisión del kiosco;
@@ -43,17 +43,21 @@
 - **Anti falso verde:**
   - Un INSERT negativo solo cuenta si su control como postgres funciona.
   - En DML, un error de integridad posterior a RLS cuenta como «permitido».
-  - Un `42501` con privilegios parciales de columna cuenta como `ERROR` (no concluyente), y hay un chequeo GLOBAL de grants por columna.
+  - Un `42501` con privilegios parciales de columna cuenta como `ERROR` (no concluyente). Hay chequeos GLOBAL de grants por columna en tablas y vistas.
+  - Una sonda INFO que da error también es `ERROR`.
   - Cada sonda corre en una subtransacción revertida.
   - Ningún actor puede ser platform admin.
   - Las exenciones son por caso exacto; un XPASS rompe CI.
 - **Prueba de mutación** (detalle en `tests/rls/README.md`). La suite se pone roja con:
   - un `allow_all`, RLS apagado o una policy con fuga;
-  - una tabla nueva sin RLS, también si solo hereda la org por `unit_id`;
+  - una tabla nueva sin RLS, también si solo hereda la org por `unit_id` o la referencia con otro nombre (`workspace_id`);
+  - una vista *definer* con SELECT solo por columna;
+  - `service_role` sin acceso a la proyección de `/apply` o sin EXECUTE en sus RPC;
   - una tabla con fuga oculta tras grants por columna;
   - una vista pública sin su filtro de visibilidad;
   - una regresión de otro actor en una tabla que ya tiene XFAIL;
   - una RPC `SECURITY DEFINER` nueva.
+- **Contraprueba:** una tabla con FK compuesta `(unit_id, org_id)` correcta queda **verde y sin ERROR**; sus cruces cuentan como denegados por constraint.
 
 ## 2 · Evidencia del recorrido mínimo (A → org B; B → org A es simétrico)
 
@@ -70,7 +74,8 @@
 | A | A | A | tenant_applications | SELECT_OWN / INSERT_OWN | denied (por diseño) | PASS |
 | A | A | B | tenant_applications | SELECT (incl. por token) / INSERT / UPDATE status=approved / DELETE | denied | PASS |
 | anon | — | B | tenant_applications | SELECT por token / SELECT todas / INSERT intake / UPDATE por token | denied | PASS |
-| server | — | B | tenant_applications | CONTROL: carga por token válido / token inválido | 1 fila / 0 | PASS |
+| server | — | B | tenant_applications | CONTROL: proyección real de la página con token válido (exactamente esa fila) / token inválido | 1 / 0 | PASS |
+| server | — | B | rpc:touch_agent_credential / fn_unit_is_available | CONTROL: el servidor conserva EXECUTE (y registra last_used_at) | allowed | PASS |
 | A | A | B | org_members | autoalta como pm_owner / mover su membresía / ver miembros | denied | PASS |
 | A | A | — | platform_admins | INSERT_SELF / reclamar fila existente | denied | PASS |
 | O | — | A | property_owners | ver / editar su propia fila (portal) | allowed | PASS |
@@ -81,7 +86,7 @@
 
 **`tenant_applications` está denegado por diseño.** Tras `20261001020000` no hay policy para anon ni para authenticated. `/apply/[token]/page.tsx:30-37` e `/api/intake` usan service-role con `.eq('token')`; `/api/applications` usa service-role con `.eq('org_id', auth.orgId)`.
 
-**Lo que esta prueba no cubre del flujo `/apply/<token>`:** el recorrido HTTP completo (Next + PostgREST + GoTrue). El job solo levanta Postgres; los dos controles `server` cubren la query de servidor.
+**Lo que esta prueba no cubre del flujo `/apply/<token>`:** el recorrido HTTP completo (Next + PostgREST + GoTrue). El job solo levanta Postgres; los controles `server` cubren la query de servidor con su proyección real.
 
 La salida completa (actor, org, operación, resultado, detalle) está en el artefacto `baw1-rls-aislamiento` (`1-cadena-actual/rls-results.csv`) y en el resumen del job.
 
@@ -139,11 +144,13 @@ ROLLBACK;
   - Mientras tanto, mitigación operativa: borrar la membresía en vez de desactivarla.
   - Relacionado (mismo tenant, fuera de BAW-1): un `owner` legacy **activo** también puede insertar credenciales directo por PostgREST, sin `ISSUABLE_SCOPES` (#173).
 
-### H5 · Fila propia que apunta a padres de otra org — alta para disponibilidad (128 casos, 21 tablas)
+### H5 · Fila propia que apunta a padres de otra org — alta para disponibilidad (272 casos, 23 tablas)
 
 - **Causa:** las FKs no pasan por RLS y las policies validan solo el `org_id` de la fila.
-- **Alta nueva (20 tablas):** `agent_actions`, `agent_runs`, `ancillary_assets`, `ancillary_charges`, `contracts`, `crm_opportunities`, `engagements`, `expenses`, `incidents`, `owner_invites`, `ownership_stakes`, `payment_ledger`, `payment_receipts`, `payments`, `reservations`, `service_rates`, `stay_occupants`, `unit_blocks`, `unit_rate_overrides` y `units`.
-- **Re-apuntar una fila existente con UPDATE (17 tablas):** las mismas menos `agent_actions`, `ownership_stakes`, `payment_ledger` y `stay_occupants` (que no lo permiten), más `agent_approvals`.
+- **Método:** se prueba cada columna padre por separado, para que una FK correcta no oculte otra.
+- **Alta nueva (22 tablas):** `agent_actions`, `agent_runs`, `ancillary_assets`, `ancillary_charges`, `contracts`, `crm_opportunities`, `engagements`, `expenses`, `incidents`, `media_assets` (`unit_space_id`), `owner_invites`, `ownership_stakes`, `payment_ledger`, `payment_receipts`, `payments`, `reservations`, `service_rates`, `stay_occupants`, `unit_blocks`, `unit_rate_overrides`, `unit_spaces` (`cover_asset_id`) y `units`.
+- **Re-apuntar una fila existente con UPDATE (21 tablas):** las mismas menos `agent_actions` y `payment_ledger`, más `agent_approvals`.
+- **Detalle por columna:** en `rls_test.results` (`INSERT_OWN_SCOPE_OTHER_PARENT:<col>`, `UPDATE_REPARENT_TO_OTHER:<col>`).
 - **Reproducción probada:**
 
   ```sql
@@ -159,7 +166,7 @@ ROLLBACK;
   - Lo mismo con `unit_blocks` y `unit_rate_overrides`.
   - Los ids de unidades publicadas son públicos (`v_public_units.id`).
   - El riel de agentes ya valida esto en código (`src/lib/agents/v1/org-refs.ts`); el navegador no.
-- **Arreglo (no es pequeño):** FKs compuestas `(unit_id, org_id) → units(id, org_id)` o triggers. La sonda ya acepta ese arreglo: si la referencia cruzada la rechaza una constraint, incluso para postgres, cuenta como `denied`. Prioridad: `reservations`, `unit_blocks`, `unit_rate_overrides`, `reservation_holds` y `contracts`.
+- **Arreglo (no es pequeño):** FKs compuestas `(unit_id, org_id) → units(id, org_id)` o triggers. La suite ya acepta ese arreglo, verificado con una FK compuesta sintética: si una constraint rechaza la referencia cruzada (o la fila mixta de CROSS) incluso para postgres, y la forma coherente sí entra, cuenta como `denied`. Prioridad: `reservations`, `unit_blocks`, `unit_rate_overrides`, `reservation_holds` y `contracts`.
 
 ### H6 · RPC `user_org_ids(uid)` / `user_is_org_admin(uid, org)` — baja (8 casos)
 
@@ -195,9 +202,9 @@ ROLLBACK;
 [`BAW-1-20261129030000_rls_aislamiento_propuesta.sql`](BAW-1-20261129030000_rls_aislamiento_propuesta.sql) cierra H1, H2, H3, H7 y H8.
 
 - **Evidencia:** en cada corrida de CI, el paso «cadena + propuesta» aplica el archivo en la base efímera y vuelve a correr la suite. Resultado:
-  - los 68 casos de esos huecos pasan (los XFAIL bajan de 367 a 299);
-  - de los 427 resultados positivos o informativos, 426 son idénticos a la cadena actual;
-  - el único que cambia es el kiosco, declarado en la cabecera (`rls-test-accepts-change`). Un cambio no declarado, o declarado que no ocurre, pone CI en rojo;
+  - los 68 casos de esos huecos pasan (los XFAIL bajan de 511 a 443);
+  - de los 429 resultados positivos o informativos, 428 son idénticos a la cadena actual;
+  - el único que cambia es el kiosco, declarado en la cabecera con su transición exacta (`rls-test-accepts-change: …|allowed->denied`). Un cambio no declarado, con otra transición, o declarado que no ocurre, pone CI en rojo;
   - no aparece ningún FAIL nuevo.
 - **Alcance de la afirmación:** cubre los flujos que la suite ejecuta: positivos genéricos por tabla, `tasks`, propietario con portal y kiosco. No cubre flujos HTTP ni de servicio.
 - **Para adoptarla:** sigue los pasos de su cabecera (PRE-FLIGHT de solo lectura, decisión del kiosco, `git mv` a `supabase/migrations/`, quitar los XFAIL H1/H2/H3/H7/H8 y agregar el sha256). Requiere el OK de Fran (CLAUDE.md §1.4).

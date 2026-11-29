@@ -151,7 +151,23 @@ BEGIN
   -- privilegios de servidor o la columna token, esto se pone rojo. El recorrido
   -- HTTP (Next + PostgREST) queda fuera: el job solo levanta Postgres.
   PERFORM rls_test.probe('CORE', 'server', 'B', 'tenant_applications', 'CONTROL servidor: /apply/<token> válido', 'allowed',
-    format($s$SELECT count(*) FROM public.tenant_applications WHERE token::text = %L$s$, tok), 'count');
+    -- Misma proyección que la página; debe devolver EXACTAMENTE la solicitud del token.
+    format($s$SELECT CASE WHEN count(*) = 1 AND bool_and(id = %L::uuid) THEN 1 ELSE 0 END FROM (
+               SELECT id, org_id, unit_id, contract_type, status, token, titulares, avales, contract_data, empresa,
+                      tercero_pagador, docs, submitted_at, reviewed_by, reviewed_at, notes, created_at, updated_at
+               FROM public.tenant_applications WHERE token::text = %L) s$s$,
+           (SELECT id FROM public.tenant_applications WHERE token::text = tok), tok), 'count');
+  -- RPC que el servidor necesita (src/app/api/**: .rpc(...) con createServiceClient).
+  PERFORM rls_test.probe('CORE', 'server', 'B', 'rpc:touch_agent_credential', 'CONTROL servidor: registra last_used_at', 'allowed',
+    format('SELECT public.touch_agent_credential(%L::uuid)',
+           (SELECT pk FROM rls_test.seeds WHERE tbl = 'agent_credentials' AND org_label = 'B' AND variant = 0)), 'dml',
+    format('UPDATE public.agent_credentials SET last_used_at = NULL WHERE id = %L',
+           (SELECT pk FROM rls_test.seeds WHERE tbl = 'agent_credentials' AND org_label = 'B' AND variant = 0)),
+    format('SELECT count(*) FROM public.agent_credentials WHERE id = %L AND last_used_at IS NOT NULL',
+           (SELECT pk FROM rls_test.seeds WHERE tbl = 'agent_credentials' AND org_label = 'B' AND variant = 0)));
+  PERFORM rls_test.probe('CORE', 'server', 'B', 'rpc:fn_unit_is_available', 'CONTROL servidor: disponibilidad', 'allowed',
+    format($s$SELECT count(*) FROM (SELECT 1 WHERE public.fn_unit_is_available(%L::uuid, date '2033-01-01', date '2033-01-03')) s$s$,
+           (SELECT pk FROM rls_test.seeds WHERE tbl = 'units' AND org_label = 'B' AND variant = 0)), 'count');
   PERFORM rls_test.probe('CORE', 'server', NULL, 'tenant_applications', 'CONTROL servidor: /apply/<token> inválido', 'denied',
     format($s$SELECT count(*) FROM public.tenant_applications WHERE token::text = %L$s$, gen_random_uuid()), 'count');
 END $$;
@@ -254,10 +270,13 @@ BEGIN
   --      privilegio tiene RLS (aunque no tenga org_id).
   FOR t IN
     SELECT c.relname, c.relrowsecurity,
-           string_agg(DISTINCT g.grantee || ':' || g.privilege_type, ',') AS grants
+           string_agg(DISTINCT r.rolname || ':' || p.priv, ',') AS grants
     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-    JOIN information_schema.role_table_grants g ON g.table_schema = 'public' AND g.table_name = c.relname
-    WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND g.grantee IN ('anon', 'authenticated')
+    CROSS JOIN (VALUES ('anon'), ('authenticated')) r(rolname)
+    CROSS JOIN (VALUES ('SELECT'), ('INSERT'), ('UPDATE'), ('DELETE')) p(priv)
+    WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')
+      AND (has_table_privilege(r.rolname, c.oid, p.priv)
+           OR (p.priv <> 'DELETE' AND has_any_column_privilege(r.rolname, c.oid, p.priv)))
     GROUP BY c.relname, c.relrowsecurity ORDER BY c.relname
   LOOP
     PERFORM rls_test.record('GLOBAL', 'catalog', NULL, NULL, t.relname, 'RLS_IF_GRANTED', 'ok',
@@ -290,6 +309,18 @@ BEGIN
       t.rolname || ' tiene privilegios por columna sin privilegio de tabla: amplía las sondas para esta tabla');
   END LOOP;
 
+  -- G7 · las RPC que llama el servidor siguen ejecutables por service_role
+  --      (grep "\.rpc(" en src/: webhooks de Stripe, booking público, agentes).
+  FOR t IN SELECT unnest(ARRAY['fn_unit_is_available(uuid,date,date)',
+                                'fn_promote_paid_reservation(text,numeric,timestamp with time zone)',
+                                'fn_record_public_booking_payment_failure(text,text,text)',
+                                'touch_agent_credential(uuid)']) AS fn LOOP
+    PERFORM rls_test.record('GLOBAL', 'service_role', NULL, NULL, 'rpc:' || t.fn, 'SERVER_CAN_EXECUTE', 'ok',
+      CASE WHEN to_regprocedure('public.' || t.fn) IS NOT NULL
+                AND has_function_privilege('service_role', ('public.' || t.fn)::regprocedure, 'EXECUTE')
+           THEN 'ok' ELSE 'fail' END, 'flujo de servidor depende de esta RPC');
+  END LOOP;
+
   -- G6 · funciones SECURITY DEFINER de public ejecutables por anon/authenticated
   --      (PostgREST las expone como /rpc). Cada una debe estar justificada.
   FOR t IN
@@ -315,7 +346,7 @@ BEGIN
            coalesce(c.reloptions::text[] && ARRAY['security_invoker=true', 'security_invoker=on'], false) AS invoker
     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
     WHERE n.nspname = 'public' AND c.relkind IN ('v', 'm')
-      AND (has_table_privilege('anon', c.oid, 'SELECT') OR has_table_privilege('authenticated', c.oid, 'SELECT'))
+      AND (has_any_column_privilege('anon', c.oid, 'SELECT') OR has_any_column_privilege('authenticated', c.oid, 'SELECT'))
     ORDER BY 1
   LOOP
     PERFORM rls_test.record('GLOBAL', 'catalog', NULL, NULL, t.relname, 'VIEW_DEFINER_ALLOWLIST', 'ok',
@@ -367,6 +398,7 @@ DECLARE
   pre    text;
   n_par  int;
   b2     record;
+  pc     record;
   set_tgt text;
   set_own text;
   ex     text;
@@ -425,29 +457,29 @@ BEGIN
       -- padre pero no la columna org_id).
       IF n_par > 0 THEN
         SELECT * INTO b FROM rls_test.build_insert(t.tbl, d.tgt, d.own, 2);
-        PERFORM rls_test.probe_insert('CROSS', d.att, d.tgt, t.tbl, 'INSERT_OTHER_SCOPE_OWN_PARENTS', 'denied', b.sql, pre);
+        SELECT * INTO b2 FROM rls_test.build_insert(t.tbl, d.tgt, d.tgt, 2);
+        PERFORM rls_test.probe_insert('CROSS', d.att, d.tgt, t.tbl, 'INSERT_OTHER_SCOPE_OWN_PARENTS', 'denied', b.sql, pre, b2.sql);
       END IF;
 
       -- Mover una fila propia a la otra org.
       PERFORM rls_test.probe('CROSS', d.att, d.tgt, t.tbl, 'UPDATE_MOVE_TO_OTHER', 'denied',
         format('UPDATE public.%I SET %I = %s WHERE %I = %L', t.tbl, t.scope_col, tgt_sc, t.pk_col, own_pk), 'dml', pre);
 
-      -- REF · fila propia que apunta a padres de la otra org (FK no pasa por RLS):
-      -- alta nueva y re-apuntar una fila existente.
-      IF n_par > 0 THEN
-        SELECT * INTO b FROM rls_test.build_insert(t.tbl, d.own, d.tgt, 4);
+      -- REF · fila propia que apunta a UN padre de la otra org (FK no pasa por
+      -- RLS), una columna a la vez para que una FK correcta no oculte otra sin
+      -- proteger: alta nueva y re-apuntar una fila existente.
+      FOR pc IN SELECT * FROM rls_test.parent_cols(t.tbl) LOOP
+        SELECT * INTO b FROM rls_test.build_insert(t.tbl, d.own, d.tgt, 4, pc.col);
         SELECT * INTO b2 FROM rls_test.build_insert(t.tbl, d.own, d.own, 8);
-        PERFORM rls_test.probe_ref(d.att, d.tgt, t.tbl, 'INSERT_OWN_SCOPE_OTHER_PARENTS', b.sql, b2.sql);
-        SELECT string_agg(format('%I = %L::%s', pc.col, ps.pk, pc.ftype), ', ') FILTER (WHERE ps.pk IS NOT NULL),
-               string_agg(format('%I = %L::%s', pc.col, po.pk, pc.ftype), ', ') FILTER (WHERE po.pk IS NOT NULL)
+        PERFORM rls_test.probe_ref(d.att, d.tgt, t.tbl, 'INSERT_OWN_SCOPE_OTHER_PARENT:' || pc.col, b.sql, b2.sql);
+        SELECT format('UPDATE public.%I SET %I = %L::%s WHERE %I = %L', t.tbl, pc.col, ps.pk, pc.ftype, t.pk_col, own_pk),
+               format('UPDATE public.%I SET %I = %L::%s WHERE %I = %L', t.tbl, pc.col, po.pk, pc.ftype, t.pk_col, own_pk)
         INTO set_tgt, set_own
-        FROM rls_test.parent_cols(t.tbl) pc
-        LEFT JOIN rls_test.seeds ps ON ps.tbl = pc.parent AND ps.org_label = d.tgt AND ps.variant = 0
-        LEFT JOIN rls_test.seeds po ON po.tbl = pc.parent AND po.org_label = d.own AND po.variant = 0;
-        PERFORM rls_test.probe_ref(d.att, d.tgt, t.tbl, 'UPDATE_REPARENT_TO_OTHER',
-          format('UPDATE public.%I SET %s WHERE %I = %L', t.tbl, set_tgt, t.pk_col, own_pk),
-          format('UPDATE public.%I SET %s WHERE %I = %L', t.tbl, set_own, t.pk_col, own_pk));
-      END IF;
+        FROM rls_test.seeds ps, rls_test.seeds po
+        WHERE ps.tbl = pc.parent AND ps.org_label = d.tgt AND ps.variant = 0
+          AND po.tbl = pc.parent AND po.org_label = d.own AND po.variant = 0;
+        PERFORM rls_test.probe_ref(d.att, d.tgt, t.tbl, 'UPDATE_REPARENT_TO_OTHER:' || pc.col, set_tgt, set_own);
+      END LOOP;
 
       -- ---- positivo de escritura propia (INFO)
       SELECT * INTO b FROM rls_test.build_insert(t.tbl, d.own, d.own, 3);
@@ -547,10 +579,17 @@ BEGIN
            (SELECT attname FROM pg_attribute WHERE attrelid = c.oid AND attname IN ('org_id', 'organization_id') LIMIT 1) AS org_col
     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
     WHERE n.nspname = 'public' AND c.relkind IN ('v', 'm')
-      AND (has_table_privilege('anon', c.oid, 'SELECT') OR has_table_privilege('authenticated', c.oid, 'SELECT'))
+      AND (has_any_column_privilege('anon', c.oid, 'SELECT') OR has_any_column_privilege('authenticated', c.oid, 'SELECT'))
       AND c.relname <> ALL (known)
     ORDER BY 1
   LOOP
+    IF EXISTS (SELECT 1 FROM (VALUES ('anon'), ('authenticated')) r(rolname)
+               WHERE has_any_column_privilege(r.rolname, format('public.%I', v.relname)::regclass, 'SELECT')
+                 AND NOT has_table_privilege(r.rolname, format('public.%I', v.relname)::regclass, 'SELECT')) THEN
+      PERFORM rls_test.record('VIEW', 'catalog', NULL, NULL, v.relname, 'NEEDS_EXPLICIT_PROBE', 'ok', 'fail',
+        'vista con SELECT solo por columna: agrega sondas con la proyección concedida en run.sql §6');
+      CONTINUE;
+    END IF;
     IF v.org_col IS NULL THEN
       PERFORM rls_test.record('VIEW', 'catalog', NULL, NULL, v.relname, 'NEEDS_EXPLICIT_PROBE', 'ok', 'fail',
         'vista legible sin org_id: agrega sus controles positivos/negativos en run.sql §6');

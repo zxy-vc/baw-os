@@ -13,7 +13,8 @@
 #       Aplica <archivo.sql> a la base efímera, vuelve a correr y exige que:
 #         · los huecos de su línea "-- rls-test-closes: H…" queden PASS
 #           (se quitan de los fallos esperados antes de evaluar);
-#         · ningún resultado positivo cambie respecto de la corrida base.
+#         · ningún resultado positivo/INFO cambie respecto de la corrida base, salvo
+#           los declarados como "-- rls-test-accepts-change: SEC|ACTOR|TABLA|OP|antes->después — razón".
 # Env:
 #   RLS_PSQL  comando psql (default: docker exec -i supabase_db_baw-os psql -U postgres -d postgres)
 set -euo pipefail
@@ -59,11 +60,12 @@ psqlq -c "select rls_test.finalize()" > /dev/null
 if [ -n "$proposal" ]; then
   # Cambios aceptados declarados en la propuesta (flujos legítimos que la
   # propuesta cambia a sabiendas y que requieren decisión humana).
-  psqlq -c "create table rls_test.accepted_changes (section text, actor text, tbl text, operation text, reason text)"
+  psqlq -c "create table rls_test.accepted_changes (section text, actor text, tbl text, operation text, from_outcome text, to_outcome text, reason text)"
   sed -n 's/^-- rls-test-accepts-change: *//p' "$proposal" | while IFS= read -r line; do
     key="${line%% — *}"; reason="${line#* — }"
-    IFS='|' read -r a_sec a_act a_tbl a_op <<<"$key"
-    psqlq -c "insert into rls_test.accepted_changes values (\$q\$$a_sec\$q\$, \$q\$$a_act\$q\$, \$q\$$a_tbl\$q\$, \$q\$$a_op\$q\$, \$q\$$reason\$q\$)"
+    IFS='|' read -r a_sec a_act a_tbl a_op a_tr <<<"$key"
+    a_from="${a_tr%%->*}"; a_to="${a_tr#*->}"
+    psqlq -c "insert into rls_test.accepted_changes values (\$q\$$a_sec\$q\$, \$q\$$a_act\$q\$, \$q\$$a_tbl\$q\$, \$q\$$a_op\$q\$, \$q\$$a_from\$q\$, \$q\$$a_to\$q\$, \$q\$$reason\$q\$)"
   done
   # Todo resultado positivo/informativo (lo que cada actor SÍ puede hacer, y las
   # denegaciones INFO) debe ser idéntico a la cadena actual, salvo lo aceptado.
@@ -81,6 +83,7 @@ if [ -n "$proposal" ]; then
     left join rls_test.accepted_changes ac
       on ac.section = coalesce(n.section, b.section) and ac.actor = coalesce(n.actor, b.actor)
      and ac.tbl = coalesce(n.tbl, b.tbl) and ac.operation = coalesce(n.operation, b.operation)
+     and ac.from_outcome = coalesce(b.outcome, 'ausente') and ac.to_outcome = coalesce(n.outcome, 'ausente')
     where n.outcome is distinct from b.outcome;
     insert into rls_test.results (section, actor, tbl, operation, expected, outcome, status, detail)
     select 'PROPOSAL', ac.actor, ac.tbl, ac.operation, 'cambio', 'sin cambio', 'FAIL',

@@ -18,7 +18,7 @@
 -- --with-proposal). Ver docs/audits/BAW-1-aislamiento-rls.md.
 --
 -- rls-test-closes: H1 H2 H3 H7 H8
--- rls-test-accepts-change: CORE|anon|organizations|KIOSK_SLUG_LOOKUP (conserje) — H1 deja sin org al kiosco conserje sin sesión si prod hoy NO tiene RLS en organizations; decidir antes de adoptar (ver PRE-FLIGHT)
+-- rls-test-accepts-change: CORE|anon|organizations|KIOSK_SLUG_LOOKUP (conserje)|allowed->denied — H1 deja sin org al kiosco conserje sin sesión si prod hoy NO tiene RLS en organizations; decidir antes de adoptar (ver PRE-FLIGHT)
 -- Fuera de esta propuesta (no son pequeños): H4 miembros desactivados, H5
 -- referencias a padres de otra org, H6 RPC user_org_ids/user_is_org_admin.
 -- =============================================================================

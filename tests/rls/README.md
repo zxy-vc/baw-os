@@ -26,7 +26,7 @@ bash tests/rls/run.sh --with-proposal docs/audits/BAW-1-20261129030000_rls_aisla
 | `CORE` | Sanidad de la simulación (`auth.uid()` = `sub`, sin BYPASSRLS). `tasks` y housekeeping con las mismas formas de query que `tasks/page.tsx` y `housekeeping/page.tsx`. `tenant_applications` y el flujo `/apply/<token>`: anon, más dos CONTROLES de la query de servidor con `service_role`, que nunca actúa como actor de aislamiento. Escalamiento: `org_members`, `platform_admins`, `organizations`, `property_owners` (incluido el propietario con portal O) y las RPC `SECURITY DEFINER` con efecto sobre la otra org. Kiosco conserje (INFO). |
 | `GLOBAL` | Catálogo: RLS habilitado en toda tabla con datos de tenant y en toda tabla con GRANT a anon/authenticated. Ninguna policy `true` fuera de service_role. Sin grants solo por columna en tablas tenant. Vistas *definer* solo en la allowlist pública. Inventario de RPC `SECURITY DEFINER` ejecutables por anon/authenticated. Tablas sin tenant (agents, stripe_*, …): nadie lee ni escribe. |
 | `CROSS` | **Todas** las tablas de `public` con `org_id`/`organization_id`, con FK a `auth.users`, o que heredan la org por una FK obligatoria a una tabla tenant (`scope_kind=parent`), descubiertas en `pg_catalog`, en ambas direcciones (A→B, B→A). Actores con `pm_owner` y con el rol legacy `owner`. Casos: `SELECT_OTHER` (no ve ninguna fila fuera de su org), `INSERT_OTHER`, `INSERT_OTHER_SCOPE_OWN_PARENTS`, `UPDATE_OTHER`, `DELETE_OTHER` y `UPDATE_MOVE_TO_OTHER`. Los positivos propios quedan como `INFO`. |
-| `REF` | Fila propia que apunta a padres (unidad, contrato…) de la otra org, por alta nueva o re-apuntando con UPDATE. Lleva un control de forma (padres propios) y un control cruzado como postgres: si una FK compuesta o un trigger rechaza la referencia incluso a postgres, cuenta como denegado. |
+| `REF` | Fila propia que apunta a UN padre (unidad, contrato…) de la otra org, una columna a la vez, por alta nueva o re-apuntando con UPDATE. Lleva un control de forma (padres propios) y un control cruzado como postgres: si una FK compuesta o un trigger rechaza la referencia incluso a postgres, cuenta como denegado. |
 | `ANON` | anon no lee, inserta, actualiza ni borra nada de ninguna org. |
 | `EX` | C (`pm_owner`) y C2 (`owner` legacy), miembros de B desactivados (`is_active=false`, el botón Activo/Inactivo de /settings), ya no ven ni escriben nada de B. |
 | `VIEW` | Se publican la unidad y el edificio de B, con una foto pública y otra interna. Las vistas públicas deben mostrar lo publicado (control positivo) y ocultar lo no publicado y lo interno. Cualquier otra vista legible necesita `org_id` o sondas explícitas. |
@@ -40,7 +40,7 @@ bash tests/rls/run.sh --with-proposal docs/audits/BAW-1-20261129030000_rls_aisla
 - **Ningún actor es platform admin.** Las policies tienen `OR platform_admins`; si un actor lo fuera, la fixture aborta.
 - **Cobertura por catálogo.** Una tabla nueva con `org_id` entra sola al barrido. Si no se puede sembrar, sale `FIXTURE/SEED` en rojo hasta ajustar `rls_test.override()`.
 - **Fallos esperados honestos y exactos.** `expected-failures.sql` lista los huecos documentados (`XFAIL`), cada uno por (sección, tabla, operación, actor), sin comodines. Si un caso listado deja de fallar, sale `XPASS` y CI se pone rojo. Si otro actor u otra operación empieza a fallar en una tabla que ya tiene huecos, sale `FAIL`.
-- **`--with-proposal`.** Compara todos los positivos e INFO con la cadena actual. Un cambio solo se tolera si la propuesta lo declara (`-- rls-test-accepts-change: SECCIÓN|ACTOR|TABLA|OPERACIÓN — razón`); un cambio declarado que no ocurre también falla.
+- **`--with-proposal`.** Compara todos los positivos e INFO con la cadena actual. Un cambio solo se tolera si la propuesta lo declara con su transición (`-- rls-test-accepts-change: SECCIÓN|ACTOR|TABLA|OPERACIÓN|antes->después — razón`); un cambio declarado que no ocurre también falla.
 - **Mutación verificada.** La suite se puso roja con cada una de estas mutaciones:
   - `allow_all` en `tasks`;
   - RLS apagado en `units`;
@@ -50,7 +50,12 @@ bash tests/rls/run.sh --with-proposal docs/audits/BAW-1-20261129030000_rls_aisla
   - una tabla con policy con fuga oculta tras grants por columna;
   - `v_public_unit_media` sin su filtro de visibilidad;
   - `units_insert` abierta al rol legacy, en una tabla que ya tenía XFAIL para otros actores;
-  - una RPC `SECURITY DEFINER` nueva para authenticated.
+  - una RPC `SECURITY DEFINER` nueva para authenticated;
+  - una vista *definer* con SELECT solo por columna;
+  - una tabla con `workspace_id → organizations` sin RLS;
+  - `service_role` sin acceso a la proyección de `/apply` o sin EXECUTE en `touch_agent_credential`.
+- **Contraprueba.** Una FK compuesta `(unit_id, org_id)` correcta queda verde y sin ERROR: el cruce cuenta como denegado por constraint.
+- **INFO con error = ERROR.** Las excepciones de `--with-proposal` se fijan a la transición exacta (`antes->después`).
 
 ## Mantenimiento
 

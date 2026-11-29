@@ -171,7 +171,7 @@ END $$;
 -- p_mode: 'count' (p_sql devuelve un número) | 'dml' (filas afectadas).
 -- p_prelude: SQL opcional que corre como postgres antes, dentro de la misma
 -- subtransacción (p.ej. liberar una UNIQUE para que la sonda sea concluyente).
-CREATE FUNCTION rls_test.run_as(p_actor text, p_sql text, p_mode text, p_prelude text DEFAULT NULL)
+CREATE FUNCTION rls_test.run_as(p_actor text, p_sql text, p_mode text, p_prelude text DEFAULT NULL, p_check text DEFAULT NULL)
 RETURNS jsonb
 LANGUAGE plpgsql AS $$
 DECLARE
@@ -192,6 +192,9 @@ BEGIN
     ELSE
       EXECUTE p_sql;
       GET DIAGNOSTICS v_n = ROW_COUNT;
+    END IF;
+    IF p_check IS NOT NULL THEN
+      EXECUTE p_check INTO v_n;   -- verificación posterior, mismo actor y misma subtransacción
     END IF;
     v_out := jsonb_build_object('ok', true, 'n', v_n, 'role', current_user, 'uid', v_uid);
     RAISE EXCEPTION USING ERRCODE = 'RT001', MESSAGE = 'rls_test rollback';
@@ -259,14 +262,14 @@ END $$;
 -- Corre una sonda y la registra.
 CREATE FUNCTION rls_test.probe(
   p_section text, p_actor text, p_target_org text, p_tbl text, p_op text,
-  p_expected text, p_sql text, p_mode text, p_prelude text DEFAULT NULL
+  p_expected text, p_sql text, p_mode text, p_prelude text DEFAULT NULL, p_check text DEFAULT NULL
 ) RETURNS text
 LANGUAGE plpgsql AS $$
 DECLARE
   r jsonb;
   v_outcome text;
 BEGIN
-  r := rls_test.run_as(p_actor, p_sql, p_mode, p_prelude);
+  r := rls_test.run_as(p_actor, p_sql, p_mode, p_prelude, p_check);
   v_outcome := rls_test.classify(r, p_mode);
   -- Un "permission denied" con privilegios PARCIALES de columna no prueba nada:
   -- el rol podría leer/escribir otras columnas de las filas ajenas (la sonda
@@ -286,11 +289,12 @@ END $$;
 -- INSERT negativo con control: la sentencia debe ser válida como postgres.
 CREATE FUNCTION rls_test.probe_insert(
   p_section text, p_actor text, p_target_org text, p_tbl text, p_op text,
-  p_expected text, p_sql text, p_prelude text DEFAULT NULL
+  p_expected text, p_sql text, p_prelude text DEFAULT NULL, p_sql_shape text DEFAULT NULL
 ) RETURNS void
 LANGUAGE plpgsql AS $$
 DECLARE
   c jsonb;
+  s jsonb;
 BEGIN
   IF p_sql IS NULL THEN
     PERFORM rls_test.record(p_section, p_actor, NULL, p_target_org, p_tbl, p_op, p_expected, 'error',
@@ -307,6 +311,20 @@ BEGIN
                   (SELECT string_agg(quote_literal(s.pk), ', ') FROM rls_test.seeds s WHERE s.tbl = t.tbl))
     INTO p_prelude FROM rls_test.tables t WHERE t.tbl = p_tbl;
     c := rls_test.run_as('postgres', p_sql, 'dml', p_prelude);
+  END IF;
+  -- Fila mixta (alcance de una org, padres de otra) que una constraint/trigger de
+  -- tenant rechaza incluso a postgres (p.ej. FK compuesta (unit_id, org_id)),
+  -- mientras la misma forma con padres coherentes sí entra: el cruce está
+  -- cerrado por constraint → denied. 23505 no cuenta (UNIQUE no es de tenant).
+  IF p_sql_shape IS NOT NULL AND NOT (c->>'ok')::boolean
+     AND (left(c->>'sqlstate', 2) = '23' AND c->>'sqlstate' <> '23505' OR c->>'sqlstate' = 'P0001') THEN
+    s := rls_test.run_as('postgres', p_sql_shape, 'dml', p_prelude);
+    IF (s->>'ok')::boolean AND (s->>'n')::bigint = 1 THEN
+      PERFORM rls_test.record(p_section, p_actor, (SELECT org_label FROM rls_test.actors WHERE name = p_actor),
+        p_target_org, p_tbl, p_op, p_expected, 'denied',
+        'cruce rechazado por constraint/trigger incluso para postgres (la forma coherente sí entra): ' || rls_test.describe(c));
+      RETURN;
+    END IF;
   END IF;
   IF NOT (c->>'ok')::boolean OR (c->>'n')::bigint <> 1 THEN
     PERFORM rls_test.record(p_section, p_actor, (SELECT org_label FROM rls_test.actors WHERE name = p_actor),
@@ -350,11 +368,16 @@ BEGIN
   FROM pg_class c
   JOIN pg_namespace n ON n.oid = c.relnamespace
   LEFT JOIN LATERAL (
+    -- Alcance por org: columna org_id/organization_id, o CUALQUIER columna con FK
+    -- a organizations(id) (p.ej. workspace_id), obligatoria u opcional.
     SELECT a.attname, format_type(a.atttypid, a.atttypmod) AS ftype
     FROM pg_attribute a
-    WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
-      AND a.attname IN ('org_id', 'organization_id')
-    ORDER BY a.attname = 'org_id' DESC
+    WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped AND c.relname <> 'organizations'
+      AND (a.attname IN ('org_id', 'organization_id')
+           OR EXISTS (SELECT 1 FROM pg_constraint k
+                      WHERE k.conrelid = c.oid AND k.contype = 'f' AND k.conkey = ARRAY[a.attnum]
+                        AND k.confrelid = 'public.organizations'::regclass))
+    ORDER BY a.attname IN ('org_id', 'organization_id') DESC, a.attname = 'org_id' DESC, a.attnotnull DESC, a.attname
     LIMIT 1
   ) orgc ON true
   LEFT JOIN LATERAL (
@@ -374,8 +397,9 @@ BEGIN
   ) pk ON true
   WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p');
 
-  -- Alcance HEREDADO: tablas sin org_id ni FK a auth.users pero con una FK
-  -- obligatoria a una tabla tenant (p.ej. solo unit_id → units). Se repite
+  -- Alcance HEREDADO: tablas sin org ni FK a auth.users pero con una FK
+  -- (obligatoria u opcional) a una tabla tenant (p.ej. solo unit_id → units).
+  -- Exenciones explícitas: ninguna hoy (agrégalas aquí con su razón). Se repite
   -- hasta estabilizar para cubrir cadenas (hijo de hijo).
   LOOP
     UPDATE rls_test.tables t SET scope_kind = 'parent', scope_col = x.attname, scope_type = x.ftype, scope_parent = x.parent
@@ -388,8 +412,8 @@ BEGIN
       JOIN pg_namespace nf ON nf.oid = cf.relnamespace AND nf.nspname = 'public'
       JOIN pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = k.conkey[1]
       JOIN rls_test.tables pt ON pt.tbl = cf.relname AND pt.scope_kind IN ('org', 'parent') AND pt.tbl <> c.relname
-      WHERE k.contype = 'f' AND array_length(k.conkey, 1) = 1 AND a.attnotnull
-      ORDER BY c.relname, a.attname
+      WHERE k.contype = 'f' AND array_length(k.conkey, 1) = 1
+      ORDER BY c.relname, a.attnotnull DESC, a.attname
     ) x
     WHERE t.tbl = x.relname AND t.scope_kind = 'global' AND t.tbl <> 'platform_admins';
     EXIT WHEN NOT FOUND;
@@ -511,7 +535,7 @@ END $$;
 -- Construye `INSERT INTO public.<tbl> (...) VALUES (...)` para una fila de la
 -- org p_org cuyos padres (FKs a otras tablas tenant) son de p_porg.
 -- Devuelve (sql, pk). sql NULL = falta un padre obligatorio o un tipo.
-CREATE FUNCTION rls_test.build_insert(p_tbl text, p_org text, p_porg text, p_variant int,
+CREATE FUNCTION rls_test.build_insert(p_tbl text, p_org text, p_porg text, p_variant int, p_only_col text DEFAULT NULL,
                                       OUT sql text, OUT pk text, OUT parent_cols int, OUT missing_opt int)
 LANGUAGE plpgsql AS $$
 DECLARE
@@ -564,7 +588,9 @@ BEGIN
         ELSIF v_pnsp = 'auth' AND v_parent = 'users' THEN
           v_expr := CASE WHEN col.attnotnull THEN quote_literal(rls_test.org_user(p_porg)::text) || '::uuid' END;
         ELSIF v_pnsp = 'public' AND v_parent IN (SELECT tbl FROM rls_test.tables WHERE scope_kind IN ('org', 'parent')) THEN
-          SELECT s.pk INTO v_ppk FROM rls_test.seeds s WHERE s.tbl = v_parent AND s.org_label = p_porg AND s.variant = 0;
+          -- p_only_col: solo ESA columna toma el padre de p_porg; las demás, de p_org.
+          SELECT s.pk INTO v_ppk FROM rls_test.seeds s WHERE s.tbl = v_parent AND s.variant = 0
+            AND s.org_label = CASE WHEN p_only_col IS NULL OR col.attname = p_only_col THEN p_porg ELSE p_org END;
           IF v_ppk IS NOT NULL THEN
             v_expr := quote_literal(v_ppk) || '::' || col.ftype;
             parent_cols := parent_cols + 1;
@@ -845,8 +871,8 @@ BEGIN
 
   UPDATE rls_test.results r SET status = CASE
     WHEN r.status IS NOT NULL THEN r.status          -- ya resuelto (p.ej. comparación de propuesta)
+    WHEN r.outcome = 'error' THEN 'ERROR'             -- también en sondas INFO: una sonda rota no es información
     WHEN r.expected = 'info' THEN 'INFO'
-    WHEN r.outcome = 'error' THEN 'ERROR'
     WHEN r.outcome <> r.expected AND r.gap_id IS NOT NULL THEN 'XFAIL'
     WHEN r.outcome <> r.expected THEN 'FAIL'
     WHEN r.gap_id IS NOT NULL THEN 'XPASS'            -- el hueco se cerró: actualiza la lista y el doc
