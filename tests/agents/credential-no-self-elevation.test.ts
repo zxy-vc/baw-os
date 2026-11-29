@@ -435,6 +435,25 @@ describe('#174 · el reclamo no tiene huecos', () => {
     expect(tables.occupants).toHaveLength(1)
   })
 
+  it('Discord: cerrar una copia del evento sin gastar la prueba apaga las re-entregas', async () => {
+    const dupId = '20000000-0000-4000-8000-0000000000d3'
+    tables.agent_interactions.push({
+      ...tables.agent_interactions.find((r) => r.id === INT.discordCommand)!,
+      id: dupId,
+    })
+    // El conector respondió una consulta y cerró la primera copia con el PATCH real.
+    const patch = await interactionPatchRoute.PATCH(
+      new NextRequest(`https://baw-os.test/api/v1/interactions/${INT.discordCommand}`, {
+        method: 'PATCH',
+        headers: { authorization: `Bearer ${KEYS.writer}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ status: 'completed', response: { text: 'saldo: 0' } }),
+      })
+    )
+    expect(patch.status).toBe(200)
+    await expectPending(await createOccupant(human(dupId)))
+    expect(tables.idempotency_keys).toHaveLength(0)
+  })
+
   it('si el reclamo falla por otra razón → aprobación, sin volver a consultar la política', async () => {
     const reads = wrapDb((table) => (table === 'idempotency_keys' ? { error: { code: 'XX000', message: 'boom' } } : undefined))
     await expectPending(await createOccupant(human(INT.appOwner)))

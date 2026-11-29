@@ -20,7 +20,8 @@
 //       · Discord (channel 'discord', 'APPLICATION_COMMAND'): el usuario de
 //         BaW al que DISCORD_ADMIN_USER_IDS mapea su discord_user_id
 //         (`<discord_id>:<baw_user_uuid>`), y la org es DISCORD_DEFAULT_ORG_ID.
-//         Sin mapeo, ninguna interacción de Discord sirve de prueba;
+//         Sin mapeo, ninguna interacción de Discord sirve de prueba. Si alguna
+//         copia del mismo evento (re-entrega) ya se cerró, tampoco;
 //   - es de UN solo uso: claimHumanProof la reclama atómicamente para la
 //     primera escritura que baja a AUTO; las siguientes van a aprobación. La
 //     clave del reclamo es el origen firmado: el uuid de la fila en el chat, el
@@ -169,6 +170,19 @@ export async function verifyHumanTrigger(
       const discordOrg = process.env.DISCORD_DEFAULT_ORG_ID || ''
       if (!discordOrg || row.org_id !== discordOrg) {
         return { ok: false, reason: 'author_cannot_command' }
+      }
+      // Re-entregas del mismo evento firmado crean otras filas: si alguna copia
+      // ya se cerró (completed/failed), el comando terminó y ninguna sirve.
+      const { data: closedCopies, error: closedErr } = await db
+        .from('agent_interactions')
+        .select('id')
+        .eq('org_id', auth.orgId)
+        .eq('agent_id', auth.agentId)
+        .eq('channel', 'discord')
+        .eq('interaction_id', row.interaction_id)
+        .in('status', ['completed', 'failed'])
+      if (closedErr || (closedCopies && closedCopies.length > 0)) {
+        return { ok: false, reason: 'interaction_not_found' }
       }
       const bawUserId = discordAdminUserMap().get(row.discord_user_id)
       if (!bawUserId || !(await userCanCommand(db, bawUserId, auth.orgId))) {
