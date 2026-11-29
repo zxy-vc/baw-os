@@ -292,6 +292,59 @@ describe('#192 · sondeo del badge: el conteo es de la org activa', () => {
     stop()
   })
 
+  it('dos lecturas de la MISMA compañía que se cruzan: gana la que se pidió después, no la que llega después', async () => {
+    const counts: number[] = []
+    const first = deferred()
+    const second = deferred()
+    const pending = [first, second]
+    vi.useFakeTimers()
+    try {
+      const stop = startUnreadPolling((c) => counts.push(c), {
+        fetchCount: () => pending.shift()!.promise,
+        target: null,
+        intervalMs: 1000,
+      })
+      await vi.advanceTimersByTimeAsync(1000) // segunda lectura con la primera aún en vuelo
+      second.resolve(2)
+      await vi.advanceTimersByTimeAsync(0)
+      first.resolve(5) // la más vieja llega al final
+      await vi.advanceTimersByTimeAsync(0)
+      expect(counts).toEqual([2])
+      stop()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('cambio de compañía justo antes del tick: dos lecturas de la nueva compañía cruzadas no dejan el conteo viejo', async () => {
+    const target = makeTarget()
+    const counts: number[] = []
+    const a = deferred()
+    const b1 = deferred()
+    const b2 = deferred()
+    const pending = [a, b1, b2]
+    vi.useFakeTimers()
+    try {
+      const stop = startUnreadPolling((c) => counts.push(c), {
+        fetchCount: () => pending.shift()!.promise,
+        target,
+        intervalMs: 1000,
+      })
+      await vi.advanceTimersByTimeAsync(999)
+      target.emit(ACTIVE_ORG_CHANGED_EVENT) // lectura inmediata de B (b1)…
+      await vi.advanceTimersByTimeAsync(1) // …y 1 ms después el tick pide otra (b2)
+      b2.resolve(2)
+      await vi.advanceTimersByTimeAsync(0)
+      b1.resolve(5)
+      a.resolve(9)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(counts).toEqual([0, 2])
+      stop()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('tras cambiar de compañía, un 401/500 (null) o un error de red dejan el badge en 0, no en el valor anterior', async () => {
     const target = makeTarget()
     const counts: number[] = []

@@ -1,8 +1,8 @@
 // BaW OS — Acciones de la página /ancillary-charges contra su API
 //
 // BAW-2 (#193): "terminar" un cargo pasa por el servidor (PATCH
-// /api/ancillary-charges), que exige membresía activa y resuelve la org activa
-// AL CONFIRMAR. Vive aparte de la página para poder probarlo sin DOM.
+// /api/ancillary-charges, que solo da de baja), que exige membresía activa y
+// resuelve la org activa AL CONFIRMAR. Vive aparte de la página para poder probarlo sin DOM.
 
 export interface EndChargeResult {
   ok: boolean

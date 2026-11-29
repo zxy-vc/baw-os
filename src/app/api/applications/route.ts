@@ -47,16 +47,18 @@ export async function POST(request: NextRequest) {
     const body = await request.json()
 
     // La unidad debe ser de la org del caller (antes se guardaba cualquier id).
-    const rejected = await rejectForeignRefs(supabase, auth.orgId, [
-      { table: 'units', id: body.unit_id || null, field: 'unit_id' },
-    ])
+    // El formulario manda '' cuando no hay unidad: es la única forma, junto con
+    // null o el campo ausente, de decir «sin unidad». 0, false u otro valor que
+    // no sea un id se rechaza (400) en vez de guardarse como «sin unidad».
+    const unitId: string | null = body.unit_id === '' || body.unit_id === undefined ? null : body.unit_id
+    const rejected = await rejectForeignRefs(supabase, auth.orgId, [{ table: 'units', id: unitId, field: 'unit_id' }])
     if (rejected) return rejected
 
     const { data, error } = await supabase
       .from('tenant_applications')
       .insert({
         org_id: auth.orgId,
-        unit_id: body.unit_id || null,
+        unit_id: unitId,
         contract_type: body.contract_type || null,
       })
       .select()

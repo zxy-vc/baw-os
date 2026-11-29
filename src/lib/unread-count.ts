@@ -54,29 +54,36 @@ export interface UnreadPollingOptions {
  *
  * El conteo es de la org activa, así que al cambiar de compañía (en esta
  * pestaña o en otra) el badge vuelve a 0 y se pide de nuevo. Una respuesta que
- * se pidió para la compañía anterior, o que llega tras detener el sondeo, se
- * descarta: nunca pisa el conteo actual.
+ * se pidió para la compañía anterior, que llega tras detener el sondeo, o que
+ * es anterior a otra ya entregada, se descarta: nunca pisa el conteo actual.
  */
 export function startUnreadPolling(onCount: (count: number) => void, opts: UnreadPollingOptions = {}): () => void {
   const fetchCount = opts.fetchCount ?? fetchUnreadCount
   const target: EventTargetLike | null =
     opts.target !== undefined ? opts.target : typeof window !== 'undefined' ? window : null
-  let generation = 0
+  // Cada lectura lleva un número de orden. Se entrega solo si no es anterior a
+  // la última entregada ni anterior al último cambio de compañía: así dos
+  // lecturas que se cruzan (de la misma org o de orgs distintas) nunca dejan
+  // en el badge el conteo más viejo.
+  let seq = 0
+  let lastDelivered = 0
+  let firstValid = 1
   let stopped = false
 
   const poll = async () => {
-    const requestedIn = generation
+    const mine = ++seq
     let count: number | null = null
     try {
       count = await fetchCount()
     } catch {
       count = null
     }
-    if (stopped || requestedIn !== generation || count === null) return
+    if (stopped || mine < firstValid || mine < lastDelivered || count === null) return
+    lastDelivered = mine
     onCount(count)
   }
   const onOrgChanged = () => {
-    generation += 1
+    firstValid = seq + 1
     onCount(0)
     void poll()
   }

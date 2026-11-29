@@ -165,6 +165,17 @@ describe('POST /api/applications', () => {
     }
   })
 
+  it.each([[0], [false], [{}], [['unit-a']], ['   ']])(
+    'unit_id %j no es un id: 400 y no se crea (ya no se guarda como «sin unidad»)',
+    async (unit_id) => {
+      const before = snapshot(tables)
+      const res = await create({ unit_id })
+      expect(res.status).toBe(400)
+      expect((await res.json()).error).toMatch(/unit_id inválido/)
+      expect(tables).toEqual(before)
+    },
+  )
+
   it('unidad de OTRA org → 404 y no se crea la aplicación', async () => {
     const before = snapshot(tables)
     const res = await create({ unit_id: 'unit-b' })

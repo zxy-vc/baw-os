@@ -381,17 +381,121 @@ describe('#193 · PATCH /api/ancillary-charges: terminar un cargo pasa por el se
   })
 
   it.each([
+    ['ended', 200],
     ['inactive', 200],
-    ['active', 200],
+    ['active', 400],
     ['deleted', 400],
     ['', 400],
     [null, 400],
     [7, 400],
-  ])('status %j → %i', async (status, expected) => {
+  ])('status %j → %i (la ruta solo da de baja)', async (status, expected) => {
     loginAs('u-owner-a')
+    const before = snapshot(tables)
     const res = await patch('chg-a', { status })({})
     expect(res.status).toBe(expected)
     if (expected === 200) expect(charge('chg-a').status).toBe(status)
+    else expect(tables).toEqual(before)
+  })
+
+  it('NO reactiva: un cargo terminado o inactivo no vuelve a `active` por esta ruta (ni con la API key)', async () => {
+    for (const from of ['ended', 'inactive']) {
+      for (const c of tables.ancillary_charges) c.status = from
+      const before = snapshot(tables)
+      loginAs('u-owner-a')
+      expect((await patch('chg-a', { status: 'active' })({})).status).toBe(400)
+      expect((await patch('chg-a', { status: 'active' })(asOrg(ORG_A))).status).toBe(400)
+      expect(tables).toEqual(before)
+    }
+  })
+
+  it('cargo propio cuyo contrato es de OTRA org: se puede dar de baja, nunca reactivar (no volvería a cobrarse contra ese contrato)', async () => {
+    loginAs('u-owner-a')
+    expect(charge('chg-a-x').contract_id).toBe('ct-b')
+    expect((await patch('chg-a-x', { status: 'ended' })({})).status).toBe(200)
+    expect(charge('chg-a-x').status).toBe('ended')
+    expect((await patch('chg-a-x', { status: 'active' })({})).status).toBe(400)
+    expect(charge('chg-a-x').status).toBe('ended')
+  })
+
+  describe('transición condicionada al estado leído: el evento nunca contradice el estado final', () => {
+    const events = () => tables.webhook_events.filter((e) => e.event_type === 'ancillary_charge.status_changed')
+    // Simula a otro escritor que confirma un cambio justo antes de nuestro update.
+    const otherWriter = (change: () => void) => {
+      tracked.beforeExecute = (q) => {
+        if (q.table === 'ancillary_charges' && q.op === 'update') {
+          tracked.beforeExecute = undefined
+          change()
+        }
+      }
+    }
+    beforeEach(() => loginAs('u-owner-a'))
+
+    it('el update exige el estado leído, además de id y org', async () => {
+      tracked.queries.length = 0
+      await patch('chg-a')({})
+      const update = tracked.queries.find((q) => q.table === 'ancillary_charges' && q.op === 'update')!
+      expect(update.eq).toEqual(expect.arrayContaining([['id', 'chg-a'], ['org_id', ORG_A], ['status', 'active']]))
+    })
+
+    it('repetir la misma baja en serie: 200, un solo evento y ninguna escritura extra', async () => {
+      expect((await patch('chg-a')({})).status).toBe(200)
+      tracked.queries.length = 0
+      expect((await patch('chg-a')({})).status).toBe(200)
+      expect(events()).toHaveLength(1)
+      expect(tracked.queries.filter((q) => q.op !== 'select')).toEqual([])
+    })
+
+    it('dos bajas iguales a la vez: las dos responden 200 y la transición se registra UNA vez', async () => {
+      // El otro escritor termina el cargo (y registra su evento) antes de nuestro update.
+      otherWriter(() => {
+        charge('chg-a').status = 'ended'
+        tables.webhook_events.push({ id: 'ev-otro', org_id: ORG_A, event_type: 'ancillary_charge.status_changed', payload: { charge_id: 'chg-a', from: 'active', to: 'ended' }, read: false })
+      })
+      const res = await patch('chg-a')({})
+      expect(res.status).toBe(200)
+      expect(charge('chg-a').status).toBe('ended')
+      expect(events()).toHaveLength(1)
+    })
+
+    it('otro escritor reactiva el cargo en medio: 409, queda activo y NO hay evento de baja', async () => {
+      charge('chg-a').status = 'inactive'
+      otherWriter(() => {
+        charge('chg-a').status = 'active'
+      })
+      const res = await patch('chg-a', { status: 'ended' })({})
+      expect(res.status).toBe(409)
+      expect((await jsonWithoutB(res)).error).toMatch(/cambió mientras se editaba/)
+      expect(charge('chg-a').status).toBe('active')
+      expect(events()).toEqual([])
+    })
+
+    it('otro escritor lo deja en la otra baja: 409, no se pisa y no hay evento', async () => {
+      otherWriter(() => {
+        charge('chg-a').status = 'inactive'
+      })
+      const res = await patch('chg-a', { status: 'ended' })({})
+      expect(res.status).toBe(409)
+      expect(charge('chg-a').status).toBe('inactive')
+      expect(events()).toEqual([])
+    })
+
+    it('el cargo sale de la org entre la lectura y el update: 404, estado intacto y sin evento', async () => {
+      otherWriter(() => {
+        charge('chg-a').org_id = ORG_B
+      })
+      const res = await patch('chg-a')({})
+      expect(res.status).toBe(404)
+      expect(charge('chg-a').status).toBe('active')
+      expect(events()).toEqual([])
+    })
+
+    it('el cargo se borra entre la lectura y el update: 404 y sin evento', async () => {
+      otherWriter(() => {
+        tables.ancillary_charges.splice(tables.ancillary_charges.findIndex((c) => c.id === 'chg-a'), 1)
+      })
+      expect((await patch('chg-a')({})).status).toBe(404)
+      expect(events()).toEqual([])
+    })
   })
 
   it.each([
@@ -404,13 +508,6 @@ describe('#193 · PATCH /api/ancillary-charges: terminar un cargo pasa por el se
     const before = snapshot(tables)
     expect((await patch('chg-a', body)({})).status).toBe(400)
     expect(tables).toEqual(before)
-  })
-
-  it('sin cambio de status no registra evento', async () => {
-    loginAs('u-owner-a')
-    const events = tables.webhook_events.length
-    expect((await patch('chg-a', { status: 'active' })({})).status).toBe(200)
-    expect(tables.webhook_events).toHaveLength(events)
   })
 
   it('terminar conserva los pagos generados a partir del cargo', async () => {
