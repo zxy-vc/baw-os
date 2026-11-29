@@ -29,6 +29,9 @@ export const CHAT_SCOPE = 'interactions:read'
 /** Texto para agentes con credencial pero sin forma de recoger mensajes. */
 export const MCP_ONLY_MESSAGE = 'Solo opera desde su propia app (MCP). Háblale ahí.'
 
+/** Texto para un agente cuya credencial con `interactions:read` ya venció. */
+export const EXPIRED_CREDENTIAL_MESSAGE = 'La credencial de ese agente venció. Emite una nueva en /agents.'
+
 /** Texto para un agente sin ninguna credencial activa en la org. */
 export const NO_CREDENTIAL_MESSAGE = 'Ese agente ya no tiene una credencial activa en esta organización.'
 
@@ -54,10 +57,13 @@ interface CredentialRow {
  * ¿Esta credencial permite recoger mensajes? Mismo criterio que
  * authenticateAgentRequest: scope exacto o comodín '*', y no vencida.
  */
-function canPollInteractions(cred: CredentialRow, now: number): boolean {
-  if (cred.expires_at && now > new Date(cred.expires_at).getTime()) return false
+function hasChatScope(cred: CredentialRow): boolean {
   const scopes = cred.scopes || []
   return scopes.includes(CHAT_SCOPE) || scopes.includes('*')
+}
+
+function isExpired(cred: CredentialRow, now: number): boolean {
+  return !!cred.expires_at && now > new Date(cred.expires_at).getTime()
 }
 
 type DB = ReturnType<typeof createServiceClient>
@@ -76,13 +82,16 @@ export async function connectedAgents(db: DB, orgId: string): Promise<AgentLite[
   const ids = Array.from(new Set(rows.map((c) => c.agent_id)))
   if (ids.length === 0) return []
   const now = Date.now()
-  const chateableIds = new Set(rows.filter((c) => canPollInteractions(c, now)).map((c) => c.agent_id))
+  const chateableIds = new Set(rows.filter((c) => hasChatScope(c) && !isExpired(c, now)).map((c) => c.agent_id))
+  // Tenía el scope pero solo en credenciales vencidas: no es «solo MCP», se venció.
+  const expiredIds = new Set(rows.filter((c) => hasChatScope(c) && isExpired(c, now)).map((c) => c.agent_id))
   const { data: agents } = await db
     .from('agents')
     .select('id, display_name, full_name, role_label, domain')
     .in('id', ids)
   return ((agents || []) as Omit<AgentLite, 'chateable' | 'chat_unavailable_reason'>[]).map((a) => {
     const chateable = chateableIds.has(a.id)
-    return { ...a, chateable, chat_unavailable_reason: chateable ? null : MCP_ONLY_MESSAGE }
+    const reason = chateable ? null : expiredIds.has(a.id) ? EXPIRED_CREDENTIAL_MESSAGE : MCP_ONLY_MESSAGE
+    return { ...a, chateable, chat_unavailable_reason: reason }
   })
 }

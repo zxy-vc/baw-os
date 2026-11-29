@@ -107,7 +107,11 @@ export default function ChatPanel({ dark = false, onClose }: { dark?: boolean; o
         body: JSON.stringify({ agent_id: agentId }),
       })
       const json = await res.json()
-      if (!json.success) { toast.error(json.error || 'No se pudo crear'); return }
+      if (!json.success) {
+        toast.error(json.error || 'No se pudo crear')
+        loadConversations() // la disponibilidad pudo cambiar: no dejar el agente habilitado
+        return
+      }
       await loadConversations()
       setSelectedId(json.data.id)
       setMessages([])

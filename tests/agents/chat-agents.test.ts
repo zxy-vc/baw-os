@@ -32,7 +32,7 @@ vi.mock('@/lib/api-auth', async (importOriginal) => ({
 }))
 vi.mock('@/lib/supabase', () => ({ createServiceClient: () => h.db }))
 
-import { connectedAgents, MCP_ONLY_MESSAGE, NO_CREDENTIAL_MESSAGE } from '@/lib/agents/chat-agents'
+import { connectedAgents, MCP_ONLY_MESSAGE, NO_CREDENTIAL_MESSAGE, EXPIRED_CREDENTIAL_MESSAGE } from '@/lib/agents/chat-agents'
 import * as conversationsRoute from '@/app/api/chat/conversations/route'
 import * as messagesRoute from '@/app/api/chat/conversations/[id]/messages/route'
 
@@ -121,6 +121,7 @@ describe('connectedAgents (#179)', () => {
     expect(MCP_ONLY_MESSAGE).toBe('Solo opera desde su propia app (MCP). Háblale ahí.')
     // credencial vencida: no puede recoger mensajes
     expect(byId['exp-bot'].chateable).toBe(false)
+    expect(byId['exp-bot'].chat_unavailable_reason).toBe(EXPIRED_CREDENTIAL_MESSAGE) // no «solo MCP»
   })
 
   it('un agente de otra org no aparece', async () => {
