@@ -30,22 +30,46 @@
 \set ON_ERROR_STOP on
 SET client_min_messages = warning;
 
--- Re-corridas locales: borra la fixture anterior (UUIDs fijos con prefijo
--- 0000b1a1-…). En CI la base es nueva y esto no encuentra nada.
+-- Re-corridas (local y el paso --with-proposal de CI): borra la fixture anterior
+-- con el MISMO alcance que el descubrimiento. En una base nueva no encuentra nada.
+--   1. semillas registradas de la corrida anterior (incluye hijos con alcance
+--      heredado, cuyo id no lleva el prefijo), con reintentos por orden de FKs;
+--   2. filas con prefijo 0000b1a1-… en columnas org_id/organization_id, en
+--      cualquier columna con FK a organizations o a auth.users;
+--   3. orgs y usuarios de la fixture.
+-- Si aun así quedan orgs de la fixture, aborta con un mensaje claro.
 DO $$
 DECLARE
-  t record;
+  t      record;
   v_left int;
-  v_try int := 0;
+  v_try  int := 0;
 BEGIN
   LOOP
     v_left := 0;
+    IF to_regclass('rls_test.seeds') IS NOT NULL AND to_regclass('rls_test.tables') IS NOT NULL THEN
+      FOR t IN
+        SELECT s.tbl, tt.pk_col, s.pk FROM rls_test.seeds s JOIN rls_test.tables tt ON tt.tbl = s.tbl
+        WHERE tt.pk_col IS NOT NULL AND s.tbl NOT IN ('organizations', 'org_members')
+          AND to_regclass(format('public.%I', s.tbl)) IS NOT NULL
+      LOOP
+        BEGIN
+          EXECUTE format('DELETE FROM public.%I WHERE %I::text = %L', t.tbl, t.pk_col, t.pk);
+        EXCEPTION WHEN OTHERS THEN
+          v_left := v_left + 1;
+        END;
+      END LOOP;
+    END IF;
     FOR t IN
-      SELECT c.relname, a.attname
+      SELECT DISTINCT c.relname, a.attname, c.relname = 'organizations' AS is_org
       FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
       JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
       WHERE n.nspname = 'public' AND c.relkind = 'r'
-        AND (a.attname IN ('org_id', 'organization_id') OR (c.relname = 'organizations' AND a.attname = 'id'))
+        AND (a.attname IN ('org_id', 'organization_id')
+             OR (c.relname = 'organizations' AND a.attname = 'id')
+             OR EXISTS (SELECT 1 FROM pg_constraint k
+                        WHERE k.conrelid = c.oid AND k.contype = 'f' AND k.conkey = ARRAY[a.attnum]
+                          AND k.confrelid IN ('public.organizations'::regclass, 'auth.users'::regclass)))
+      ORDER BY is_org
     LOOP
       BEGIN
         EXECUTE format($q$DELETE FROM public.%I WHERE %I::text LIKE '0000b1a1-%%'$q$, t.relname, t.attname);
@@ -54,9 +78,12 @@ BEGIN
       END;
     END LOOP;
     v_try := v_try + 1;
-    EXIT WHEN v_left = 0 OR v_try > 10;
+    EXIT WHEN v_left = 0 OR v_try > 15;
   END LOOP;
   DELETE FROM auth.users WHERE id::text LIKE '0000b1a1-%';
+  IF EXISTS (SELECT 1 FROM public.organizations WHERE id::text LIKE '0000b1a1-%') THEN
+    RAISE EXCEPTION 'rls_test: no se pudo limpiar la fixture anterior (alguna FK impide borrar las orgs sintéticas). Reconstruye la base (supabase db reset --local) o amplía esta limpieza.';
+  END IF;
 END $$;
 
 DROP SCHEMA IF EXISTS rls_test CASCADE;
