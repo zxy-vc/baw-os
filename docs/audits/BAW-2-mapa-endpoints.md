@@ -119,7 +119,7 @@ Leyenda de «Resolver»: **INT** = solo integración (llave + org explícita). *
 
 | Endpoint | Quién lo llama | Resolver | Notas |
 |---|---|---|---|
-| `GET /api/notifications/unread-count` | **UI**: `src/components/AppShell.tsx:100` y `src/components/Sidebar.tsx:55`, cada 30 s. | AMBOS | Antes la UI recibía 401 siempre (no manda llave). |
+| `GET /api/notifications/unread-count` | **UI**: `AppShell` y `Sidebar`, cada 30 s, vía `src/lib/unread-count.ts`. | AMBOS | Antes la UI recibía 401 siempre (no manda llave). El badge además leía `count` en la raíz de la respuesta en vez de `data.count`; corregido en #192. |
 | `GET /api/notifications` | Integración. La bandeja de la UI lee `webhook_events` por Supabase (`src/app/notifications/page.tsx`). | INT | |
 | `PATCH /api/notifications/[id]/read` | Integración. | INT | Id de otra org → 404. |
 | `POST /api/notifications/mark-all-read` | Integración. | INT | |

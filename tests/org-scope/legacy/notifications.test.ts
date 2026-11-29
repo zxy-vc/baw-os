@@ -4,6 +4,8 @@
 // y logEvent. Org A no lee ni escribe lo de org B.
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { NextRequest } from 'next/server'
+import { readFileSync } from 'node:fs'
+import path from 'node:path'
 import {
   ORG_A,
   ORG_B,
@@ -50,6 +52,7 @@ import * as readRoute from '@/app/api/notifications/[id]/read/route'
 import * as markAllRoute from '@/app/api/notifications/mark-all-read/route'
 import * as unreadRoute from '@/app/api/notifications/unread-count/route'
 import { logEvent } from '@/lib/webhooks'
+import { unreadCountFromResponse, fetchUnreadCount } from '@/lib/unread-count'
 
 let tables: Tables
 let tracked: Tracked
@@ -131,6 +134,73 @@ describe('GET /api/notifications/unread-count (UI con sesión + integración)', 
     loginAs('u-owner-a')
     expect((await call({ key: LEGACY_KEY })).status).toBe(400)
   })
+})
+
+describe('#192 · el badge lee el conteo que la ruta de verdad responde', () => {
+  const call = (init: CallInit) => unreadRoute.GET(buildRequest('GET', '/api/notifications/unread-count', init))
+  const SRC = path.resolve(__dirname, '../../../src')
+
+  it('contrato de punta a punta: lo que responde la ruta es lo que el badge muestra', async () => {
+    loginAs('u-viewer-a')
+    const json = await (await call({})).json()
+    // La forma real de la respuesta: el conteo va dentro de `data`, no en la raíz.
+    expect(json).toEqual({ success: true, data: { count: 2 } })
+    expect(json).not.toHaveProperty('count')
+    expect(unreadCountFromResponse(json)).toBe(2)
+  })
+
+  it('el conteo del badge es el de la org activa: A y B no se mezclan', async () => {
+    loginAs('u-owner-a')
+    expect(unreadCountFromResponse(await (await call({})).json())).toBe(2)
+    loginAs('u-owner-b')
+    expect(unreadCountFromResponse(await (await call({})).json())).toBe(1)
+    loginAs('u-multi', ORG_B)
+    expect(unreadCountFromResponse(await (await call({})).json())).toBe(1)
+  })
+
+  it('sin no leídos → 0', async () => {
+    for (const e of tables.webhook_events) e.read = true
+    loginAs('u-owner-a')
+    expect(unreadCountFromResponse(await (await call({})).json())).toBe(0)
+  })
+
+  it.each([
+    ['la forma vieja que leía la UI ({ count } en la raíz)', { count: 5 }],
+    ['respuesta de error', { success: false, data: null, error: 'Unauthorized' }],
+    ['success false con data', { success: false, data: { count: 5 } }],
+    ['count no numérico', { success: true, data: { count: '5' } }],
+    ['count negativo', { success: true, data: { count: -1 } }],
+    ['count decimal', { success: true, data: { count: 1.5 } }],
+    ['count NaN', { success: true, data: { count: NaN } }],
+    ['data null', { success: true, data: null }],
+    ['null', null],
+    ['texto', 'hola'],
+  ])('respuesta que no es un conteo válido (%s) → 0', (_name, json) => {
+    expect(unreadCountFromResponse(json)).toBe(0)
+  })
+
+  it('fetchUnreadCount: pide la ruta del contador y devuelve el conteo; null si no responde OK', async () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ success: true, data: { count: 7 } }), { status: 200 }))
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      expect(await fetchUnreadCount()).toBe(7)
+      expect(fetchMock).toHaveBeenCalledWith('/api/notifications/unread-count')
+      fetchMock.mockImplementation(async () => new Response('{"success":false}', { status: 401 }))
+      expect(await fetchUnreadCount()).toBeNull()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it.each(['components/AppShell.tsx', 'components/Sidebar.tsx'])(
+    '%s usa el lector compartido y ya no lee `count` de la raíz',
+    (file) => {
+      const src = readFileSync(path.join(SRC, file), 'utf8')
+      expect(src).toMatch(/fetchUnreadCount\(\)/)
+      expect(src).not.toMatch(/data\?\.count/)
+      expect(src).not.toMatch(/fetch\('\/api\/notifications\/unread-count'\)/)
+    },
+  )
 })
 
 describe('GET /api/notifications', () => {

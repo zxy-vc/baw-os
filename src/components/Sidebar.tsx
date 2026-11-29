@@ -20,6 +20,7 @@ import { cn } from '@/lib/utils'
 import WorkspaceSwitcher from '@/components/WorkspaceSwitcher'
 import BawMark from '@/components/BawMark'
 import { useOrgContext } from '@/hooks/useOrgContext'
+import { fetchUnreadCount } from '@/lib/unread-count'
 import {
   SIDEBAR_SECTIONS,
   isSectionActive,
@@ -52,10 +53,8 @@ export default function Sidebar() {
 
   const fetchUnread = useCallback(async () => {
     try {
-      const res = await fetch('/api/notifications/unread-count')
-      if (!res.ok) return
-      const data = await res.json()
-      setUnreadCount(typeof data?.count === 'number' ? data.count : 0)
+      const count = await fetchUnreadCount()
+      if (count !== null) setUnreadCount(count)
     } catch {}
   }, [])
 
