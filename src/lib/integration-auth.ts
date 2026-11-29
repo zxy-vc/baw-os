@@ -19,9 +19,12 @@
 // Qué camino acepta cada endpoint lo decide quién lo llama de verdad; el mapa
 // está en docs/audits/BAW-2-mapa-endpoints.md.
 //
-// La llave global es una credencial de PLATAFORMA: quien la tiene elige la org.
-// `BAWOS_API_KEY_ORG_IDS` (opcional, UUIDs separados por coma) la restringe a
-// una lista de orgs.
+// La llave global es una credencial de PLATAFORMA: no identifica tenant. Para
+// que nombrar una org no le dé alcance sobre todas, está atada a una lista:
+// `BAWOS_API_KEY_ORG_IDS` (UUIDs separados por coma). CERRADO POR DEFECTO: si la
+// variable no está definida, la llave no puede actuar sobre ninguna org (403).
+// En `main` la llave nunca pudo elegir org (salía del cache); así este cambio
+// no amplía lo que alcanza una llave filtrada.
 
 import { NextRequest, NextResponse } from 'next/server'
 import { apiError, createServiceClient, unauthorized, validateApiKey } from '@/lib/api-auth'
@@ -42,15 +45,15 @@ export type ExplicitOrg =
   | { ok: true; orgId: string }
   | { ok: false; status: number; message: string }
 
-/** Orgs sobre las que puede actuar la llave global; null = sin restricción. */
-function allowedOrgIdsForApiKey(): Set<string> | null {
-  const raw = (process.env.BAWOS_API_KEY_ORG_IDS || '').trim()
-  if (!raw) return null
+export const API_KEY_ORGS_ENV = 'BAWOS_API_KEY_ORG_IDS'
+
+/** Orgs sobre las que puede actuar la llave global. Vacío = ninguna. */
+function allowedOrgIdsForApiKey(): Set<string> {
   return new Set(
-    raw
+    (process.env[API_KEY_ORGS_ENV] || '')
       .split(',')
       .map((s) => s.trim().toLowerCase())
-      .filter(Boolean),
+      .filter((s) => UUID_RE.test(s)),
   )
 }
 
@@ -58,7 +61,8 @@ function allowedOrgIdsForApiKey(): Set<string> | null {
  * Resuelve la org EXPLÍCITA de un request de integración. Estricto a propósito
  * (a diferencia de `resolveOrgIdForWebhook`, que prueba fuentes en orden y cae a
  * la siguiente): todo selector presente debe ser válido y todos deben coincidir.
- * Un selector inválido nunca se ignora en silencio.
+ * Un selector inválido nunca se ignora en silencio. Además la org resuelta debe
+ * estar en la lista de orgs habilitadas para la llave (cerrado por defecto).
  */
 export async function resolveExplicitOrgId(
   request: NextRequest,
@@ -100,8 +104,9 @@ export async function resolveExplicitOrgId(
   if (resolved.size !== 1) return bad('Los selectores de org del request apuntan a organizaciones distintas')
 
   const orgId = Array.from(resolved)[0]
-  const allowed = allowedOrgIdsForApiKey()
-  if (allowed && !allowed.has(orgId)) return bad('La API key no está habilitada para esta organización', 403)
+  if (!allowedOrgIdsForApiKey().has(orgId)) {
+    return bad(`La API key no está habilitada para esta organización (${API_KEY_ORGS_ENV})`, 403)
+  }
 
   return { ok: true, orgId }
 }

@@ -11,6 +11,7 @@ import {
   SLUG_A,
   SLUG_B,
   LEGACY_KEY,
+  KEY_ORGS,
   seedTables,
   buildRequest,
   type Tables,
@@ -58,7 +59,7 @@ function loginAs(id: string | null, activeOrg?: string) {
 beforeEach(() => {
   vi.clearAllMocks()
   process.env.BAWOS_API_KEY = LEGACY_KEY
-  delete process.env.BAWOS_API_KEY_ORG_IDS
+  process.env.BAWOS_API_KEY_ORG_IDS = KEY_ORGS
   loginAs(null)
   tables = seedTables()
   h.db = makeFakeSupabase(tables)
@@ -126,13 +127,35 @@ describe('resolveExplicitOrgId', () => {
     expect(res).toMatchObject({ ok: false, status: 400 })
   })
 
-  it('BAWOS_API_KEY_ORG_IDS restringe la llave a su lista', async () => {
+  it('BAWOS_API_KEY_ORG_IDS: la llave solo actúa sobre las orgs de la lista', async () => {
     process.env.BAWOS_API_KEY_ORG_IDS = ` ${ORG_A.toUpperCase()} , `
     expect(await resolveExplicitOrgId(get({ headers: { 'x-baw-org-id': ORG_A } }))).toEqual({ ok: true, orgId: ORG_A })
+    expect(await resolveExplicitOrgId(get({ headers: { 'x-baw-org-slug': SLUG_A } }))).toEqual({ ok: true, orgId: ORG_A })
     expect(await resolveExplicitOrgId(get({ headers: { 'x-baw-org-id': ORG_B } }))).toMatchObject({
       ok: false,
       status: 403,
     })
+    expect(await resolveExplicitOrgId(get({ headers: { 'x-baw-org-slug': SLUG_B } }))).toMatchObject({
+      ok: false,
+      status: 403,
+    })
+  })
+
+  it.each([
+    ['sin definir', undefined],
+    ['vacía', ''],
+    ['solo comas y espacios', ' , ,'],
+    ['comodín', '*'],
+    ['valores que no son UUID', 'all,true,org-a'],
+  ])('BAWOS_API_KEY_ORG_IDS %s → la llave no actúa sobre ninguna org (403)', async (_name, value) => {
+    if (value === undefined) delete process.env.BAWOS_API_KEY_ORG_IDS
+    else process.env.BAWOS_API_KEY_ORG_IDS = value
+    for (const org of [ORG_A, ORG_B]) {
+      expect(await resolveExplicitOrgId(get({ headers: { 'x-baw-org-id': org } }))).toMatchObject({
+        ok: false,
+        status: 403,
+      })
+    }
   })
 })
 

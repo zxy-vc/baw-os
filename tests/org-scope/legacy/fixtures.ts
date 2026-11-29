@@ -17,6 +17,8 @@ export const ORG_MISSING = '00000000-0000-4000-8000-0000000000ff'
 export const SLUG_A = 'org-a'
 export const SLUG_B = 'org-b'
 export const LEGACY_KEY = 'legacy-shared-key'
+/** Valor de BAWOS_API_KEY_ORG_IDS en los tests: la llave habilitada para A y B. */
+export const KEY_ORGS = `${ORG_A},${ORG_B}`
 
 /** Cualquier rastro de la org B en una respuesta. */
 export const B_DATA = /ZZ-B|00000000-0000-4000-8000-00000000000b/
@@ -209,14 +211,18 @@ export function integrationGuards(ctx: GuardCtx) {
     )
   })
 
-  it('API key restringida a otra org (BAWOS_API_KEY_ORG_IDS) → 403', async () => {
+  it('API key habilitada solo para otra org (BAWOS_API_KEY_ORG_IDS) → 403', async () => {
     ctx.loginAs(null)
     process.env.BAWOS_API_KEY_ORG_IDS = ORG_B
-    try {
-      await untouched(asOrg(ORG_A), 403, /no está habilitada/)
-    } finally {
-      delete process.env.BAWOS_API_KEY_ORG_IDS
-    }
+    await untouched(asOrg(ORG_A), 403, /no está habilitada/)
+  })
+
+  it('sin BAWOS_API_KEY_ORG_IDS la API key no actúa sobre ninguna org → 403 (cerrado por defecto)', async () => {
+    ctx.loginAs(null)
+    delete process.env.BAWOS_API_KEY_ORG_IDS
+    await untouched(asOrg(ORG_A), 403, /no está habilitada/)
+    process.env.BAWOS_API_KEY_ORG_IDS = ''
+    await untouched(asOrg(ORG_A), 403, /no está habilitada/)
   })
 }
 

@@ -10,6 +10,7 @@ import {
   ORG_A,
   ORG_B,
   LEGACY_KEY,
+  KEY_ORGS,
   seedTables,
   buildRequest,
   asOrg,
@@ -57,7 +58,7 @@ function loginAs(id: string | null, activeOrg?: string) {
 beforeEach(() => {
   vi.clearAllMocks()
   process.env.BAWOS_API_KEY = LEGACY_KEY
-  delete process.env.BAWOS_API_KEY_ORG_IDS
+  process.env.BAWOS_API_KEY_ORG_IDS = KEY_ORGS
   loginAs(null)
   tables = seedTables()
   h.db = makeFakeSupabase(tables)

@@ -7,6 +7,7 @@ import {
   ORG_A,
   ORG_B,
   LEGACY_KEY,
+  KEY_ORGS,
   seedTables,
   buildRequest,
   asOrg,
@@ -55,7 +56,7 @@ function loginAs(id: string | null, activeOrg?: string) {
 beforeEach(() => {
   vi.clearAllMocks()
   process.env.BAWOS_API_KEY = LEGACY_KEY
-  delete process.env.BAWOS_API_KEY_ORG_IDS
+  process.env.BAWOS_API_KEY_ORG_IDS = KEY_ORGS
   loginAs(null)
   tables = seedTables()
   h.db = makeFakeSupabase(tables)
@@ -104,6 +105,32 @@ describe.each([
       const b = await (await call(asOrg(ORG_B))).json()
       expect((b.data as ContractOut[]).map((c) => c.id)).toEqual(['ct-b'])
       expect(b.data[0].unit.id).toBe('unit-b')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
+describe('GET /api/contracts/overdue · solo cuentan los pagos de la org', () => {
+  const call = (init: CallInit) => overdueRoute.GET(buildRequest('GET', '/api/contracts/overdue', init))
+
+  it('un pago de OTRA org colgado del contrato de A no lo saca de vencidos', async () => {
+    vi.useFakeTimers({ now: new Date('2026-11-20T12:00:00Z'), toFake: ['Date'] })
+    try {
+      tables.payments.push({ id: 'pay-b-on-ct-a', org_id: ORG_B, contract_id: 'ct-a', status: 'paid', amount: 1, due_date: '2026-11-05' })
+      const json = await jsonWithoutB(await call(asOrg(ORG_A)))
+      expect((json.data as ContractOut[]).map((c) => c.id).sort()).toEqual(['ct-a', 'ct-a-xkids'])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('un pago propio sí lo saca de vencidos', async () => {
+    vi.useFakeTimers({ now: new Date('2026-11-20T12:00:00Z'), toFake: ['Date'] })
+    try {
+      tables.payments.push({ id: 'pay-a-paid', org_id: ORG_A, contract_id: 'ct-a', status: 'paid', amount: 1, due_date: '2026-11-05' })
+      const json = await jsonWithoutB(await call(asOrg(ORG_A)))
+      expect((json.data as ContractOut[]).map((c) => c.id)).toEqual(['ct-a-xkids'])
     } finally {
       vi.useRealTimers()
     }
