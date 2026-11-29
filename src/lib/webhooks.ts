@@ -1,5 +1,5 @@
 // BaW OS — Webhook Event Dispatcher
-import { createServiceClient, getOrgId } from '@/lib/api-auth'
+import { createServiceClient } from '@/lib/api-auth'
 
 export type WebhookEventType =
   | 'payment.received'
@@ -11,21 +11,27 @@ export type WebhookEventType =
   | 'unit.status_changed'
 
 /**
- * `orgId`: la org validada del caller. Los handlers con sesión DEBEN pasarla
- * (BAW-2: el shim getOrgId() devuelve la org cacheada del proceso, no la del
- * caller → el evento caía en otra org). Sin ella se conserva el shim legacy.
+ * Registra un evento en la bandeja (`webhook_events`) de UNA org.
+ *
+ * `orgId` es obligatorio: la org validada del caller (sesión o integración).
+ * BAW-2 (#72): antes era opcional y caía al shim `getOrgId()`, la org cacheada
+ * del proceso, así que el evento podía aparecer en la bandeja de otra org. Sin
+ * org no se escribe nada.
  */
 export async function logEvent(
   eventType: WebhookEventType | string,
   payload: object,
-  source?: string,
-  orgId?: string,
+  source: string,
+  orgId: string,
 ) {
+  if (!orgId) {
+    console.error('[webhook] Event without org, not logged:', eventType)
+    return
+  }
   const supabase = createServiceClient()
-  const targetOrgId = orgId ?? getOrgId()
 
   const { error } = await supabase.from('webhook_events').insert({
-    org_id: targetOrgId,
+    org_id: orgId,
     event_type: eventType,
     payload,
     source: source || 'api',

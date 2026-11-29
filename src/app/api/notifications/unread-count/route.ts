@@ -1,12 +1,19 @@
 // BaW OS — Unread Notifications Count
+//
+// BAW-2 (#72): la llaman la UI (AppShell y Sidebar, cada 30 s, con sesión y sin
+// API key) y las integraciones. Con sesión cuenta los eventos de la org activa
+// del usuario; con API key exige org explícita. Antes exigía la API key (la UI
+// recibía 401 siempre) y contaba los de la org cacheada en el proceso.
 import { NextRequest } from 'next/server'
-import { createServiceClient, validateApiKey, unauthorized, apiError, apiOk, getOrgId } from '@/lib/api-auth'
+import { createServiceClient, apiError, apiOk } from '@/lib/api-auth'
+import { resolveOrgForRead } from '@/lib/integration-auth'
 
 export async function GET(request: NextRequest) {
-  if (!validateApiKey(request)) return unauthorized()
+  const caller = await resolveOrgForRead(request)
+  if (!caller.ok) return caller.response
+  const { orgId } = caller
 
   const supabase = createServiceClient()
-  const orgId = getOrgId()
 
   const { count, error } = await supabase
     .from('webhook_events')
