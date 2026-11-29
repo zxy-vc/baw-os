@@ -1,10 +1,15 @@
-// BaW OS — API unificada de ciclo de vida (Archivar / Restaurar / Eliminar / Force-delete)
+// BaW OS — API unificada de ciclo de vida (Archivar / Restaurar)
 //
-// GET  /api/lifecycle?entity=&id=        → preflight: qué bloquea el borrado
-// POST /api/lifecycle  { entity, id, action: 'archive'|'restore'|'delete'|'force_delete' }
+// POST /api/lifecycle  { entity, id, action: 'archive'|'restore' }
 //
 // Solo owner/admin del tenant (o platform admin). Scoping estricto por org:
-// la entidad debe pertenecer a la org activa del caller.
+// la entidad debe pertenecer a la org activa del caller; una entidad de otra
+// org responde 404, igual que una inexistente.
+//
+// BAW-2 (#169): `delete` y `force_delete` están DESHABILITADOS (409). Las FKs
+// son por id, no por (org_id, id): un borrado físico podía borrar o modificar
+// filas de otra org por cascada. Ver src/lib/lifecycle.ts. El GET de preflight
+// del borrado también se quitó (contaba dependientes sin filtro de org).
 
 import { NextRequest, NextResponse } from 'next/server'
 import { createServiceClient } from '@/lib/supabase'
@@ -12,56 +17,27 @@ import { requireAdminCaller } from '@/lib/admin-auth'
 import {
   archiveEntity,
   restoreEntity,
-  deleteClean,
-  forceDelete,
-  checkBlockers,
-  ENTITY_TABLE,
-  LifecycleError,
+  entityBelongsToOrg,
+  ENTITY_LABEL,
+  LifecycleNotFoundError,
   type LifecycleEntity,
 } from '@/lib/lifecycle'
 
 export const dynamic = 'force-dynamic'
 
 const VALID_ENTITIES: LifecycleEntity[] = ['building', 'unit', 'contract', 'occupant']
-const VALID_ACTIONS = ['archive', 'restore', 'delete', 'force_delete'] as const
+const VALID_ACTIONS = ['archive', 'restore'] as const
 type Action = (typeof VALID_ACTIONS)[number]
+// Acciones que existieron y ya no se ejecutan (#169). Se reconocen para
+// responder 409 con la alternativa, en vez de un 400 genérico.
+const DISABLED_ACTIONS = ['delete', 'force_delete']
 
 function isEntity(v: unknown): v is LifecycleEntity {
   return typeof v === 'string' && (VALID_ENTITIES as string[]).includes(v)
 }
 
-// Verifica que la entidad exista y pertenezca a la org del caller.
-async function assertOrgOwnership(
-  db: ReturnType<typeof createServiceClient>,
-  entity: LifecycleEntity,
-  id: string,
-  orgId: string
-): Promise<{ ok: true } | { ok: false; status: number; message: string }> {
-  const { data, error } = await db.from(ENTITY_TABLE[entity]).select('org_id').eq('id', id).maybeSingle()
-  if (error) return { ok: false, status: 500, message: error.message }
-  if (!data) return { ok: false, status: 404, message: `${entity} no encontrado` }
-  if ((data as { org_id: string }).org_id !== orgId) {
-    return { ok: false, status: 403, message: 'Entidad de otra organización' }
-  }
-  return { ok: true }
-}
-
-export async function GET(req: NextRequest) {
-  const auth = await requireAdminCaller()
-  if (!auth.ok) return NextResponse.json({ success: false, error: auth.message }, { status: auth.status })
-
-  const entity = req.nextUrl.searchParams.get('entity')
-  const id = req.nextUrl.searchParams.get('id')
-  if (!isEntity(entity) || !id) {
-    return NextResponse.json({ success: false, error: 'entity e id requeridos' }, { status: 400 })
-  }
-
-  const db = createServiceClient()
-  const owns = await assertOrgOwnership(db, entity, id, auth.orgId)
-  if (!owns.ok) return NextResponse.json({ success: false, error: owns.message }, { status: owns.status })
-
-  const preflight = await checkBlockers(db, entity, id)
-  return NextResponse.json({ success: true, data: preflight })
+function notFound(entity: LifecycleEntity) {
+  return NextResponse.json({ success: false, error: `${ENTITY_LABEL[entity]} no encontrado` }, { status: 404 })
 }
 
 export async function POST(req: NextRequest) {
@@ -79,37 +55,36 @@ export async function POST(req: NextRequest) {
   if (!isEntity(entity) || typeof id !== 'string' || !id) {
     return NextResponse.json({ success: false, error: 'entity e id requeridos' }, { status: 400 })
   }
-  if (typeof action !== 'string' || !(VALID_ACTIONS as readonly string[]).includes(action)) {
+  const isDisabled = typeof action === 'string' && DISABLED_ACTIONS.includes(action)
+  if (!isDisabled && (typeof action !== 'string' || !(VALID_ACTIONS as readonly string[]).includes(action))) {
     return NextResponse.json({ success: false, error: `action inválida (${VALID_ACTIONS.join(', ')})` }, { status: 400 })
   }
 
   const db = createServiceClient()
-  const owns = await assertOrgOwnership(db, entity, id, auth.orgId)
-  if (!owns.ok) return NextResponse.json({ success: false, error: owns.message }, { status: owns.status })
-
   try {
-    switch (action as Action) {
-      case 'archive':
-        await archiveEntity(db, entity, id)
-        break
-      case 'restore':
-        await restoreEntity(db, entity, id)
-        break
-      case 'delete':
-        await deleteClean(db, entity, id)
-        break
-      case 'force_delete':
-        await forceDelete(db, entity, id)
-        break
-    }
-  } catch (e) {
-    if (e instanceof LifecycleError) {
-      // Borrado bloqueado por dependencias → 409 con detalle para la UI.
+    if (!(await entityBelongsToOrg(db, entity, id, auth.orgId))) return notFound(entity)
+
+    // #169: sin borrado físico. Id ajeno → 404 (arriba); id propio → 409.
+    if (isDisabled) {
       return NextResponse.json(
-        { success: false, error: e.message, blockers: e.blockers ?? [] },
+        {
+          success: false,
+          error: `El borrado físico está deshabilitado. Archiva el ${ENTITY_LABEL[entity]} en su lugar (action: 'archive').`,
+        },
         { status: 409 }
       )
     }
+
+    switch (action as Action) {
+      case 'archive':
+        await archiveEntity(db, entity, id, auth.orgId)
+        break
+      case 'restore':
+        await restoreEntity(db, entity, id, auth.orgId)
+        break
+    }
+  } catch (e) {
+    if (e instanceof LifecycleNotFoundError) return notFound(entity)
     const msg = e instanceof Error ? e.message : 'Error desconocido'
     return NextResponse.json({ success: false, error: msg }, { status: 500 })
   }
