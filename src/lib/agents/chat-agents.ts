@@ -29,6 +29,9 @@ export const CHAT_SCOPE = 'interactions:read'
 /** Texto para agentes con credencial pero sin forma de recoger mensajes. */
 export const MCP_ONLY_MESSAGE = 'Solo opera desde su propia app (MCP). Háblale ahí.'
 
+/** Texto para un agente sin ninguna credencial activa en la org. */
+export const NO_CREDENTIAL_MESSAGE = 'Ese agente ya no tiene una credencial activa en esta organización.'
+
 export interface AgentLite {
   id: string
   display_name: string

@@ -11,7 +11,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createServiceClient } from '@/lib/supabase'
 import { requireMemberCaller } from '@/lib/admin-auth'
-import { COMMAND_FORBIDDEN_MESSAGE, MCP_ONLY_MESSAGE, canCommandAgents, connectedAgents } from '@/lib/agents/chat-agents'
+import { COMMAND_FORBIDDEN_MESSAGE, MCP_ONLY_MESSAGE, NO_CREDENTIAL_MESSAGE, canCommandAgents, connectedAgents } from '@/lib/agents/chat-agents'
 
 export const dynamic = 'force-dynamic'
 
@@ -53,7 +53,7 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
   const agent = agents.find((a) => a.id === agentId)
   if (!agent) {
     return NextResponse.json(
-      { success: false, error: 'Ese agente ya no tiene una credencial activa en esta organización.' },
+      { success: false, error: NO_CREDENTIAL_MESSAGE },
       { status: 409 }
     )
   }

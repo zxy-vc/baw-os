@@ -19,7 +19,7 @@ const STALE_MS = 45000 // si el agente no responde en 45s, lo marcamos como sin 
 // está encendido. Solo reportamos lo observable: esperando / respondió / no respondió.
 
 interface AgentLite { id: string; display_name: string; full_name: string; role_label?: string | null; domain?: string | null; chateable?: boolean; chat_unavailable_reason?: string | null }
-interface Conversation { id: string; agent_id: string; agent_name?: string; agent_short_name?: string; agent_role?: string | null; agent_chateable?: boolean; title: string | null; last_message_at: string }
+interface Conversation { id: string; agent_id: string; agent_name?: string; agent_short_name?: string; agent_role?: string | null; agent_chateable?: boolean; agent_chat_unavailable_reason?: string | null; title: string | null; last_message_at: string }
 interface Message { id: string; user_text: string; agent_text: string | null; status: string; error?: string | null; created_at: string }
 
 function palette(dark: boolean) {
@@ -137,6 +137,8 @@ export default function ChatPanel({ dark = false, onClose }: { dark?: boolean; o
         // El servidor lo rechazó (p.ej. agente solo-MCP): no dejamos un mensaje fantasma "esperando".
         setMessages((prev) => prev.filter((m) => m.id !== tmpId))
         toast.error(json.error || 'No se pudo enviar')
+        // Puede haber cambiado la disponibilidad (credencial vencida/revocada): refresca la lista.
+        loadConversations()
       } else loadThread(selectedId)
     } catch {
       setMessages((prev) => prev.filter((m) => m.id !== tmpId))
@@ -265,7 +267,7 @@ export default function ChatPanel({ dark = false, onClose }: { dark?: boolean; o
           </div>
           {selectedUnavailable ? (
             <p className="shrink-0 p-3 text-[12px]" style={{ borderTop: `1px solid ${c.border}`, color: c.muted }}>
-              {MCP_ONLY_FALLBACK}
+              {selectedConv?.agent_chat_unavailable_reason || MCP_ONLY_FALLBACK}
             </p>
           ) : !canSend ? (
             <p className="shrink-0 p-3 text-[12px]" style={{ borderTop: `1px solid ${c.border}`, color: c.muted }}>

@@ -32,7 +32,7 @@ vi.mock('@/lib/api-auth', async (importOriginal) => ({
 }))
 vi.mock('@/lib/supabase', () => ({ createServiceClient: () => h.db }))
 
-import { connectedAgents, MCP_ONLY_MESSAGE } from '@/lib/agents/chat-agents'
+import { connectedAgents, MCP_ONLY_MESSAGE, NO_CREDENTIAL_MESSAGE } from '@/lib/agents/chat-agents'
 import * as conversationsRoute from '@/app/api/chat/conversations/route'
 import * as messagesRoute from '@/app/api/chat/conversations/[id]/messages/route'
 
@@ -90,6 +90,24 @@ beforeEach(() => {
 })
 
 describe('connectedAgents (#179)', () => {
+  it('pide scopes y expires_at a la BD (si no, nadie sería chateable en Supabase real)', async () => {
+    const asked: string[] = []
+    const real = h.db as { from: (t: string) => { select: (c: string, ...r: unknown[]) => unknown } }
+    const from = real.from
+    real.from = (t: string) => {
+      const b = from(t)
+      const select = b.select
+      b.select = (c: string, ...r: unknown[]) => {
+        if (t === 'agent_credentials') asked.push(c)
+        return select(c, ...r)
+      }
+      return b
+    }
+    await connectedAgents(h.db as never, ORG_A)
+    expect(asked).toHaveLength(1)
+    expect(asked[0].split(',').map((c) => c.trim())).toEqual(expect.arrayContaining(['agent_id', 'scopes', 'expires_at']))
+  })
+
   it('marca chateable solo al agente con credencial activa y vigente con interactions:read (o *)', async () => {
     const list = await connectedAgents(h.db as never, ORG_A)
     const byId = Object.fromEntries(list.map((a) => [a.id, a]))
@@ -130,6 +148,19 @@ describe('GET /api/chat/conversations (#179)', () => {
     const conv = (id: string) => json.data.conversations.find((c: { id: string }) => c.id === id)
     expect(conv('conv-alicia').agent_chateable).toBe(true)
     expect(conv('conv-grok').agent_chateable).toBe(false)
+    expect(conv('conv-grok').agent_chat_unavailable_reason).toBe(MCP_ONLY_MESSAGE)
+  })
+})
+
+describe('hilos de un agente sin ninguna credencial activa (#179)', () => {
+  it('muestran el motivo real, no «solo MCP»', async () => {
+    tables.agent_conversations.push({ id: 'conv-sin-cred', org_id: ORG_A, agent_id: 'only-b', title: null, created_at: '2026-06-23', last_message_at: '2026-06-21' })
+    const json = await (await conversationsRoute.GET()).json()
+    const conv = json.data.conversations.find((c: { id: string }) => c.id === 'conv-sin-cred')
+    expect(conv.agent_chateable).toBe(false)
+    expect(conv.agent_chat_unavailable_reason).toBe(NO_CREDENTIAL_MESSAGE)
+    expect((await send('conv-sin-cred')).status).toBe(409)
+    expect(tables.agent_interactions).toHaveLength(0)
   })
 })
 

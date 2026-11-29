@@ -12,7 +12,7 @@ import { createServiceClient } from '@/lib/supabase'
 import { requireMemberCaller } from '@/lib/admin-auth'
 import { getAgentDisplayName } from '@/lib/agents/attribution'
 import type { AgentId } from '@/lib/agents/types'
-import { COMMAND_FORBIDDEN_MESSAGE, MCP_ONLY_MESSAGE, canCommandAgents, connectedAgents } from '@/lib/agents/chat-agents'
+import { COMMAND_FORBIDDEN_MESSAGE, MCP_ONLY_MESSAGE, NO_CREDENTIAL_MESSAGE, canCommandAgents, connectedAgents } from '@/lib/agents/chat-agents'
 
 export const dynamic = 'force-dynamic'
 
@@ -33,14 +33,18 @@ export async function GET() {
 
   const nameById = new Map(agents.map((a) => [a.id, a.full_name || a.display_name]))
   const roleById = new Map(agents.map((a) => [a.id, a.role_label || a.domain || null]))
-  const chateableById = new Map(agents.map((a) => [a.id, a.chateable]))
+  const agentById = new Map(agents.map((a) => [a.id, a]))
   const conversations = (convs || []).map((c) => ({
     ...c,
     agent_name: nameById.get(c.agent_id as string) ?? (c.agent_id as string),
     agent_role: roleById.get(c.agent_id as string) ?? null,
     agent_short_name: getAgentDisplayName(c.agent_id as AgentId),
-    // Hilos viejos con un agente que ya no puede contestar quedan solo-lectura.
-    agent_chateable: chateableById.get(c.agent_id as string) ?? false,
+    // Hilos viejos con un agente que ya no puede contestar quedan solo-lectura,
+    // con el motivo real (solo-MCP vs. sin credencial activa en la org).
+    agent_chateable: agentById.get(c.agent_id as string)?.chateable ?? false,
+    agent_chat_unavailable_reason: agentById.has(c.agent_id as string)
+      ? agentById.get(c.agent_id as string)!.chat_unavailable_reason
+      : NO_CREDENTIAL_MESSAGE,
   }))
 
   return NextResponse.json({
