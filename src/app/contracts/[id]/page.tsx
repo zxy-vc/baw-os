@@ -6,6 +6,7 @@ import { ArrowLeft, AlertTriangle, Archive, Check, ExternalLink, RefreshCw, Copy
 import { supabase } from '@/lib/supabase'
 import { formatCurrency, formatDate, daysUntil } from '@/lib/utils'
 import { useToast } from '@/components/Toast'
+import { ArchivedBadge } from '@/components/LifecycleActions'
 import Breadcrumbs from '@/components/Breadcrumbs'
 import { SkeletonDashboard } from '@/components/Skeleton'
 import StayOccupants from '@/components/StayOccupants'
@@ -41,7 +42,7 @@ export default function ContractDetailPage() {
     const [contractRes, paymentsRes] = await Promise.all([
       supabase
         .from('contracts')
-        .select('*, portal_token, portal_enabled, mifiel_document_id, signature_status, unit:units(number, floor, type), occupant:occupants(name, phone, email, rfc, razon_social, regimen_fiscal, cp_fiscal, email_factura, requiere_factura)')
+        .select('*, portal_token, portal_enabled, mifiel_document_id, signature_status, unit:units(number, floor, type), occupant:occupants(name, phone, email, rfc, razon_social, regimen_fiscal, cp_fiscal, email_factura, requiere_factura, archived_at)')
         .eq('id', contractId)
         .single(),
       supabase
@@ -165,7 +166,7 @@ export default function ContractDetailPage() {
   if (!contract) return <div className="text-gray-400 dark:text-gray-500">Contrato no encontrado.</div>
 
   const unit = contract.unit as { number: string; floor: number; type: string } | null
-  const occupant = contract.occupant as { name: string; phone?: string; email?: string; rfc?: string; razon_social?: string; regimen_fiscal?: string; cp_fiscal?: string; email_factura?: string; requiere_factura?: boolean } | null
+  const occupant = contract.occupant as { name: string; phone?: string; email?: string; rfc?: string; razon_social?: string; regimen_fiscal?: string; cp_fiscal?: string; email_factura?: string; requiere_factura?: boolean; archived_at?: string | null } | null
   const days = contract.end_date ? daysUntil(contract.end_date) : null
   const alertLevel = ['active', 'en_renovacion'].includes(contract.status)
     ? getAlertLevel(contract.end_date)
@@ -280,13 +281,18 @@ export default function ContractDetailPage() {
             <h3 className="text-sm font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
               Inquilino
             </h3>
-            <button
-              onClick={() => setArchiveOccupantTarget(true)}
-              title="Archivar inquilino"
-              className="p-1.5 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-800 text-gray-500 dark:text-gray-400 transition-colors"
-            >
-              <Archive className="w-3.5 h-3.5" />
-            </button>
+            {/* Ya archivado: no se ofrece archivar de nuevo (pisaría la fecha original). */}
+            {occupant?.archived_at ? (
+              <ArchivedBadge />
+            ) : (
+              <button
+                onClick={() => setArchiveOccupantTarget(true)}
+                title="Archivar inquilino"
+                className="p-1.5 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-800 text-gray-500 dark:text-gray-400 transition-colors"
+              >
+                <Archive className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
           <p className="text-gray-900 dark:text-white font-medium">{occupant?.name || '—'}</p>
           {occupant?.phone && <p className="text-sm text-gray-500 dark:text-gray-400">{occupant.phone}</p>}
