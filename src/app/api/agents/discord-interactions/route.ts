@@ -18,7 +18,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { createServiceClient } from '@/lib/supabase'
 import { verifyDiscordRequest } from '@/lib/agents/discord-verify'
 import { getAgentDisplayName } from '@/lib/agents/attribution'
-import { dispatchApprovedAction } from '@/lib/agents/v1/dispatcher'
+import { denyPendingApproval, executeApprovalGrant } from '@/lib/agents/v1/approval-execution'
 
 export const runtime = 'nodejs'
 
@@ -276,47 +276,23 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       const { action, approvalId } = parsed
 
       try {
-        const supabase = createServiceClient()
         const discordUserId =
           interaction.member?.user?.id ?? interaction.user?.id ?? 'unknown'
-        const nowIso = new Date().toISOString()
-
-        const { data: approval, error: loadError } = await supabase
-          .from('agent_approvals')
-          .select('id, org_id, agent_id, action_type, payload, status, expires_at')
-          .eq('id', approvalId)
-          .maybeSingle()
-
-        if (loadError) throw loadError
-        if (!approval) {
-          return ephemeralMessage('⚠️ Aprobación no encontrada.')
-        }
-        if (approval.status !== 'pending') {
-          return ephemeralMessage(
-            `⚠️ Esta solicitud ya fue resuelta (estado: ${approval.status}).`
-          )
-        }
-        if (new Date(approval.expires_at as string).getTime() < Date.now()) {
-          await supabase
-            .from('agent_approvals')
-            .update({ status: 'expired', resolved_at: nowIso })
-            .eq('id', approvalId)
-            .eq('status', 'pending')
-          return ephemeralMessage('⚠️ La solicitud expiró antes de resolverse.')
-        }
 
         if (action === 'deny') {
-          const { error } = await supabase
-            .from('agent_approvals')
-            .update({
-              status: 'denied',
-              resolved_at: nowIso,
-              resolved_by_discord_user: discordUserId,
-            })
-            .eq('id', approvalId)
-            .eq('status', 'pending') // Solo pendientes — previene doble-click
-          if (error) throw error
-
+          // Solo si sigue pendiente (#182): previene doble-click y no pisa un
+          // grant concurrente que ya la reclamó.
+          const denied = await denyPendingApproval({
+            approvalId,
+            orgId: null,
+            resolvedByDiscordUser: discordUserId,
+          })
+          if (denied === 'not_found') return ephemeralMessage('⚠️ Aprobación no encontrada.')
+          if (denied === 'not_pending') return ephemeralMessage('⚠️ Esta solicitud ya no está pendiente (ya se resolvió).')
+          if (denied === 'expired') return ephemeralMessage('⚠️ La solicitud expiró antes de resolverse.')
+          if (denied === 'error') {
+            return ephemeralMessage('⚠️ No se pudo denegar por un error. La solicitud puede seguir pendiente: intenta de nuevo.')
+          }
           return NextResponse.json({
             type: InteractionResponseType.UPDATE_MESSAGE,
             data: {
@@ -326,71 +302,36 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
           })
         }
 
-        // grant: ejecutar la acción aprobada vía dispatcher
-        const dispatch = await dispatchApprovedAction({
+        // grant: una sola ejecución por aprobación (#182) — mismo camino que
+        // /api/admin/approvals/:id/grant y /v1/approvals/:id/grant.
+        const outcome = await executeApprovalGrant({
           approvalId,
-          orgId: approval.org_id as string,
-          agentId: approval.agent_id as string,
-          actionType: approval.action_type as string,
-          payload: (approval.payload as Record<string, unknown>) || {},
-          resolvedBy: `discord:${discordUserId}`,
+          orgId: null,
+          resolvedByDiscordUser: discordUserId,
+          audit: { triggeredBy: 'agent', resolvedVia: 'discord' },
         })
 
-        // Persistir resolución (si dispatch falla, mantenemos pending para retry)
-        await supabase
-          .from('agent_approvals')
-          .update({
-            status: dispatch.ok ? 'granted' : 'pending',
-            resolved_at: dispatch.ok ? nowIso : null,
-            resolved_by_discord_user: dispatch.ok ? discordUserId : null,
-            result: dispatch.ok
-              ? (dispatch.result as object)
-              : ({ error: dispatch.error } as object),
-          })
-          .eq('id', approvalId)
-          .eq('status', 'pending')
-
-        // Audit como agent_run + agent_action (mismo patrón que /v1 grant)
-        const { data: run } = await supabase
-          .from('agent_runs')
-          .insert({
-            org_id: approval.org_id,
-            agent_id: approval.agent_id,
-            triggered_by: 'agent',
-            status: dispatch.ok ? 'succeeded' : 'failed',
-            input: {
-              approval_id: approvalId,
-              action_type: approval.action_type,
-              resolved_via: 'discord',
-            } as object,
-            output: dispatch.ok
-              ? ((dispatch.result || {}) as object)
-              : ({ error: dispatch.error } as object),
-            finished_at: nowIso,
-            error: dispatch.ok ? null : dispatch.error,
-          })
-          .select('id')
-          .single()
-
-        if (run) {
-          await supabase.from('agent_actions').insert({
-            run_id: run.id as string,
-            org_id: approval.org_id,
-            agent_id: approval.agent_id,
-            action_type: approval.action_type,
-            entity_type: dispatch.entityType ?? null,
-            entity_id: dispatch.entityId ?? null,
-            status: dispatch.ok ? 'ok' : 'failed',
-            payload: (approval.payload || {}) as object,
-            result: (dispatch.result || {}) as object,
-            error: dispatch.error ?? null,
-          })
-        }
-
-        if (!dispatch.ok) {
-          return ephemeralMessage(
-            `⚠️ Aprobación recibida pero la ejecución falló: ${dispatch.error}. La solicitud sigue pendiente.`
-          )
+        switch (outcome.kind) {
+          case 'not_found':
+            return ephemeralMessage('⚠️ Aprobación no encontrada.')
+          case 'not_pending':
+            return ephemeralMessage(`⚠️ Esta solicitud ya fue resuelta (estado: ${outcome.status}).`)
+          case 'expired':
+            return ephemeralMessage('⚠️ La solicitud expiró antes de resolverse.')
+          case 'persist_error':
+            return ephemeralMessage('⚠️ No se pudo procesar la aprobación por un error. No se ejecutó nada; intenta de nuevo.')
+          case 'dispatch_failed':
+            return ephemeralMessage(
+              outcome.requeued
+                ? `⚠️ Aprobación recibida pero la ejecución falló: ${outcome.error}. No se ejecutó nada; la solicitud sigue pendiente.`
+                : `⚠️ La ejecución falló (${outcome.error}) y no se pudo devolver a pendiente. No se ejecutó nada; revisa la solicitud en BaW OS.`
+            )
+          case 'dispatch_unknown':
+            return ephemeralMessage(
+              `⚠️ La ejecución terminó con un error inesperado: ${outcome.error}. Revisa el resultado antes de reintentar; la solicitud no se volverá a ejecutar sola.`
+            )
+          case 'granted':
+            break
         }
 
         return NextResponse.json({
