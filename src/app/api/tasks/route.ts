@@ -5,7 +5,7 @@
 // tarea (entity_type / entity_id) debe ser de la org: mismo chequeo que /api/v1.
 import { NextRequest } from 'next/server'
 import { createServiceClient, apiError, apiOk } from '@/lib/api-auth'
-import { requireIntegrationCaller, readError } from '@/lib/integration-auth'
+import { requireIntegrationCaller, refError } from '@/lib/integration-auth'
 import { checkTaskEntity } from '@/lib/agents/v1/org-refs'
 
 export async function GET(request: NextRequest) {
@@ -56,7 +56,7 @@ export async function POST(request: NextRequest) {
       { throwOnError: true },
     )
   } catch (e) {
-    return readError(e)
+    return refError(e)
   }
   if (entityError) return apiError(entityError, entityError.startsWith('entity_type') ? 400 : 404)
 

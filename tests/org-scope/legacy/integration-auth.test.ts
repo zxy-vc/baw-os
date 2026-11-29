@@ -3,6 +3,7 @@
 // Integración: API key + org explícita validada. Sesión: membresía activa.
 // Nunca estado global del proceso.
 import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { NextRequest } from 'next/server'
 import { readFileSync, readdirSync, statSync } from 'node:fs'
 import path from 'node:path'
 import {
@@ -44,6 +45,7 @@ vi.mock('@/lib/api-auth', async (importOriginal) => ({
 }))
 vi.mock('@/lib/supabase', () => ({ createServiceClient: () => h.db }))
 
+import { attachInOrg, prepareEmbeds } from '@/lib/org-scoped-embed'
 import {
   resolveExplicitOrgId,
   requireIntegrationCaller,
@@ -188,6 +190,26 @@ describe('resolveExplicitOrgId', () => {
     expect(tracked.queries).toEqual([])
   })
 
+  it('el slug se compara literal: un espacio final es OTRO slug, no se recorta', async () => {
+    const ORG_C = '00000000-0000-4000-8000-00000000000c'
+    tables.organizations.push({ id: ORG_C, slug: `${SLUG_A} `, name: 'Org C', created_at: '2026-03-01' })
+    process.env.BAWOS_API_KEY_ORG_IDS = `${ORG_A},${ORG_C}`
+    expect(await resolveExplicitOrgId(get({}), { org_slug: `${SLUG_A} ` })).toEqual({ ok: true, orgId: ORG_C })
+    expect(await resolveExplicitOrgId(get({}), { org_slug: SLUG_A })).toEqual({ ok: true, orgId: ORG_A })
+    expect(await resolveExplicitOrgId(get({ query: `org=${SLUG_A}%20` }))).toEqual({ ok: true, orgId: ORG_C })
+    // Los dos a la vez nombran orgs distintas → conflicto, no «el mismo slug».
+    expect(await resolveExplicitOrgId(get({ query: `org=${SLUG_A}` }), { org_slug: `${SLUG_A} ` })).toMatchObject({
+      ok: false,
+      status: 400,
+    })
+    // Con solo C habilitada, el slug sin espacio NO la selecciona.
+    process.env.BAWOS_API_KEY_ORG_IDS = ORG_C
+    expect(await resolveExplicitOrgId(get({}), { org_slug: `${SLUG_A} ` })).toEqual({ ok: true, orgId: ORG_C })
+    expect(await resolveExplicitOrgId(get({}), { org_slug: SLUG_A })).toMatchObject({ ok: false, status: 403 })
+    const last = tracked.queries.at(-1)!
+    expect(last.eq).toContainEqual(['slug', SLUG_A])
+  })
+
   it('BAWOS_API_KEY_ORG_IDS: la llave solo actúa sobre las orgs de la lista', async () => {
     process.env.BAWOS_API_KEY_ORG_IDS = ` ${ORG_A.toUpperCase()} , `
     expect(await resolveExplicitOrgId(get({ headers: { 'x-baw-org-id': ORG_A } }))).toEqual({ ok: true, orgId: ORG_A })
@@ -274,6 +296,23 @@ describe('requireIntegrationCaller', () => {
     expect((garbage as { response: Response }).response.status).toBe(400)
   })
 
+  it('escritura sin withBody: un body que no se puede leer → 400 (no se trata como vacío)', async () => {
+    const broken = new ReadableStream({
+      start(controller) {
+        controller.error(new Error('stream roto'))
+      },
+    })
+    const request = new NextRequest('http://localhost/api/x', {
+      method: 'POST',
+      headers: { 'x-api-key': LEGACY_KEY, 'x-baw-org-id': ORG_A },
+      body: broken,
+      duplex: 'half',
+    } as ConstructorParameters<typeof NextRequest>[1])
+    const res = await requireIntegrationCaller(request)
+    expect(res.ok).toBe(false)
+    expect((res as { response: Response }).response.status).toBe(400)
+  })
+
   it('dos requests seguidos en el mismo proceso: cada uno recibe SU org (no hay estado pegajoso)', async () => {
     const a1 = await requireIntegrationCaller(get({ key: LEGACY_KEY, headers: { 'x-baw-org-id': ORG_A } }))
     const b = await requireIntegrationCaller(get({ key: LEGACY_KEY, headers: { 'x-baw-org-id': ORG_B } }))
@@ -350,6 +389,47 @@ describe('resolveOrgForRead', () => {
     expect(((await resolveOrgForRead(get({ key: LEGACY_KEY }))) as { response: Response }).response.status).toBe(400)
     loginAs('u-revoked-a')
     expect(((await resolveOrgForRead(get({}))) as { response: Response }).response.status).toBe(401)
+  })
+})
+
+describe('attachInOrg / prepareEmbeds: el hijo se empareja por UUID canónico', () => {
+  // PostgreSQL compara uuid sin distinguir mayúsculas y devuelve el id en
+  // minúsculas. Este doble responde igual: la misma fila para ambas grafías.
+  const UNIT = '0b7f6c2e-1111-4222-8333-444455556666'
+  const canonicalDb = () => {
+    const calls: unknown[][] = []
+    const chain: Record<string, unknown> = {}
+    for (const m of ['select', 'eq']) chain[m] = () => chain
+    chain.in = (_col: string, ids: string[]) => {
+      calls.push(ids)
+      return chain
+    }
+    chain.then = (res: (v: unknown) => unknown) =>
+      Promise.resolve({ data: [{ id: UNIT, number: 'A-101', org_id: ORG_A }], error: null }).then(res)
+    return { db: { from: () => chain } as unknown as Parameters<typeof attachInOrg>[0], calls }
+  }
+  const EMBED = [{ as: 'unit', fk: 'unit_id', table: 'units' }]
+
+  it.each([
+    ['minúsculas', UNIT],
+    ['mayúsculas', UNIT.toUpperCase()],
+  ])('FK en %s → el hijo llega', async (_name, fk) => {
+    const { db } = canonicalDb()
+    const [row] = await attachInOrg<Record<string, unknown>>(db, ORG_A, [{ id: 'r1', unit_id: fk }], EMBED)
+    expect(row.unit).toMatchObject({ id: UNIT, number: 'A-101' })
+    const withChildren = await prepareEmbeds(db, ORG_A, { unit_id: fk }, EMBED)
+    expect(withChildren<Record<string, unknown>>({ id: 'r1', unit_id: UNIT }).unit).toMatchObject({ id: UNIT })
+  })
+
+  it('una FK que la base no devolvió sigue en null', async () => {
+    const { db } = canonicalDb()
+    const [row] = await attachInOrg<Record<string, unknown>>(
+      db,
+      ORG_A,
+      [{ id: 'r1', unit_id: '0b7f6c2e-1111-4222-8333-000000000000' }],
+      EMBED,
+    )
+    expect(row.unit).toBeNull()
   })
 })
 

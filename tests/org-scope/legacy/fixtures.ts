@@ -173,6 +173,13 @@ export interface Tracked {
   queries: TrackedQuery[]
   /** Tablas cuyas LECTURAS (select) responden con error de PostgREST. */
   failSelects: Set<string>
+  /** Código del error inyectado por `failSelects` (p.ej. '22P02'). */
+  failCode?: string
+  /**
+   * Se llama justo antes de ejecutar cada query. Sirve para simular a otro
+   * escritor que confirma un cambio entre la lectura y la escritura de la ruta.
+   */
+  beforeExecute?: (q: TrackedQuery) => void
 }
 
 /**
@@ -185,6 +192,7 @@ export function trackedDb(tables: Tables): Tracked {
   const fake = makeFakeSupabase(tables)
   const queries: TrackedQuery[] = []
   const failSelects = new Set<string>()
+  const tracked: Tracked = { db: null, queries, failSelects }
   const from = (table: string) => {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const b = fake.from(table) as any
@@ -215,10 +223,15 @@ export function trackedDb(tables: Tables): Tracked {
       return isIn(k, vs)
     }
     const then = b.then
-    b.then = (res: (v: unknown) => unknown, rej: (e: unknown) => unknown) =>
-      then((result: { data: unknown }) => {
+    b.then = (res: (v: unknown) => unknown, rej: (e: unknown) => unknown) => {
+      tracked.beforeExecute?.(q)
+      return then((result: { data: unknown }) => {
         if (q.op === 'select' && failSelects.has(table)) {
-          return res({ data: null, count: null, error: { message: `db down: ${table}` } })
+          return res({
+            data: null,
+            count: null,
+            error: { message: `db down: ${table}`, ...(tracked.failCode ? { code: tracked.failCode } : {}) },
+          })
         }
         if (projection && result?.data) {
           const cols = projection
@@ -230,9 +243,11 @@ export function trackedDb(tables: Tables): Tracked {
         }
         return res(result)
       }, rej)
+    }
     return b
   }
-  return { db: { ...fake, from }, queries, failSelects }
+  tracked.db = { ...fake, from }
+  return tracked
 }
 
 export interface GuardCtx {
@@ -327,8 +342,7 @@ export function integrationGuards(ctx: GuardCtx) {
     ctx.loginAs(null)
     const res = await ctx.call({ key: LEGACY_KEY, extraBody: { org_id: ORG_A } })
     if (lastRequestMethod() === 'GET') return
-    expect(await res.text()).not.toMatch(/Org explícita requerida|no está habilitada/)
-    expect([400, 401, 403]).not.toContain(res.status)
+    expect(res.status).toBe(200)
   })
 
   it('org fuera de la lista de la llave → 403, exista o no (misma respuesta, sin consultarla)', async () => {
@@ -385,7 +399,21 @@ export function integrationGuards(ctx: GuardCtx) {
  * se presenta como «referencia no encontrada» (404). `readTables` son las tablas
  * que la ruta lee antes de escribir con el body válido de `ctx.call`.
  */
-export function readFailureGuards(ctx: GuardCtx, readTables: string[]) {
+export function readFailureGuards(ctx: GuardCtx, readTables: string[], opts: { refTables?: string[] } = {}) {
+  // Un id con formato inválido es un error del caller (400), no del servicio.
+  if (opts.refTables?.length) {
+    it.each(opts.refTables)('referencia a %s con formato inválido (22P02) → 400, nada guardado', async (table) => {
+      ctx.loginAs(null)
+      const before = snapshot(ctx.tables())
+      ctx.db().failSelects.add(table)
+      ctx.db().failCode = '22P02'
+      const res = await ctx.call(asOrg(ORG_A))
+      expect(res.status).toBe(400)
+      expect(await res.text()).toMatch(/debe ser un UUID/)
+      expect(ctx.tables()).toEqual(before)
+    })
+  }
+
   it.each(readTables)('falla la lectura de %s → 500, nada guardado (no un 404 de referencia)', async (table) => {
     ctx.loginAs(null)
     const before = snapshot(ctx.tables())

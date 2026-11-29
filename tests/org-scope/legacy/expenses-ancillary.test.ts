@@ -91,7 +91,7 @@ describe('POST /api/gastos', () => {
   const valid = { category: 'luz', amount: 250, expense_date: '2026-11-10', unit_id: 'unit-a' }
   const call = (init: CallInit) => gastosRoute.POST(buildRequest('POST', '/api/gastos', { body: valid, ...init }))
   integrationGuards(guardCtx(call))
-  readFailureGuards(guardCtx(call), ['units'])
+  readFailureGuards(guardCtx(call), ['units'], { refTables: ['units'] })
 
   it('acepta TODOS los campos de la lista blanca', async () => {
     const all = {
@@ -222,7 +222,7 @@ describe('POST /api/ancillary-assets', () => {
   const call = (init: CallInit) =>
     assetsRoute.POST(buildRequest('POST', '/api/ancillary-assets', { body: valid, ...init }))
   integrationGuards(guardCtx(call))
-  readFailureGuards(guardCtx(call), ['buildings'])
+  readFailureGuards(guardCtx(call), ['buildings'], { refTables: ['buildings'] })
 
   it('acepta TODOS los campos de la lista blanca', async () => {
     const all = { building_id: 'bld-a', kind: 'antenna', label: 'Antena', ownership: 'own', status: 'active', notes: 'n' }
@@ -282,7 +282,9 @@ describe('POST /api/ancillary-charges', () => {
   const call = (init: CallInit) =>
     chargesRoute.POST(buildRequest('POST', '/api/ancillary-charges', { body: valid, ...init }))
   integrationGuards(guardCtx(call))
-  readFailureGuards(guardCtx(call), ['contracts', 'ancillary_assets', 'buildings', 'units', 'occupants'])
+  readFailureGuards(guardCtx(call), ['contracts', 'ancillary_assets', 'buildings', 'units', 'occupants'], {
+    refTables: ['contracts', 'ancillary_assets', 'buildings', 'units'],
+  })
 
   it('acepta TODOS los campos de la lista blanca', async () => {
     const all = {

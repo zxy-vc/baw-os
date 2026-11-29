@@ -33,6 +33,7 @@ export async function PATCH(request: NextRequest, { params }: { params: { id: st
   // Lecturas ANTES de escribir: el pago debe ser de la org (404 si no) y su
   // contrato se lee ahora; tras el update no queda ninguna lectura que falle.
   let withChildren: Awaited<ReturnType<typeof prepareEmbeds>>
+  let observedContractId: string
   try {
     const { data: existing, error: readErr } = await supabase
       .from('payments')
@@ -42,21 +43,37 @@ export async function PATCH(request: NextRequest, { params }: { params: { id: st
       .maybeSingle()
     if (readErr) throw new Error(readErr.message)
     if (!existing) return apiError('Payment not found', 404)
+    observedContractId = existing.contract_id as string
     withChildren = await prepareEmbeds(supabase, orgId, existing, [CONTRACT_CHAIN_EMBED])
   } catch (e) {
     return readError(e)
   }
 
+  // El update se condiciona al contrato que se leyó arriba: si otro escritor
+  // movió el pago de contrato entre la lectura y este update, no se escribe
+  // nada y se responde 409.
   const { data, error } = await supabase
     .from('payments')
     .update(updates)
     .eq('id', params.id)
     .eq('org_id', orgId)
+    .eq('contract_id', observedContractId)
     .select('*')
     .maybeSingle()
 
   if (error) return apiError(error.message, 500)
-  if (!data) return apiError('Payment not found', 404)
+  if (!data) {
+    const { data: still, error: stillErr } = await supabase
+      .from('payments')
+      .select('id')
+      .eq('id', params.id)
+      .eq('org_id', orgId)
+      .maybeSingle()
+    if (stillErr) return readError(new Error(stillErr.message))
+    return still
+      ? apiError('El pago cambió mientras se editaba; no se guardó nada. Vuelve a leerlo y reintenta.', 409)
+      : apiError('Payment not found', 404)
+  }
 
   await logEvent(
     'payment.updated',

@@ -56,9 +56,11 @@ export async function POST(request: NextRequest) {
   if (rejected) return rejected
 
   // El contrato (con su unidad y su ocupante) se lee ANTES de insertar. Si esa
-  // lectura falla no se registra ningún pago; una vez insertado ya no queda
-  // ninguna lectura que pueda responder 500 (el caller reintentaría y el pago
-  // quedaría duplicado).
+  // lectura falla no se registra ningún pago, y una vez insertado ya no queda
+  // ninguna lectura que pueda responder 500.
+  // OJO: esto NO hace idempotente el POST. Si falla el insert mismo, o se
+  // pierde su respuesta, el resultado es desconocido: hay que conciliar antes
+  // de repetirlo (igual que en main).
   let withChildren: Awaited<ReturnType<typeof prepareEmbeds>>
   try {
     withChildren = await prepareEmbeds(supabase, orgId, { contract_id }, [CONTRACT_CHAIN_EMBED])

@@ -109,7 +109,7 @@ describe('POST /api/units', () => {
   const call = (init: CallInit) =>
     unitsRoute.POST(buildRequest('POST', '/api/units', { body: valid, ...init }))
   integrationGuards(guardCtx(call))
-  readFailureGuards(guardCtx(call), ['buildings'])
+  readFailureGuards(guardCtx(call), ['buildings'], { refTables: ['buildings'] })
 
   it('acepta TODOS los campos de la lista blanca', async () => {
     const all = {
@@ -188,7 +188,7 @@ describe('PATCH /api/units/[id]', () => {
   const callId = (id: string, body: unknown = { status: 'maintenance' }) => (init: CallInit) =>
     unitRoute.PATCH(buildRequest('PATCH', `/api/units/${id}`, { body, ...init }), { params: { id } })
   integrationGuards(guardCtx(callId('unit-a')))
-  readFailureGuards(guardCtx(callId('unit-a', { building_id: 'bld-a' })), ['buildings'])
+  readFailureGuards(guardCtx(callId('unit-a', { building_id: 'bld-a' })), ['buildings'], { refTables: ['buildings'] })
 
   it('acepta TODOS los campos de la lista blanca', async () => {
     const all = {

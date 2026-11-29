@@ -8,7 +8,8 @@
 // global:
 //
 //  - Integración (sin sesión): `x-api-key` válida + org EXPLÍCITA en el request,
-//    validada contra `organizations`. Si falta, es ambigua o no existe → 400.
+//    validada contra `organizations`. Si falta o es ambigua → 400. Si no está
+//    habilitada para la llave o no existe → 403 (la misma respuesta).
 //    Selectores aceptados (todos los presentes deben apuntar a la misma org):
 //      header `x-baw-org-id` (UUID) · header `x-baw-org-slug`
 //      query  `?org_id=` (UUID)     · query  `?org=` (slug)
@@ -36,7 +37,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { apiError, createServiceClient, unauthorized, validateApiKey } from '@/lib/api-auth'
 import { requireAdminCaller, requireMemberCaller } from '@/lib/admin-auth'
 import { OrgContextError, resolveOrgId } from '@/lib/org-context'
-import { findForeignRef, type OrgRef } from '@/lib/agents/v1/org-refs'
+import { findForeignRef, OrgRefQueryError, type OrgRef } from '@/lib/agents/v1/org-refs'
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
@@ -117,7 +118,9 @@ export async function resolveExplicitOrgId(
     if (!data?.id) return denied()
     resolved.add(String(data.id).toLowerCase())
   }
-  for (const slug of Array.from(new Set((slugs as string[]).map((s) => s.trim())))) {
+  // El slug se compara LITERAL (el trim de arriba solo detecta el vacío):
+  // recortarlo podría seleccionar otra org cuyo slug difiera en un espacio.
+  for (const slug of Array.from(new Set(slugs as string[]))) {
     const { data, error } = await service
       .from('organizations')
       .select('id')
@@ -171,7 +174,9 @@ async function readOptionalJsonObject(request: NextRequest): Promise<BodyResult>
   try {
     raw = await request.text()
   } catch {
-    return { ok: true, body: {} }
+    // Un body que no se pudo leer NO es un body vacío: sin poder comprobar sus
+    // selectores de org no se autoriza la escritura.
+    return { ok: false, response: apiError('Body could not be read', 400) }
   }
   if (!raw.trim()) return { ok: true, body: {} }
   let parsed: unknown
@@ -325,11 +330,31 @@ export async function rejectForeignRefs(
     const field = await findForeignRef(db, orgId, refs, { throwOnError: true })
     return field ? apiError(`${field} not found in this organization`, 404) : null
   } catch (e) {
-    return readError(e)
+    return refError(e)
   }
 }
 
-/** 500 para una lectura que falló ANTES de escribir (nada quedó guardado). */
+/**
+ * Error de una validación de referencia: un id con formato inválido es culpa
+ * del caller (400, nombrando el campo); cualquier otro fallo es del servicio
+ * (500). En ningún caso se escribió nada.
+ */
+export function refError(e: unknown): NextResponse {
+  if (e instanceof OrgRefQueryError && e.code === INVALID_TEXT_REPRESENTATION) {
+    return apiError(`${e.field} inválido: debe ser un UUID`, 400)
+  }
+  return readError(e)
+}
+
+// PostgreSQL 22P02: "invalid input syntax for type uuid" y similares.
+const INVALID_TEXT_REPRESENTATION = '22P02'
+
+/**
+ * 500 para una lectura que falló ANTES de escribir (nada quedó guardado).
+ * Solo cubre lecturas previas: si lo que falla es la escritura misma, o se
+ * pierde su respuesta, el resultado es desconocido y hay que conciliar antes de
+ * repetir un POST (estas rutas no son idempotentes).
+ */
 export function readError(e: unknown): NextResponse {
   const detail = e instanceof Error ? e.message : 'error desconocido'
   return apiError(`No se pudo leer de la base de datos; no se guardó nada: ${detail}`, 500)

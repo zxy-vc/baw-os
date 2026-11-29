@@ -84,7 +84,7 @@ describe('POST /api/tasks', () => {
   const valid = { title: 'Revisar', entity_type: 'unit', entity_id: 'unit-a' }
   const call = (init: CallInit) => tasksRoute.POST(buildRequest('POST', '/api/tasks', { body: valid, ...init }))
   integrationGuards(guardCtx(call))
-  readFailureGuards(guardCtx(call), ['units'])
+  readFailureGuards(guardCtx(call), ['units'], { refTables: ['units'] })
 
   it('crea la tarea en la org pedida', async () => {
     const res = await call(asOrg(ORG_A))
@@ -188,7 +188,7 @@ describe('POST /api/incidents', () => {
   const call = (init: CallInit) =>
     incidentsRoute.POST(buildRequest('POST', '/api/incidents', { body: valid, ...init }))
   integrationGuards(guardCtx(call))
-  readFailureGuards(guardCtx(call), ['units', 'occupants'])
+  readFailureGuards(guardCtx(call), ['units', 'occupants'], { refTables: ['units', 'occupants'] })
 
   it('acepta TODOS los campos de la lista blanca', async () => {
     const all = {

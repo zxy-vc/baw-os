@@ -14,6 +14,7 @@ import {
   asOrg,
   snapshot,
   integrationGuards,
+  readFailureGuards,
   jsonWithoutB,
   type CallInit,
   trackedDb,
@@ -198,6 +199,7 @@ describe('POST /api/notifications/whatsapp', () => {
   const call = (init: CallInit) =>
     waNotificationsRoute.POST(buildRequest('POST', '/api/notifications/whatsapp', { body: valid, ...init }))
   integrationGuards(guardCtx(call))
+  readFailureGuards(guardCtx(call), ['occupants'])
 
   it('ocupante propio: registra el mensaje en la org pedida', async () => {
     const res = await call(asOrg(ORG_A))

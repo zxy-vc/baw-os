@@ -62,10 +62,12 @@ export async function attachInOrg<T extends Row>(
       found = found.concat((data ?? []) as unknown as Row[])
     }
     if (embed.nested?.length) found = await attachInOrg(db, orgId, found, embed.nested)
-    const children = new Map<string, Row>(found.map((c) => [c.id as string, c]))
+    // Se empareja por el UUID en minúsculas: la base devuelve el id canónico
+    // aunque la FK haya llegado en mayúsculas.
+    const children = new Map<string, Row>(found.map((c) => [String(c.id).toLowerCase(), c]))
     out = out.map((row) => {
       const id = row[embed.fk]
-      return { ...row, [embed.as]: (typeof id === 'string' && children.get(id)) || null }
+      return { ...row, [embed.as]: (typeof id === 'string' && children.get(id.toLowerCase())) || null }
     })
   }
   return out as T[]

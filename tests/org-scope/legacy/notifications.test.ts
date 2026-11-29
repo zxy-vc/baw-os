@@ -3,6 +3,7 @@
 // integración), /api/notifications/unread-count (UI con sesión + integración)
 // y logEvent. Org A no lee ni escribe lo de org B.
 import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { NextRequest } from 'next/server'
 import {
   ORG_A,
   ORG_B,
@@ -171,6 +172,24 @@ describe('PATCH /api/notifications/[id]/read', () => {
 describe('POST /api/notifications/mark-all-read', () => {
   const call = (init: CallInit) => markAllRoute.POST(buildRequest('POST', '/api/notifications/mark-all-read', init))
   integrationGuards(guardCtx(call))
+
+  it('si el body no se puede leer → 400 y ningún evento cambia (no se trata como body vacío)', async () => {
+    const before = snapshot(tables)
+    const broken = new ReadableStream({
+      start(controller) {
+        controller.error(new Error('stream roto'))
+      },
+    })
+    const request = new NextRequest('http://localhost/api/notifications/mark-all-read', {
+      method: 'POST',
+      headers: { 'x-api-key': LEGACY_KEY, 'x-baw-org-id': ORG_A },
+      body: broken,
+      duplex: 'half',
+    } as ConstructorParameters<typeof NextRequest>[1])
+    const res = await markAllRoute.POST(request)
+    expect(res.status).toBe(400)
+    expect(tables).toEqual(before)
+  })
 
   it('marca los de la org pedida y deja intactos los de la otra', async () => {
     expect((await call(asOrg(ORG_A))).status).toBe(200)

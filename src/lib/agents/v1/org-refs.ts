@@ -42,6 +42,20 @@ const TASK_ENTITY_TABLE: Record<string, OrgTable> = {
   payments: 'payments',
 }
 
+/** Falló la consulta de una referencia (solo se lanza con `throwOnError`). */
+export class OrgRefQueryError extends Error {
+  constructor(
+    message: string,
+    /** Campo del body cuya referencia se estaba validando. */
+    public field: string,
+    /** Código de PostgreSQL / PostgREST, si lo hay (p.ej. '22P02'). */
+    public code?: string,
+  ) {
+    super(message)
+    this.name = 'OrgRefQueryError'
+  }
+}
+
 export interface OrgRefOptions {
   /**
    * Si es true, un error de la consulta LANZA en vez de tratarse como «no está
@@ -83,7 +97,7 @@ export async function findForeignRef(
   for (const ref of refs) {
     if (!ref.id) continue
     const { data, error } = await db.from(ref.table).select('id').eq('id', ref.id).eq('org_id', orgId).maybeSingle()
-    if (error && opts.throwOnError) throw new Error(error.message)
+    if (error && opts.throwOnError) throw new OrgRefQueryError(error.message, ref.field, error.code)
     if (!data) return ref.field
   }
   return null

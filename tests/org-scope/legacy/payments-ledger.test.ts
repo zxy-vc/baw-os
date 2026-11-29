@@ -108,7 +108,7 @@ describe('POST /api/payments', () => {
   const call = (init: CallInit) =>
     paymentsRoute.POST(buildRequest('POST', '/api/payments', { body: valid, ...init }))
   integrationGuards(guardCtx(call))
-  readFailureGuards(guardCtx(call), ['contracts', 'units', 'occupants'])
+  readFailureGuards(guardCtx(call), ['contracts', 'units', 'occupants'], { refTables: ['contracts'] })
 
   it('un fallo de lectura no deja un pago a medias: el reintento registra UN solo pago', async () => {
     const paymentsBefore = tables.payments.length
@@ -199,6 +199,39 @@ describe('PATCH /api/payments/[id]', () => {
     paymentRoute.PATCH(buildRequest('PATCH', `/api/payments/${id}`, { body, ...init }), { params: { id } })
   integrationGuards(guardCtx(callId('pay-a')))
   readFailureGuards(guardCtx(callId('pay-a')), ['payments', 'contracts', 'units', 'occupants'])
+
+  it('la lectura previa y el update filtran por org, y el update exige el contrato leído', async () => {
+    tracked.queries.length = 0
+    expect((await callId('pay-a')(asOrg(ORG_A))).status).toBe(200)
+    const onPayments = tracked.queries.filter((q) => q.table === 'payments')
+    expect(onPayments.map((q) => q.op)).toEqual(['select', 'update'])
+    for (const q of onPayments) expect(q.eq).toContainEqual(['org_id', ORG_A])
+    expect(onPayments[1].eq).toContainEqual(['contract_id', 'ct-a'])
+  })
+
+  it('otro escritor mueve el pago de contrato entre la lectura y el update → 409, nada guardado', async () => {
+    tracked.beforeExecute = (q) => {
+      if (q.table === 'payments' && q.op === 'update') {
+        tracked.beforeExecute = undefined
+        byId('payments', 'pay-a')!.contract_id = 'ct-a-xkids' // lo confirma el otro escritor
+      }
+    }
+    const res = await callId('pay-a')(asOrg(ORG_A))
+    expect(res.status).toBe(409)
+    expect((await jsonWithoutB(res)).error).toMatch(/cambió mientras se editaba/)
+    expect(byId('payments', 'pay-a')).not.toHaveProperty('notes')
+    expect(tables.webhook_events.some((e) => e.event_type === 'payment.updated')).toBe(false)
+  })
+
+  it('el pago se borra entre la lectura y el update → 404 (no un 409)', async () => {
+    tracked.beforeExecute = (q) => {
+      if (q.table === 'payments' && q.op === 'update') {
+        tracked.beforeExecute = undefined
+        tables.payments.splice(tables.payments.findIndex((p) => p.id === 'pay-a'), 1)
+      }
+    }
+    expect((await callId('pay-a')(asOrg(ORG_A))).status).toBe(404)
+  })
 
   it('tras el update no hay ninguna lectura', async () => {
     tracked.queries.length = 0

@@ -176,7 +176,9 @@ Las rutas de reservas y el conteo de `GET /api/contacts` ya usaban `organization
 3. **Referencias de otra org → 404.** Un `unit_id`, `occupant_id`, `contract_id`, `building_id` o `asset_id` que no sea de la org se rechaza antes de escribir.
 4. **Hijos de otra org → `null`.** Donde antes venía un embed (`unit`, `occupant`, `contract`, `building`, `asset`), si el hijo no es de la org llega `null`.
 5. **Id inexistente o de otra org → 404** en los PATCH y en los DELETE de `gastos` y `ancillary-charges`. Antes era 500 en los PATCH, y un «deleted» falso en esos DELETE.
-6. **Lecturas antes de escribir.** Cada POST y PATCH valida y lee todo lo que necesita antes de escribir. Si una lectura falla responde 500 y no guarda nada; nunca un 404 de «referencia no encontrada». Después de una escritura confirmada no queda ninguna lectura que pueda devolver 500, así que reintentar un 500 no duplica (por ejemplo, un pago).
+6. **Lecturas antes de escribir.** Cada POST y PATCH valida y lee todo lo que necesita antes de escribir. Si una de esas lecturas previas falla, responde 500 y no guarda nada; si una referencia del body tiene formato inválido, responde 400. Después de una escritura confirmada no queda ninguna lectura que pueda devolver 500.
+   **Esto no hace idempotentes los POST.** Si lo que falla es la escritura misma, o se pierde su respuesta, el resultado es desconocido: hay que conciliar antes de repetir (por ejemplo, buscar el pago por su referencia). Eso ya era así en `main`.
+7. **Ediciones concurrentes → 409.** El PATCH de reservas y el de pagos solo escriben si la fila sigue apuntando a la unidad o al contrato que se leyó y validó. Si otro escritor lo cambió en medio, no se guarda nada.
 
 ## 7. Lo que este mapa NO cubre
 
@@ -184,5 +186,6 @@ Las rutas de reservas y el conteo de `GET /api/contacts` ya usaban `organization
 - **`/api/mora`** tiene su propio camino legacy (`validateLegacyApiKey` + `?org_id=` obligatorio, `src/app/api/mora/route.ts:22-41`). No usa el cache global y no está en este PR. Con la misma llave lee la mora de la org que se le indique, sin pasar por `BAWOS_API_KEY_ORG_IDS`.
 - **Datos de pago de una reserva confirmada por Stripe.** `payment_status` y `amount_paid` se pueden editar por `PATCH /api/reservations` con la llave, igual que en `main`. No hay ninguna regla que distinga una reserva manual de una conciliada por checkout. Es una decisión de negocio pendiente.
 - **`applications`**: ver «Ya migrados» en la sección 4.
+- **Sin transacciones.** Las comprobaciones previas y la escritura no son atómicas. El update condicionado cubre que la reserva o el pago cambien de unidad o de contrato en medio; no cubre que una unidad cambie de org entre la validación y la escritura (estas rutas no permiten cambiar `org_id`). Una garantía completa necesita una RPC transaccional o FKs compuestas `(org_id, id)`, igual que #169.
 - **Borrado físico de `ancillary_charges`** (`DELETE /api/ancillary-charges`): `payments.ancillary_charge_id` lo referencia con `ON DELETE SET NULL`. Es la misma clase de problema que #169 y necesita la misma solución de fondo (migración). Aquí solo queda acotado a la org del caller.
 - **`/api-docs`** describe campos que no existen en el esquema (`base_rent`, `rent`, `deposit`, `concept`, `vendor`). Este PR solo corrige la sección de autenticación.

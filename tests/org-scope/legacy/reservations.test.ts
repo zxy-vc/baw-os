@@ -132,7 +132,7 @@ describe('POST /api/reservations', () => {
   const call = (init: CallInit) =>
     reservationsRoute.POST(buildRequest('POST', '/api/reservations', { body: valid, ...init }))
   integrationGuards(guardCtx(call))
-  readFailureGuards(guardCtx(call), ['units'])
+  readFailureGuards(guardCtx(call), ['units'], { refTables: ['units'] })
 
   it('tras el insert no hay ninguna lectura', async () => {
     tracked.queries.length = 0
@@ -189,7 +189,7 @@ describe.each([
   ],
 ])('%s', (_name, patch) => {
   integrationGuards(guardCtx(patch('res-a', { status: 'cancelled' })))
-  readFailureGuards(guardCtx(patch('res-a', { status: 'cancelled' })), ['reservations', 'units'])
+  readFailureGuards(guardCtx(patch('res-a', { status: 'cancelled' })), ['reservations', 'units'], { refTables: ['units'] })
 
   it('reserva propia → se actualiza', async () => {
     const res = await patch('res-a', { status: 'cancelled' })(asOrg(ORG_A))
@@ -256,6 +256,64 @@ describe.each([
     const res = await patch('res-a', all)(asOrg(ORG_A))
     expect(res.status).toBe(200)
     expect(byId('res-a')).toMatchObject({ id: 'res-a', organization_id: ORG_A, ...all })
+  })
+
+  it('la lectura previa y el update filtran por org, y el update exige la unidad leída', async () => {
+    tracked.queries.length = 0
+    expect((await patch('res-a', { notes: 'ok' })(asOrg(ORG_A))).status).toBe(200)
+    const onReservations = tracked.queries.filter((q) => q.table === 'reservations')
+    expect(onReservations.map((q) => q.op)).toEqual(['select', 'update'])
+    for (const q of onReservations) expect(q.eq).toContainEqual(['organization_id', ORG_A])
+    expect(onReservations[1].eq).toContainEqual(['unit_id', 'unit-a'])
+  })
+
+  it('dos PATCH a la vez: si otro reasigna la unidad entre la lectura y el update → 409, nada guardado', async () => {
+    // El primer PATCH (notas) ya leyó y validó unit-a; antes de que escriba,
+    // otro PATCH confirma el cambio de la reserva a unit-a2.
+    tracked.beforeExecute = (q) => {
+      if (q.table === 'reservations' && q.op === 'update') {
+        tracked.beforeExecute = undefined
+        byId('res-a').unit_id = 'unit-a2'
+      }
+    }
+    const res = await patch('res-a', { notes: 'ok' })(asOrg(ORG_A))
+    expect(res.status).toBe(409)
+    expect((await jsonWithoutB(res)).error).toMatch(/cambió mientras se editaba/)
+    expect(byId('res-a')).toMatchObject({ unit_id: 'unit-a2' })
+    expect(byId('res-a')).not.toHaveProperty('notes')
+  })
+
+  it('…y si lo que otro escritor deja es una unidad AJENA, tampoco se escribe', async () => {
+    tracked.beforeExecute = (q) => {
+      if (q.table === 'reservations' && q.op === 'update') {
+        tracked.beforeExecute = undefined
+        byId('res-a').unit_id = 'unit-b'
+      }
+    }
+    const before = byId('res-a').check_in
+    const res = await patch('res-a', { check_in: '2027-05-01' })(asOrg(ORG_A))
+    expect(res.status).toBe(409)
+    expect(byId('res-a').check_in).toBe(before)
+  })
+
+  it('la reserva se borra entre la lectura y el update → 404 (no un 409)', async () => {
+    tracked.beforeExecute = (q) => {
+      if (q.table === 'reservations' && q.op === 'update') {
+        tracked.beforeExecute = undefined
+        tables.reservations.splice(tables.reservations.findIndex((r) => r.id === 'res-a'), 1)
+      }
+    }
+    expect((await patch('res-a', { notes: 'ok' })(asOrg(ORG_A))).status).toBe(404)
+  })
+
+  it('reserva sin unidad (unit_id null): se puede editar y asignarle una unidad propia', async () => {
+    tables.reservations.push({ id: 'res-a-nounit', organization_id: ORG_A, unit_id: null, guest_name: 'Sin unidad', status: 'tentative' })
+    const edit = await patch('res-a-nounit', { notes: 'ok' })(asOrg(ORG_A))
+    expect(edit.status).toBe(200)
+    expect((await jsonWithoutB(edit)).data.unit).toBeNull()
+    const assign = await patch('res-a-nounit', { unit_id: 'unit-a2' })(asOrg(ORG_A))
+    expect(assign.status).toBe(200)
+    expect(byId('res-a-nounit')).toMatchObject({ unit_id: 'unit-a2', notes: 'ok' })
   })
 
   it('tras el update no hay ninguna lectura', async () => {

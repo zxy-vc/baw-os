@@ -34,7 +34,8 @@ export async function POST(request: NextRequest) {
     .eq('org_id', orgId) // audit 2026-06-12: sin esto, cross-tenant lookup
     .maybeSingle()
 
-  if (occErr || !occupant) return apiError('Occupant not found', 404)
+  if (occErr) return apiError(`No se pudo leer de la base de datos; no se guardó nada: ${occErr.message}`, 500)
+  if (!occupant) return apiError('Occupant not found', 404)
   if (!occupant.phone) return apiError('Occupant has no phone number')
 
   const message = message_type === 'custom'

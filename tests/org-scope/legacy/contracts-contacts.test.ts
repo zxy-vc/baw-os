@@ -153,7 +153,7 @@ describe('POST /api/contracts', () => {
   const call = (init: CallInit) =>
     contractsRoute.POST(buildRequest('POST', '/api/contracts', { body: valid, ...init }))
   integrationGuards(guardCtx(call))
-  readFailureGuards(guardCtx(call), ['units', 'occupants'])
+  readFailureGuards(guardCtx(call), ['units', 'occupants'], { refTables: ['units', 'occupants'] })
 
   it('acepta TODOS los campos de la lista blanca', async () => {
     const all = {
