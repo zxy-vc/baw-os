@@ -18,7 +18,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { createServiceClient } from '@/lib/supabase'
 import { verifyDiscordRequest } from '@/lib/agents/discord-verify'
 import { getAgentDisplayName } from '@/lib/agents/attribution'
-import { dispatchApprovedAction } from '@/lib/agents/v1/dispatcher'
+import { dispatchApprovedAction, usesManagedApproval } from '@/lib/agents/v1/dispatcher'
 
 export const runtime = 'nodejs'
 
@@ -288,7 +288,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
           .maybeSingle()
 
         if (loadError) throw loadError
-        if (!approval) {
+        if (!approval || usesManagedApproval(approval.action_type as string)) {
           return ephemeralMessage('⚠️ Aprobación no encontrada.')
         }
         if (approval.status !== 'pending') {

@@ -190,7 +190,8 @@ export function v1Write<TBody = Record<string, unknown>>(opts: {
       auth.orgId,
       auth.agentId,
       actionType,
-      triggerSource
+      triggerSource,
+      { requirePolicyLookup: opts.guardIdempotency },
     )
 
     if (classification.classification === 'DISABLED') {
@@ -259,8 +260,9 @@ export function v1Write<TBody = Record<string, unknown>>(opts: {
 
     const recordAction: V1WriteHandlerCtx['recordAction'] = async (a) => {
       const runId = await ensureRun()
+      if (!runId && opts.guardIdempotency) throw new Error('No se pudo iniciar la auditoría')
       if (!runId) return // si no hay run no podemos auditar (FK NOT NULL)
-      await supabase.from('agent_actions').insert({
+      const { error } = await supabase.from('agent_actions').insert({
         run_id: runId,
         org_id: auth.orgId,
         agent_id: auth.agentId,
@@ -272,6 +274,7 @@ export function v1Write<TBody = Record<string, unknown>>(opts: {
         result: (a.result || {}) as object,
         error: a.error ?? null,
       })
+      if (error && opts.guardIdempotency) throw new Error('No se pudo registrar la auditoría')
     }
 
     let response: NextResponse

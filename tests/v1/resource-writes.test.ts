@@ -8,9 +8,24 @@ import { PATCH as cancelReservation } from '@/app/api/v1/reservations/[id]/route
 import { PATCH as patchIncident } from '@/app/api/v1/incidents/[id]/route'
 import { PATCH as patchTask } from '@/app/api/v1/tasks/[id]/route'
 import { PATCH as patchUnit } from '@/app/api/v1/units/[id]/route'
+import { PATCH as patchContract } from '@/app/api/v1/contracts/[id]/route'
+import { POST as grantAsHuman } from '@/app/api/admin/approvals/[id]/grant/route'
+import { POST as denyAsHuman } from '@/app/api/admin/approvals/[id]/deny/route'
+import { POST as grantAsAgent } from '@/app/api/v1/approvals/[id]/grant/route'
+import { POST as denyAsAgent } from '@/app/api/v1/approvals/[id]/deny/route'
+import { POST as resolveViaDiscord } from '@/app/api/agents/discord-interactions/route'
 
-const fixture = vi.hoisted(() => ({ db: null as ReturnType<typeof makeFakeSupabase> | null }))
+const fixture = vi.hoisted(() => ({
+  db: null as ReturnType<typeof makeFakeSupabase> | null,
+  adminOrg: 'org-a',
+}))
 vi.mock('@/lib/supabase', () => ({ createServiceClient: () => fixture.db }))
+vi.mock('@/lib/admin-auth', () => ({
+  requireAdminCaller: async () => ({ ok: true, orgId: fixture.adminOrg, userId: A2 }),
+}))
+vi.mock('@/lib/agents/discord-verify', () => ({
+  verifyDiscordRequest: async (req: Request) => ({ valid: true, rawBody: await req.text() }),
+}))
 
 const A = '10000000-0000-4000-8000-000000000001'
 const B = '10000000-0000-4000-8000-000000000002'
@@ -21,6 +36,7 @@ const AGENT = 'test-agent'
 let tables: Record<string, Row[]>
 
 beforeEach(async () => {
+  fixture.adminOrg = 'org-a'
   tables = {
     units: [
       { id: A, org_id: 'org-a', archived_at: null },
@@ -37,6 +53,7 @@ beforeEach(async () => {
     }))),
     agent_policies: [{ org_id: 'org-a', agent_id: AGENT, autonomy_level: 2 }],
     reservations: [],
+    reservation_holds: [],
     contracts: [],
     unit_blocks: [],
     idempotency_keys: [],
@@ -58,15 +75,29 @@ function request(
   return new NextRequest(`http://local/api/v1/${path}`, { method, headers, body: JSON.stringify(body) })
 }
 
-function executeApproval(approval: Row, payload = approval.payload as Row) {
-  return dispatchApprovedAction({
-    approvalId: approval.id as string,
-    orgId: approval.org_id as string,
-    agentId: approval.agent_id as string,
-    actionType: approval.action_type as string,
-    payload,
-    resolvedBy: 'reviewer',
-  })
+function pendingApproval(approval: Row) {
+  // Valores por defecto del schema que el Supabase en memoria no genera.
+  approval.status ??= 'pending'
+  approval.expires_at ??= '2099-01-01T00:00:00.000Z'
+  return approval
+}
+
+async function executeApproval(approval: Row, payload = approval.payload as Row) {
+  pendingApproval(approval)
+  const original = approval.payload
+  approval.payload = payload
+  try {
+    return await dispatchApprovedAction({
+      approvalId: approval.id as string,
+      orgId: approval.org_id as string,
+      agentId: approval.agent_id as string,
+      actionType: approval.action_type as string,
+      payload,
+      resolvedBy: A2,
+    })
+  } finally {
+    approval.payload = original
+  }
 }
 
 const booking = {
@@ -126,7 +157,9 @@ describe('escrituras de reservaciones v1', () => {
   })
 
   it('comprueba disponibilidad con contratos al encolar y vuelve a comprobar al aprobar', async () => {
-    const contract = { unit_id: A, org_id: 'org-a', status: 'active', start_date: '2030-04-01', end_date: '2030-05-01' }
+    const contract = {
+      unit_id: A, org_id: 'org-a', status: 'active', start_date: '2030-04-01', end_date: '2030-05-01', archived_at: null,
+    }
     tables.contracts.push(contract)
     expect((await create()).status).toBe(409)
     expect(tables.agent_approvals).toHaveLength(0)
@@ -339,5 +372,166 @@ describe('PATCH /v1/units/:id', () => {
     expect((await executeApproval(approval, { id: A, status: 'occupied' })).ok).toBe(false)
     expect((await executeApproval(approval, { ...metadata, id: B })).ok).toBe(false)
     expect((await executeApproval(approval)).ok).toBe(true)
+  })
+})
+
+describe('PATCH /v1/contracts/:id', () => {
+  const changes = { monthly_amount: 1200, end_date: '2030-08-01', payment_day: 5 }
+  const patch = (body: unknown = changes, id = A, options?: Parameters<typeof request>[2]) =>
+    patchContract(request(`contracts/${id}`, body, options))
+
+  beforeEach(() => {
+    const terms = { start_date: '2030-05-01', end_date: null, status: 'active', monthly_amount: 1000 }
+    tables.contracts = [{ ...terms, id: A, org_id: 'org-a' }, { ...terms, id: B, org_id: 'org-b' }]
+  })
+
+  it('exige credencial y scope de escritura', async () => {
+    expect((await patch(changes, A, { token: null })).status).toBe(401)
+    tables.agent_credentials[0].scopes = ['contracts:read']
+    expect((await patch()).status).toBe(403)
+    expect(tables.agent_approvals).toHaveLength(0)
+  })
+
+  it('encola una vez con L4, trigger humano y override AUTO y conserva el filtro de org al aprobar', async () => {
+    Object.assign(tables.agent_policies[0], { autonomy_level: 4, per_action: { 'contract.update': 'AUTO' } })
+    expect((await patch(changes, B, { key: 'foreign-org' })).status).toBe(404)
+    expect((await patch(changes, A, { trigger: 'human' })).status).toBe(202)
+    expect((await patch()).status).toBe(202)
+    expect(tables.agent_approvals).toHaveLength(1)
+    expect(tables.agent_actions).toHaveLength(0)
+    expect(tables.contracts[0]).toMatchObject({ monthly_amount: 1000, end_date: null })
+
+    const approval = tables.agent_approvals[0]
+    expect(approval).toMatchObject({ action_type: 'contract.update', org_id: 'org-a', payload: { ...changes, id: A } })
+    expect((await executeApproval(approval, { ...changes, id: B })).ok).toBe(false)
+    expect((await executeApproval(approval, { id: A, signature_status: 'signed' })).ok).toBe(false)
+    expect((await executeApproval(approval)).ok).toBe(true)
+    expect(tables.contracts[0]).toMatchObject(changes)
+    expect(tables.contracts[1]).toMatchObject({ monthly_amount: 1000, end_date: null, status: 'active' })
+  })
+
+  it('valida fechas contra el contrato actual y rechaza cambios de firma, estado o relaciones', async () => {
+    expect((await patch({ end_date: '2030-04-30' })).status).toBe(400)
+    for (const field of ['status', 'signature_status', 'occupant_id', 'unit_id', 'org_id']) {
+      expect((await patch({ ...changes, [field]: B }, A, { key: field })).status).toBe(400)
+    }
+    expect(tables.agent_approvals).toHaveLength(0)
+    expect((await patch({ end_date: '2030-05-01' }, A, { key: 'valid-dates' })).status).toBe(202)
+    tables.contracts[0].start_date = '2030-05-02'
+    expect((await executeApproval(tables.agent_approvals[0])).ok).toBe(false)
+    expect(tables.contracts[0].end_date).toBeNull()
+  })
+})
+
+describe('resolución de aprobaciones de los writes nuevos', () => {
+  const pricing = { action: 'unit.update_pricing', base_rate_mxn: 1100 }
+  let approval: Row
+
+  beforeEach(async () => {
+    expect((await patchUnit(request(`units/${A}`, pricing))).status).toBe(202)
+    approval = pendingApproval(tables.agent_approvals[0])
+  })
+
+  const human = (route: typeof grantAsHuman | typeof denyAsHuman, id: string) => route(
+    new NextRequest(`http://local/api/admin/approvals/${id}/${route === grantAsHuman ? 'grant' : 'deny'}`, { method: 'POST' }),
+    { params: Promise.resolve({ id }) },
+  )
+
+  it('la resolución exige una sesión de la misma org incluso ante credenciales legacy y botones Discord', async () => {
+    const id = '30000000-0000-4000-8000-000000000001'
+    approval.id = id
+    fixture.adminOrg = 'org-b'
+    expect((await human(grantAsHuman, id)).status).toBe(404)
+    expect((await human(denyAsHuman, id)).status).toBe(404)
+
+    tables.agent_credentials[0].scopes = ['*']
+    expect((await grantAsAgent(request(`approvals/${id}/grant`, {}, { method: 'POST' }))).status).toBe(403)
+    expect((await denyAsAgent(request(`approvals/${id}/deny`, {}, { method: 'POST' }))).status).toBe(403)
+
+    vi.stubEnv('DISCORD_PUBLIC_KEY', 'synthetic')
+    try {
+      for (const action of ['grant', 'deny']) {
+        const res = await resolveViaDiscord(request('discord-interactions', {
+          id: 'test-interaction', type: 3, data: { custom_id: `baw:approval:${action}:${id}` },
+          member: { user: { id: 'discord-user' } },
+        }, { method: 'POST' }))
+        expect((await res.json()).data.content).toContain('Aprobación no encontrada')
+      }
+    } finally {
+      vi.unstubAllEnvs()
+    }
+
+    expect(approval.status).toBe('pending')
+    expect(tables.units[0]).not.toHaveProperty('base_rate_mxn')
+  })
+
+  it('revalida revocación, expiración, pérdida de scope y DISABLED de la solicitud pendiente', async () => {
+    const id = approval.id as string
+    const credential = tables.agent_credentials[0]
+    credential.status = 'revoked'
+    expect((await human(grantAsHuman, id)).status).toBe(403)
+    credential.status = 'active'
+    credential.expires_at = '2000-01-01T00:00:00Z'
+    expect((await human(grantAsHuman, id)).status).toBe(403)
+    credential.expires_at = null
+    credential.scopes = ['units:read']
+    expect((await human(grantAsHuman, id)).status).toBe(403)
+    credential.scopes = ['units:write']
+    tables.agent_policies[0].autonomy_level = 0
+    expect((await human(grantAsHuman, id)).status).toBe(403)
+    tables.agent_policies[0].autonomy_level = 2
+    tables.agent_policies[0].per_action = { [pricing.action]: 'DISABLED' }
+    expect((await human(grantAsHuman, id)).status).toBe(403)
+    expect(approval.status).toBe('pending')
+    expect(tables.units[0]).not.toHaveProperty('base_rate_mxn')
+    expect(tables.agent_actions).toHaveLength(0)
+  })
+
+  it('una falla de lectura de políticas conserva la aprobación pendiente', async () => {
+    const db = fixture.db!
+    const from = db.from.bind(db)
+    vi.spyOn(db, 'from').mockImplementation((table) => {
+      const query = from(table)
+      if (table === 'agent_policies') {
+        query.then = (resolve, reject) =>
+          Promise.resolve({ data: null, error: { message: 'unavailable' } }).then(resolve, reject)
+      }
+      return query
+    })
+    expect((await human(grantAsHuman, approval.id as string)).status).toBe(500)
+    expect(approval.status).toBe('pending')
+    expect(tables.units[0]).not.toHaveProperty('base_rate_mxn')
+  })
+
+  it('solo permite una transición al competir grant/deny y reintenta un grant exitoso sin otra escritura', async () => {
+    const id = approval.id as string
+    const [grant, deny] = await Promise.all([human(grantAsHuman, id), human(denyAsHuman, id)])
+    expect([grant.status, deny.status].sort()).toEqual([200, 409])
+    if (deny.status === 200) {
+      expect(approval.status).toBe('denied')
+      expect(tables.units[0]).not.toHaveProperty('base_rate_mxn')
+      expect((await human(grantAsHuman, id)).status).toBe(409)
+    } else {
+      expect(approval.status).toBe('granted')
+      expect(tables.units[0].base_rate_mxn).toBe(pricing.base_rate_mxn)
+    }
+
+    // Un grant que ganó queda disponible al repetir la misma resolución.
+    if (approval.status === 'denied') approval.status = 'pending'
+    const granted = await human(grantAsHuman, id)
+    expect(granted.status).toBe(200)
+    expect(await (await human(grantAsHuman, id)).json()).toEqual(await granted.json())
+    expect(tables.agent_actions).toHaveLength(1)
+    expect(tables.agent_actions[0]).toMatchObject({ org_id: 'org-a', action_type: pricing.action })
+  })
+
+  it('una segunda aprobación simultánea no ejecuta ni audita otra vez', async () => {
+    const id = approval.id as string
+    const [first, second] = await Promise.all([human(grantAsHuman, id), human(grantAsHuman, id)])
+    expect([first.status, second.status]).toContain(200)
+    expect([first.status, second.status].every((status) => [200, 409].includes(status))).toBe(true)
+    expect((await human(grantAsHuman, id)).status).toBe(200)
+    expect(approval).toMatchObject({ status: 'granted', result: { id: A } })
+    expect(tables.agent_actions).toHaveLength(1)
   })
 })

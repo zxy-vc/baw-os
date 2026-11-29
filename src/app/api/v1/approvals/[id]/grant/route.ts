@@ -9,7 +9,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { v1Ok, v1Error } from '@/lib/agents/v1/responses'
 import { createServiceClient } from '@/lib/supabase'
 import { authenticateAgentRequest, agentAuthErrorResponse } from '@/lib/agents/auth'
-import { dispatchApprovedAction } from '@/lib/agents/v1/dispatcher'
+import { dispatchApprovedAction, usesManagedApproval } from '@/lib/agents/v1/dispatcher'
 
 function extractId(req: NextRequest): string | null {
   const m = req.nextUrl.pathname.match(/\/v1\/approvals\/([^/]+)\/grant/)
@@ -41,6 +41,9 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
 
   if (error) return v1Error('query_error', error.message, 500)
   if (!approval) return v1Error('not_found', `approval ${id} not found`, 404)
+  if (usesManagedApproval(approval.action_type as string)) {
+    return v1Error('human_approval_required', 'Esta aprobación se resuelve en el panel', 403)
+  }
 
   if (approval.status !== 'pending') {
     return v1Error(

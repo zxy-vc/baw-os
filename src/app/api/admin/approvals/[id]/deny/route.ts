@@ -63,7 +63,7 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
     )
   }
 
-  await supabase
+  const { data: denied, error } = await supabase
     .from('agent_approvals')
     .update({
       status: 'denied',
@@ -72,6 +72,19 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
       resolution_note: body.resolution_note ?? null,
     })
     .eq('id', id)
+    .eq('org_id', auth.orgId)
+    .eq('status', 'pending')
+    .select('id')
+    .maybeSingle()
+
+  if (error) {
+    return NextResponse.json({ success: false, error: { code: 'update_error', message: error.message } }, { status: 500 })
+  }
+  if (!denied) {
+    return NextResponse.json({
+      success: false, error: { code: 'invalid_state', message: 'La aprobación cambió durante la operación' },
+    }, { status: 409 })
+  }
 
   return NextResponse.json({
     success: true,

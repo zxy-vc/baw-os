@@ -45,14 +45,6 @@ export const createReservation = defineResourceAction(createSchema, async (ctx, 
     throw new ResourceError('not_found', 'Contacto no encontrado en esta organización', 404)
   }
 
-  // Los holds de checkout viven en una tabla sin org_id. La consulta usa
-  // exclusivamente el id de la unidad que getUnitAvailability ya verificó.
-  const { data: hold, error: holdError } = await ctx.db.from('reservation_holds').select('id')
-    .eq('unit_id', body.unit_id).gt('expires_at', new Date().toISOString())
-    .lt('from_date', body.check_out).gt('to_date', body.check_in).limit(1).maybeSingle()
-  if (holdError) throw new ResourceError('query_error', 'No se pudo verificar el apartado de checkout', 500)
-  if (hold) throw new ResourceError('unavailable', 'La unidad tiene un apartado de checkout en ese rango', 409)
-
   return async () => {
     const { data, error } = await ctx.db.from('reservations').insert({
       ...body,

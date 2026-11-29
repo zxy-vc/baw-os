@@ -4,7 +4,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createServiceClient } from '@/lib/supabase'
 import { requireAdminCaller } from '@/lib/admin-auth'
-import { dispatchApprovedAction } from '@/lib/agents/v1/dispatcher'
+import { dispatchApprovedAction, usesManagedApproval } from '@/lib/agents/v1/dispatcher'
 
 interface RouteContext {
   params: Promise<{ id: string }>
@@ -58,7 +58,8 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
       { status: 404 }
     )
   }
-  if (approval.status !== 'pending') {
+  const managed = usesManagedApproval(approval.action_type as string)
+  if (!managed && approval.status !== 'pending') {
     return NextResponse.json(
       {
         success: false,
@@ -70,7 +71,7 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
       { status: 409 }
     )
   }
-  if (new Date(approval.expires_at as string).getTime() < Date.now()) {
+  if (!managed && new Date(approval.expires_at as string).getTime() < Date.now()) {
     await supabase
       .from('agent_approvals')
       .update({ status: 'expired', resolved_at: new Date().toISOString() })
@@ -88,24 +89,33 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
     actionType: approval.action_type as string,
     payload: (approval.payload as Record<string, unknown>) || {},
     resolvedBy: auth.userId,
+    resolutionNote: body.resolution_note,
   })
 
-  // Persistir resolución
-  await supabase
-    .from('agent_approvals')
-    .update({
-      status: dispatch.ok ? 'granted' : 'pending',
-      resolved_at: dispatch.ok ? new Date().toISOString() : null,
-      resolved_by: dispatch.ok ? auth.userId : null,
-      resolution_note: body.resolution_note ?? null,
-      result: dispatch.ok
-        ? (dispatch.result as object)
-        : ({ error: dispatch.error } as object),
-    })
-    .eq('id', id)
+  if (!managed) {
+    await supabase
+      .from('agent_approvals')
+      .update({
+        status: dispatch.ok ? 'granted' : 'pending',
+        resolved_at: dispatch.ok ? new Date().toISOString() : null,
+        resolved_by: dispatch.ok ? auth.userId : null,
+        resolution_note: body.resolution_note ?? null,
+        result: dispatch.ok
+          ? (dispatch.result as object)
+          : ({ error: dispatch.error } as object),
+      })
+      .eq('id', id)
+  }
+
+  if (managed && !dispatch.ok && dispatch.errorStatus && dispatch.errorStatus < 500) {
+    return NextResponse.json(
+      { success: false, error: { code: 'approval_rejected', message: dispatch.error } },
+      { status: dispatch.errorStatus },
+    )
+  }
 
   // Audit como agent_run + agent_action
-  const { data: run } = await supabase
+  const { data: run } = dispatch.replayed ? { data: null } : await supabase
     .from('agent_runs')
     .insert({
       org_id: auth.orgId,

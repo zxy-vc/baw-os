@@ -9,11 +9,12 @@
 import { createServiceClient } from '@/lib/supabase'
 import { archiveEntity, ENTITY_TABLE, type LifecycleEntity } from '@/lib/lifecycle'
 import { checkTaskEntity, findForeignRef } from './org-refs'
-import { dispatchResourceAction } from './resource-write'
+import { dispatchResourceAction } from './resource-approval'
 import { cancelReservation, createReservation } from './reservation-writes'
 import { assignIncident, resolveIncident, updateIncidentStatus } from './incident-writes'
 import { assignTask, completeTask, updateTask } from './task-writes'
 import { updateUnitMetadata, updateUnitPricing, updateUnitStatus } from './unit-writes'
+import { updateContract } from './contract-writes'
 
 export interface DispatchContext {
   approvalId: string
@@ -22,6 +23,7 @@ export interface DispatchContext {
   actionType: string
   payload: Record<string, unknown>
   resolvedBy: string | null
+  resolutionNote?: string
 }
 
 export interface DispatchResult {
@@ -30,38 +32,53 @@ export interface DispatchResult {
   error?: string
   entityType?: string
   entityId?: string
+  errorStatus?: number
+  replayed?: boolean
+}
+
+function resourceAction(actionType: string) {
+  switch (actionType) {
+    case 'reservation.create':
+      return createReservation
+    case 'reservation.cancel':
+      return cancelReservation
+
+    case 'incident.update_status':
+      return updateIncidentStatus
+    case 'incident.assign':
+      return assignIncident
+    case 'incident.resolve':
+      return resolveIncident
+
+    case 'task.update':
+      return updateTask
+    case 'task.assign':
+      return assignTask
+    case 'task.complete':
+      return completeTask
+
+    case 'unit.update_metadata':
+      return updateUnitMetadata
+    case 'unit.update_status':
+      return updateUnitStatus
+    case 'unit.update_pricing':
+      return updateUnitPricing
+
+    case 'contract.update':
+      return updateContract
+  }
+}
+
+export function usesManagedApproval(actionType: string): boolean {
+  return resourceAction(actionType) !== undefined
 }
 
 export async function dispatchApprovedAction(ctx: DispatchContext): Promise<DispatchResult> {
   const supabase = createServiceClient()
+  const action = resourceAction(ctx.actionType)
+  if (action) return dispatchResourceAction(supabase, ctx, action)
 
   switch (ctx.actionType) {
-    case 'reservation.create':
-      return dispatchResourceAction(supabase, ctx, createReservation)
-    case 'reservation.cancel':
-      return dispatchResourceAction(supabase, ctx, cancelReservation)
-
-    case 'incident.update_status':
-      return dispatchResourceAction(supabase, ctx, updateIncidentStatus)
-    case 'incident.assign':
-      return dispatchResourceAction(supabase, ctx, assignIncident)
-    case 'incident.resolve':
-      return dispatchResourceAction(supabase, ctx, resolveIncident)
-
-    case 'task.update':
-      return dispatchResourceAction(supabase, ctx, updateTask)
-    case 'task.assign':
-      return dispatchResourceAction(supabase, ctx, assignTask)
-    case 'task.complete':
-      return dispatchResourceAction(supabase, ctx, completeTask)
-
-    case 'unit.update_metadata':
-      return dispatchResourceAction(supabase, ctx, updateUnitMetadata)
-    case 'unit.update_status':
-      return dispatchResourceAction(supabase, ctx, updateUnitStatus)
-    case 'unit.update_pricing':
-      return dispatchResourceAction(supabase, ctx, updateUnitPricing)
-
     case 'incident.create': {
       const p = ctx.payload as {
         unit_id?: string

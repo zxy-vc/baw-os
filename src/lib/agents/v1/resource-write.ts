@@ -2,7 +2,6 @@ import { z } from 'zod'
 import { createServiceClient } from '@/lib/supabase'
 import { v1Write } from './handler'
 import { v1Error, v1Ok } from './responses'
-import type { DispatchContext, DispatchResult } from './dispatcher'
 
 type Payload = Record<string, unknown>
 type WriteResult = { id: string }
@@ -27,7 +26,7 @@ function writeError(error: unknown) {
   return v1Error('write_error', 'No se pudo verificar o ejecutar la escritura', 500)
 }
 
-interface ResourceAction {
+export interface ResourceAction {
   parse: (input: unknown) => Payload
   prepare: (ctx: ResourceContext, input: unknown) => Promise<Commit>
   requireApproval: boolean
@@ -45,27 +44,6 @@ export function defineResourceAction<T extends Payload>(
   }
 }
 
-export async function dispatchResourceAction(
-  db: ResourceContext['db'],
-  ctx: DispatchContext,
-  action: ResourceAction,
-): Promise<DispatchResult> {
-  try {
-    const { action: requestedAction, ...payload } = ctx.payload
-    if (requestedAction !== undefined && requestedAction !== ctx.actionType) {
-      return { ok: false, error: 'La acción no coincide con la aprobación' }
-    }
-    const commit = await action.prepare({ db, ...ctx }, payload)
-    const result = await commit()
-    return { ok: true, result, entityType: ctx.actionType.split('.')[0], entityId: result.id }
-  } catch (error) {
-    return {
-      ok: false,
-      error: error instanceof ResourceError ? error.message : 'No se pudo verificar o ejecutar la acción aprobada',
-    }
-  }
-}
-
 const requestBody = z.object({ action: z.string().optional() }).passthrough()
 
 export function v1ResourceWrite(opts: {
@@ -75,11 +53,11 @@ export function v1ResourceWrite(opts: {
   actions: Record<string, ResourceAction>
 }) {
   const names = Object.keys(opts.actions)
-  return v1Write({
+  return v1Write<Payload & { action: string }>({
     ...opts,
     guardIdempotency: true,
-    actionType: (body) => body.action as string,
-    requireApproval: (body) => opts.actions[body.action as string].requireApproval,
+    actionType: (body) => body.action,
+    requireApproval: (body) => opts.actions[body.action].requireApproval,
     validate: (raw, req) => {
       const { action = names.length === 1 ? names[0] : undefined, ...fields } = requestBody.parse(raw)
       if (!action || !Object.hasOwn(opts.actions, action)) throw new Error('Acción inválida')
@@ -92,7 +70,7 @@ export function v1ResourceWrite(opts: {
     beforeApproval: async ({ auth, body }) => {
       try {
         const { action, ...payload } = body
-        await opts.actions[action as string].prepare({ db: createServiceClient(), ...auth }, payload)
+        await opts.actions[action].prepare({ db: createServiceClient(), ...auth }, payload)
         return null
       } catch (error) {
         return writeError(error)
@@ -100,7 +78,7 @@ export function v1ResourceWrite(opts: {
     },
     handler: async ({ auth, body, recordAction }) => {
       const { action, ...payload } = body
-      const actionType = action as string
+      const actionType = action
       try {
         const commit = await opts.actions[actionType].prepare({ db: createServiceClient(), ...auth }, payload)
         const result = await commit()

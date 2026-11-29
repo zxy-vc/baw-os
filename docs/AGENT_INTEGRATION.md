@@ -335,6 +335,41 @@ curl -X POST -H "Authorization: Bearer $BAW_API_KEY" \
   "$BASE_URL/api/v1/agents/cobranza/run"
 ```
 
+### Cambios por recurso (BAW-4)
+
+Los writes siguientes requieren `Idempotency-Key` y el scope `<recurso>:write`.
+En los PATCH con varias acciones, envía `action` con el nombre completo y
+los campos de la tabla en el mismo objeto JSON. En los endpoints de una sola
+acción, puedes omitir `action`. Para repetir una solicitud usa el mismo
+método, ruta, cuerpo y clave. Si la primera respuesta sigue en curso o
+su resultado quedó incierto, el reintento devuelve `409 request_in_progress`.
+
+| Ruta | Acción | Campos aceptados |
+|---|---|---|
+| `POST /api/v1/reservations` | `reservation.create` | Requeridos `unit_id`, `guest_name`, `check_in`, `check_out`, `price_per_night`, `total_price`. Opcionales `occupant_id`, `guest_email`, `guest_phone`, `mode`, `rooms_count`, `beds_count`, `guests_count`, `notes`. |
+| `PATCH /api/v1/reservations/:id` | `reservation.cancel` | `{}`. Cancela reservaciones tentativas o confirmadas. |
+| `PATCH /api/v1/incidents/:id` | `incident.update_status` | `status` admite `open`, `in_progress`, `waiting_parts` y `cancelled`. |
+| | `incident.assign` | `assigned_to`, `assigned_phone` opcional. |
+| | `incident.resolve` | Cuerpo con `action`. |
+| `PATCH /api/v1/tasks/:id` | `task.update` | `title`, `description`, `due_date`, `priority`, `status` (`pending` o `in_progress`). |
+| | `task.assign` | `assigned_to`. |
+| | `task.complete` | Cuerpo con `action`. |
+| `PATCH /api/v1/units/:id` | `unit.update_metadata` | `amenities`, `notes`, `public_name`, `public_description`. |
+| | `unit.update_status` | `status`. |
+| | `unit.update_pricing` | `base_rate_mxn`, `monthly_rate_mxn`, `cleaning_fee_mxn`. |
+| `PATCH /api/v1/contracts/:id` | `contract.update` | `start_date`, `end_date`, `monthly_amount`, `deposit_amount`, `payment_day`, `notes`. |
+
+Crear y cancelar reservaciones, editar contratos y cambiar estados o
+tarifas de unidades siempre requieren aprobación humana. El resto de las
+acciones sigue la política del agente. Un administrador de la misma
+organización resuelve las aprobaciones nuevas desde el panel de Agentes.
+La creación vuelve a verificar el rango al aprobar y registra la
+reservación con pago pendiente. La
+cancelación cambia el estado en BaW OS. Ambas son operaciones de registro
+sin cobros, devoluciones ni envío de mensajes externos.
+
+Las tools MCP para estos endpoints quedan para una próxima entrega.
+
 ### Approvals lifecycle
 
 ```bash
