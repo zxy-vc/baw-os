@@ -201,6 +201,18 @@ describe('POST /api/notifications/whatsapp', () => {
   integrationGuards(guardCtx(call))
   readFailureGuards(guardCtx(call), ['occupants'])
 
+  it('#196 · occupant_id mal formado (22P02) → 400 que nombra el campo; no registra ni envía', async () => {
+    process.env.WHATSAPP_WEBHOOK_URL = 'https://webhook.test/wa'
+    const before = snapshot(tables)
+    tracked.failSelects.add('occupants')
+    tracked.failCode = '22P02'
+    const res = await call({ ...asOrg(ORG_A), body: { ...valid, occupant_id: 'no-es-uuid' } })
+    expect(res.status).toBe(400)
+    expect((await res.json()).error).toMatch(/occupant_id inválido/)
+    expect(tables).toEqual(before)
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
   it('ocupante propio: registra el mensaje en la org pedida', async () => {
     const res = await call(asOrg(ORG_A))
     expect(res.status).toBe(200)

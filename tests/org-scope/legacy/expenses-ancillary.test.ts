@@ -16,6 +16,7 @@ import {
   snapshot,
   integrationGuards,
   readFailureGuards,
+  refFormatGuards,
   jsonWithoutB,
   type CallInit,
   trackedDb,
@@ -94,6 +95,7 @@ describe('POST /api/gastos', () => {
   const call = (init: CallInit) => gastosRoute.POST(buildRequest('POST', '/api/gastos', { body: valid, ...init }))
   integrationGuards(guardCtx(call))
   readFailureGuards(guardCtx(call), ['units'], { refTables: ['units'] })
+  refFormatGuards(guardCtx(call), ['unit_id'])
 
   it('acepta TODOS los campos de la lista blanca', async () => {
     const all = {
@@ -332,6 +334,7 @@ describe('POST /api/ancillary-assets', () => {
     assetsRoute.POST(buildRequest('POST', '/api/ancillary-assets', { body: valid, ...init }))
   integrationGuards(guardCtx(call))
   readFailureGuards(guardCtx(call), ['buildings'], { refTables: ['buildings'] })
+  refFormatGuards(guardCtx(call), ['building_id'])
 
   it('acepta TODOS los campos de la lista blanca', async () => {
     const all = { building_id: 'bld-a', kind: 'antenna', label: 'Antena', ownership: 'own', status: 'active', notes: 'n' }
@@ -394,6 +397,7 @@ describe('POST /api/ancillary-charges', () => {
   readFailureGuards(guardCtx(call), ['contracts', 'ancillary_assets', 'buildings', 'units', 'occupants'], {
     refTables: ['contracts', 'ancillary_assets', 'buildings', 'units'],
   })
+  refFormatGuards(guardCtx(call), ['contract_id', 'asset_id', 'building_id', 'unit_id'])
 
   it('acepta TODOS los campos de la lista blanca', async () => {
     const all = {

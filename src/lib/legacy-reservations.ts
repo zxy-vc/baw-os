@@ -4,7 +4,14 @@
 // route.ts de Next no puede exportar helpers). La columna de org de
 // `reservations` es `organization_id`, no `org_id`.
 import { createServiceClient, apiError, apiOk } from '@/lib/api-auth'
-import { pickAllowedFields, readError, refError, type JsonObject } from '@/lib/integration-auth'
+import {
+  pickAllowedFields,
+  readError,
+  refError,
+  malformedRefField,
+  invalidRefFormat,
+  type JsonObject,
+} from '@/lib/integration-auth'
 import { prepareEmbeds, type OrgEmbed } from '@/lib/org-scoped-embed'
 import { findForeignRef } from '@/lib/agents/v1/org-refs'
 import { RESERVATION_FIELDS } from '@/lib/legacy-fields'
@@ -66,6 +73,7 @@ export async function updateReservationInOrg(orgId: string, id: string, updates:
 
     const changesUnit = Object.prototype.hasOwnProperty.call(values, 'unit_id')
     const unitId = (changesUnit ? values.unit_id : existing.unit_id) as string | null | undefined
+    if (malformedRefField([{ table: 'units', id: unitId, field: 'unit_id' }])) return invalidRefFormat('unit_id')
     let foreign: string | null
     try {
       foreign = await findForeignRef(supabase, orgId, [{ table: 'units', id: unitId, field: 'unit_id' }], {

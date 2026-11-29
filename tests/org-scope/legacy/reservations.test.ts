@@ -16,6 +16,7 @@ import {
   snapshot,
   integrationGuards,
   readFailureGuards,
+  refFormatGuards,
   jsonWithoutB,
   type CallInit,
   trackedDb,
@@ -133,6 +134,7 @@ describe('POST /api/reservations', () => {
     reservationsRoute.POST(buildRequest('POST', '/api/reservations', { body: valid, ...init }))
   integrationGuards(guardCtx(call))
   readFailureGuards(guardCtx(call), ['units'], { refTables: ['units'] })
+  refFormatGuards(guardCtx(call), ['unit_id'])
 
   it('tras el insert no hay ninguna lectura', async () => {
     tracked.queries.length = 0
@@ -190,6 +192,7 @@ describe.each([
 ])('%s', (_name, patch) => {
   integrationGuards(guardCtx(patch('res-a', { status: 'cancelled' })))
   readFailureGuards(guardCtx(patch('res-a', { status: 'cancelled' })), ['reservations', 'units'], { refTables: ['units'] })
+  refFormatGuards(guardCtx(patch('res-a', { status: 'cancelled' })), ['unit_id'])
 
   it('reserva propia → se actualiza', async () => {
     const res = await patch('res-a', { status: 'cancelled' })(asOrg(ORG_A))
@@ -294,6 +297,24 @@ describe.each([
     const res = await patch('res-a', { check_in: '2027-05-01' })(asOrg(ORG_A))
     expect(res.status).toBe(409)
     expect(byId('res-a').check_in).toBe(before)
+  })
+
+  it('#196 · la reserva pasa a OTRA org entre la lectura y el update → 404: la relectura también filtra por org', async () => {
+    tracked.beforeExecute = (q) => {
+      if (q.table === 'reservations' && q.op === 'update') {
+        tracked.beforeExecute = undefined
+        byId('res-a').organization_id = ORG_B
+      }
+    }
+    const res = await patch('res-a', { notes: 'ok' })(asOrg(ORG_A))
+    expect(res.status).toBe(404)
+    expect(byId('res-a')).not.toHaveProperty('notes')
+  })
+
+  it('unit_id null explícito sigue siendo válido: deja la reserva sin unidad', async () => {
+    const res = await patch('res-a', { unit_id: null })(asOrg(ORG_A))
+    expect(res.status).toBe(200)
+    expect(byId('res-a').unit_id).toBeNull()
   })
 
   it('la reserva se borra entre la lectura y el update → 404 (no un 409)', async () => {

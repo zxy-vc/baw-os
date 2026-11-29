@@ -439,6 +439,28 @@ export function readFailureGuards(ctx: GuardCtx, readTables: string[], opts: { r
   })
 }
 
+/**
+ * #196 · Una referencia del body con un valor que no puede ser un id (cadena
+ * vacía, 0, false, {}) → 400 que nombra el campo, sin llegar a escribir. Antes
+ * esos valores se saltaban la validación y la base respondía 500. `null` sigue
+ * siendo válido en los campos opcionales («sin referencia»).
+ */
+export function refFormatGuards(ctx: GuardCtx, fields: string[]) {
+  it.each(fields.flatMap((f) => [[f, ''], [f, '  '], [f, 0], [f, false], [f, {}]] as [string, unknown][]))(
+    '%s con valor inválido (%j) → 400 que nombra el campo, nada guardado',
+    async (field, value) => {
+      ctx.loginAs(null)
+      const before = snapshot(ctx.tables())
+      ctx.db().queries.length = 0
+      const res = await ctx.call({ ...asOrg(ORG_A), extraBody: { [field]: value } })
+      expect(res.status).toBe(400)
+      expect(await res.text()).toContain(field)
+      expect(ctx.tables()).toEqual(before)
+      expect(ctx.db().queries.filter((q) => q.op !== 'select')).toEqual([])
+    },
+  )
+}
+
 /** JSON de una respuesta, comprobando de paso que no trae nada de la org B. */
 export async function jsonWithoutB(res: Response): Promise<{ success: boolean; data: any; error?: string }> {
   const text = await res.text()

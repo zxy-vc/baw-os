@@ -13,6 +13,7 @@ import {
   snapshot,
   integrationGuards,
   readFailureGuards,
+  refFormatGuards,
   jsonWithoutB,
   type CallInit,
   trackedDb,
@@ -109,6 +110,7 @@ describe('POST /api/payments', () => {
     paymentsRoute.POST(buildRequest('POST', '/api/payments', { body: valid, ...init }))
   integrationGuards(guardCtx(call))
   readFailureGuards(guardCtx(call), ['contracts', 'units', 'occupants'], { refTables: ['contracts'] })
+  refFormatGuards(guardCtx(call), ['contract_id'])
 
   it('un fallo de lectura no deja un pago a medias: el reintento registra UN solo pago', async () => {
     const paymentsBefore = tables.payments.length
@@ -221,6 +223,19 @@ describe('PATCH /api/payments/[id]', () => {
     expect((await jsonWithoutB(res)).error).toMatch(/cambió mientras se editaba/)
     expect(byId('payments', 'pay-a')).not.toHaveProperty('notes')
     expect(tables.webhook_events.some((e) => e.event_type === 'payment.updated')).toBe(false)
+  })
+
+  it('#196 · el pago pasa a OTRA org entre la lectura y el update → 404: la relectura también filtra por org', async () => {
+    tracked.beforeExecute = (q) => {
+      if (q.table === 'payments' && q.op === 'update') {
+        tracked.beforeExecute = undefined
+        byId('payments', 'pay-a')!.org_id = ORG_B
+      }
+    }
+    const res = await callId('pay-a')(asOrg(ORG_A))
+    // 409 diría «existe pero cambió»: revelaría una fila que ya es de otra org.
+    expect(res.status).toBe(404)
+    expect(byId('payments', 'pay-a')).not.toHaveProperty('notes')
   })
 
   it('el pago se borra entre la lectura y el update → 404 (no un 409)', async () => {

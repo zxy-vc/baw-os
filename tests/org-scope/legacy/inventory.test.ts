@@ -13,6 +13,7 @@ import {
   snapshot,
   integrationGuards,
   readFailureGuards,
+  refFormatGuards,
   jsonWithoutB,
   type CallInit,
   trackedDb,
@@ -110,6 +111,7 @@ describe('POST /api/units', () => {
     unitsRoute.POST(buildRequest('POST', '/api/units', { body: valid, ...init }))
   integrationGuards(guardCtx(call))
   readFailureGuards(guardCtx(call), ['buildings'], { refTables: ['buildings'] })
+  refFormatGuards(guardCtx(call), ['building_id'])
 
   it('acepta TODOS los campos de la lista blanca', async () => {
     const all = {
@@ -189,6 +191,7 @@ describe('PATCH /api/units/[id]', () => {
     unitRoute.PATCH(buildRequest('PATCH', `/api/units/${id}`, { body, ...init }), { params: { id } })
   integrationGuards(guardCtx(callId('unit-a')))
   readFailureGuards(guardCtx(callId('unit-a', { building_id: 'bld-a' })), ['buildings'], { refTables: ['buildings'] })
+  refFormatGuards(guardCtx(callId('unit-a')), ['building_id'])
 
   it('acepta TODOS los campos de la lista blanca', async () => {
     const all = {
