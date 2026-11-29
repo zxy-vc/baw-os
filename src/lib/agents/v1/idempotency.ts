@@ -61,8 +61,9 @@ export type IdempotencyCheck =
   | { inProgress: true }
   | { unavailable: true }
 
-function placeholder(ctx: IdempotencyContext, key: string, bodyHash: string) {
+function placeholder(ctx: IdempotencyContext, key: string, bodyHash: string, id?: string) {
   return {
+    ...(id ? { id } : {}),
     org_id: ctx.orgId,
     agent_id: ctx.agentId,
     credential_id: ctx.credentialId,
@@ -100,15 +101,28 @@ export async function checkIdempotency(
 
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
     // 1. Intentar reservar (INSERT, no upsert: el UNIQUE decide quién gana).
+    //    El id lo generamos aquí: si se pierde la respuesta de un INSERT que sí
+    //    se confirmó, releer la fila y ver NUESTRO id basta para seguir.
+    const reservationId = crypto.randomUUID()
     const { data: inserted, error: insertErr } = await supabase
       .from('idempotency_keys')
-      .insert(placeholder(ctx, key, bodyHash))
+      .insert(placeholder(ctx, key, bodyHash, reservationId))
       .select('id')
       .single()
-    if (!insertErr && inserted) {
-      return { hit: false, key, bodyHash, reservationId: (inserted as { id: string }).id }
+    if (!insertErr && inserted) return { hit: false, key, bodyHash, reservationId }
+    if ((insertErr as { code?: string } | null)?.code !== '23505') {
+      const { data: mine, error: mineErr } = await supabase
+        .from('idempotency_keys')
+        .select('id')
+        .eq('id', reservationId)
+        .eq('org_id', ctx.orgId)
+        .eq('agent_id', ctx.agentId)
+        .eq('idempotency_key', key)
+        .maybeSingle()
+      if (mineErr) return { unavailable: true }
+      if (mine) return { hit: false, key, bodyHash, reservationId }
+      continue // no se insertó: reintentar (acotado por MAX_ATTEMPTS)
     }
-    if ((insertErr as { code?: string } | null)?.code !== '23505') return { unavailable: true }
 
     // 2. La clave ya existe: decidir con la fila guardada.
     const { data: existing, error: readErr } = await supabase

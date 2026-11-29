@@ -73,6 +73,14 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
         { success: false, error: { code: 'expired', message: 'approval expired' } },
         { status: 410 }
       )
+    case 'persist_error':
+      return NextResponse.json(
+        {
+          success: false,
+          error: { code: 'persist_error', message: `could not claim the approval; nothing ran, retry: ${outcome.error}` },
+        },
+        { status: 503 }
+      )
     case 'dispatch_failed':
     case 'dispatch_unknown':
       return NextResponse.json(
@@ -87,6 +95,7 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
           status: 'granted',
           action_type: outcome.approval.action_type,
           result: outcome.dispatch.result,
+          audited: outcome.audited,
         },
       })
   }

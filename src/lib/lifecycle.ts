@@ -131,7 +131,14 @@ export async function archiveEntity(db: DB, entity: LifecycleEntity, id: string)
   if (error) throw new Error(error.message)
   // Archivar un edificio archiva en cascada sus unidades.
   if (entity === 'building') {
-    await db.from('units').update({ archived_at: now }).eq('building_id', id).is('archived_at', null)
+    // Si la cascada falla, el archivado quedó a medias: se reporta (antes se
+    // ignoraba y contaba como éxito; #182 lo necesita para no darlo por bueno).
+    const { error: cascadeErr } = await db
+      .from('units')
+      .update({ archived_at: now })
+      .eq('building_id', id)
+      .is('archived_at', null)
+    if (cascadeErr) throw new Error(`archivado parcial: ${cascadeErr.message}`)
   }
 }
 

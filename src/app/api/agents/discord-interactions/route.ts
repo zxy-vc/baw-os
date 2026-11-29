@@ -318,6 +318,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
             return ephemeralMessage(`⚠️ Esta solicitud ya fue resuelta (estado: ${outcome.status}).`)
           case 'expired':
             return ephemeralMessage('⚠️ La solicitud expiró antes de resolverse.')
+          case 'persist_error':
+            return ephemeralMessage('⚠️ No se pudo procesar la aprobación por un error. No se ejecutó nada; intenta de nuevo.')
           case 'dispatch_failed':
             return ephemeralMessage(
               outcome.requeued

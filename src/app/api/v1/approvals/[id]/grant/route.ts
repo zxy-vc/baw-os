@@ -50,6 +50,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       return v1Error('invalid_state', `approval is '${outcome.status}', cannot grant`, 409)
     case 'expired':
       return v1Error('expired', 'approval expired before grant', 410)
+    case 'persist_error':
+      return v1Error('persist_error', `could not claim the approval; nothing ran, retry: ${outcome.error}`, 503)
     case 'dispatch_failed':
     case 'dispatch_unknown':
       return v1Error(outcome.kind, outcome.error, 500)
@@ -59,6 +61,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         status: 'granted',
         action_type: outcome.approval.action_type,
         result: outcome.dispatch.result,
+        audited: outcome.audited,
       })
   }
 }

@@ -167,7 +167,12 @@ export function v1Write<TBody = Record<string, unknown>>(opts: {
       orgId: auth.orgId,
       agentId: auth.agentId,
       credentialId: auth.credentialId,
-      endpoint: opts.endpoint,
+      // Rutas con parámetros (p.ej. '/v1/agents/:id/run'): la identidad de la
+      // operación incluye el destino concreto, así la misma clave en otro
+      // destino da conflict en vez de devolver la respuesta del primero.
+      endpoint: opts.endpoint.includes(':')
+        ? req.nextUrl.pathname.replace(/^\/api(?=\/v1\/)/, '')
+        : opts.endpoint,
       method,
     }
 

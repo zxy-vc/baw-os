@@ -42,6 +42,8 @@ export type ApprovalGrantOutcome =
   | { kind: 'not_found' }
   | { kind: 'not_pending'; status: string }
   | { kind: 'expired' }
+  /** No se pudo reclamar por un error de BD y sigue 'pending': reintentable, nada se ejecutó. */
+  | { kind: 'persist_error'; error: string }
   /** Falla confirmada sin efecto. requeued=false: no se pudo devolver a 'pending' (queda bloqueada). */
   | { kind: 'dispatch_failed'; approval: ApprovalRow; error: string; requeued: boolean }
   /** Resultado incierto: queda 'granted' con result.execution='unknown' para revisión humana. */
@@ -184,7 +186,13 @@ export async function executeApprovalGrant(input: ApprovalGrantInput): Promise<A
     if (rereadErr) throw rereadErr
     const row = now as { status?: string; result?: { claim?: string } | null } | null
     const owned = row?.status === 'granted' && row.result?.claim === claim
-    if (!owned) return { kind: 'not_pending', status: row?.status ?? 'unknown' }
+    if (!owned) {
+      // Sigue 'pending' tras un error: el reclamo no se aplicó y nada se ejecutó.
+      if (row?.status === 'pending' && claimErr) {
+        return { kind: 'persist_error', error: (claimErr as { message?: string }).message || 'claim failed' }
+      }
+      return { kind: 'not_pending', status: row?.status ?? 'unknown' }
+    }
   }
 
   // 2. Solo el que reclamó ejecuta.
@@ -230,14 +238,15 @@ export async function executeApprovalGrant(input: ApprovalGrantInput): Promise<A
       .eq('status', 'granted')
       .select('id')
       .maybeSingle()
-    if (requeueErr) console.error('approval requeue failed:', approval.id, requeueErr)
-    await audit(db, input, approval, dispatch)
-    return {
-      kind: 'dispatch_failed',
-      approval,
-      error: dispatch.error || 'execution failed',
-      requeued: !requeueErr && !!requeued,
+    let isRequeued = !requeueErr && !!requeued
+    if (!isRequeued) {
+      // El UPDATE pudo confirmarse y perderse la respuesta: releer decide.
+      if (requeueErr) console.error('approval requeue failed:', approval.id, requeueErr)
+      const { data: after } = await db.from('agent_approvals').select('status').eq('id', approval.id).maybeSingle()
+      isRequeued = (after as { status?: string } | null)?.status === 'pending'
     }
+    await audit(db, input, approval, dispatch)
+    return { kind: 'dispatch_failed', approval, error: dispatch.error || 'execution failed', requeued: isRequeued }
   }
 
   // 3c. Éxito: guardar resultado. Si falla, el efecto ya ocurrió y la fila no
