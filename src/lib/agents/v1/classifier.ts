@@ -143,9 +143,10 @@ export async function resolveActionClassification(
   orgId: string,
   agentId: string,
   actionType: string,
-  triggerSource: TriggerSource = 'auto'
+  triggerSource: TriggerSource = 'auto',
+  { requirePolicyLookup = false } = {},
 ): Promise<ResolvedClassification> {
-  const resolved = await resolveBaseClassification(orgId, agentId, actionType)
+  const resolved = await resolveBaseClassification(orgId, agentId, actionType, requirePolicyLookup)
 
   // Modelo de autonomía de Fran (por origen del disparo): si la acción la pidió
   // Fran directamente y NO es un irreversible externo, se ejecuta sin aprobación.
@@ -168,18 +169,20 @@ export async function resolveActionClassification(
 async function resolveBaseClassification(
   orgId: string,
   agentId: string,
-  actionType: string
+  actionType: string,
+  requirePolicyLookup: boolean,
 ): Promise<ResolvedClassification> {
   const baseDefault: Classification =
     DEFAULT_ACTION_CLASSIFICATION[actionType] ?? 'REQUIRE_APPROVAL'
 
   const supabase = createServiceClient()
-  const { data: policy } = await supabase
+  const { data: policy, error } = await supabase
     .from('agent_policies')
     .select('autonomy_level, per_action, active')
     .eq('org_id', orgId)
     .eq('agent_id', agentId)
     .maybeSingle()
+  if (error && requirePolicyLookup) throw new Error('No se pudo verificar la política del agente')
 
   const autonomyLevel = (policy?.autonomy_level as number | undefined) ?? 1
   const isActive = policy?.active !== false

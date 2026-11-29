@@ -67,8 +67,7 @@ export interface RateOverride {
 /* ------------------------------ Fechas ISO ------------------------------ */
 
 function toUTC(iso: string): number {
-  const [y, m, d] = iso.split('-').map(Number)
-  return Date.UTC(y, m - 1, d)
+  return Date.parse(`${iso}T00:00:00Z`)
 }
 
 export function todayISO(): string {
@@ -108,6 +107,73 @@ export const CONTRACT_VISIBLE_STATUSES = ['active', 'pending', 'renewed', 'en_re
 /** `cancelled` no bloquea fechas, no se pinta. */
 export const RESERVATION_VISIBLE_STATUSES = ['tentative', 'confirmed', 'checked_in', 'checked_out']
 
+interface OccupancyPeriod {
+  start: string
+  endExclusive: string | null
+}
+
+const LAST_ISO_DAY = '9999-12-31'
+
+function inclusiveEnd(end: string): string | null {
+  if (end === 'infinity' || end === LAST_ISO_DAY) return null
+  return addDaysISO(end, 1)
+}
+
+export function contractPeriod(c: Pick<ContractRow, 'start_date' | 'end_date' | 'status'>): OccupancyPeriod | null {
+  if (!c.start_date || !CONTRACT_VISIBLE_STATUSES.includes(c.status)) return null
+  // La reconducción mantiene la ocupación hasta confirmar la salida.
+  const endExclusive = c.end_date && c.status !== 'en_renovacion' ? inclusiveEnd(c.end_date) : null
+  return { start: c.start_date, endExclusive }
+}
+
+export function reservationPeriod(r: Pick<ReservationRow, 'check_in' | 'check_out' | 'status'>): OccupancyPeriod | null {
+  if (!r.check_in || !r.check_out || r.check_in >= r.check_out || !RESERVATION_VISIBLE_STATUSES.includes(r.status)) return null
+  return { start: r.check_in, endExclusive: r.check_out === 'infinity' ? null : r.check_out }
+}
+
+export function blockPeriod(b: Pick<BlockRow, 'start_date' | 'end_date'>): OccupancyPeriod {
+  return { start: b.start_date, endExclusive: inclusiveEnd(b.end_date) }
+}
+
+/** Primera ventana libre de la misma duración, contando desde from. */
+export function findAvailability(periods: OccupancyPeriod[], from: string, to: string) {
+  const nights = diffDaysISO(from, to)
+  let candidate = from
+  let end = to
+  for (const period of [...periods].sort((a, b) => a.start.localeCompare(b.start))) {
+    if (period.endExclusive !== null && period.endExclusive <= candidate) continue
+    if (period.start >= end) break
+    if (period.endExclusive === null) return { available: false }
+    candidate = period.endExclusive
+    if (diffDaysISO(candidate, LAST_ISO_DAY) < nights) return { available: false }
+    end = addDaysISO(candidate, nights)
+  }
+  return candidate === from ? { available: true } : { available: false, next_available_from: candidate }
+}
+
+export function availabilityPeriods({
+  contracts,
+  reservations,
+  blocks,
+  holds,
+  now = Date.now(),
+}: {
+  contracts: Pick<ContractRow, 'start_date' | 'end_date' | 'status'>[]
+  reservations: Pick<ReservationRow, 'check_in' | 'check_out' | 'status' | 'hold_expires_at'>[]
+  blocks: Pick<BlockRow, 'start_date' | 'end_date'>[]
+  holds: Pick<HoldRow, 'from_date' | 'to_date' | 'expires_at'>[]
+  now?: number
+}): OccupancyPeriod[] {
+  return [
+    ...contracts.filter((c) => c.status !== 'pending').map(contractPeriod),
+    ...reservations
+      .filter((r) => !isExpiredQuote(r.status, r.hold_expires_at, now))
+      .map(reservationPeriod),
+    ...blocks.map(blockPeriod),
+    ...holds.filter((h) => h.expires_at === 'infinity' || Date.parse(h.expires_at) > now).map(holdPeriod),
+  ].filter((period): period is OccupancyPeriod => period !== null)
+}
+
 export interface ContractRow {
   id: string
   unit_id: string | null
@@ -146,8 +212,8 @@ export interface HoldRow {
 }
 
 export function contractToStay(c: ContractRow): CalendarStay | null {
-  if (!c.unit_id || !c.start_date) return null
-  if (!CONTRACT_VISIBLE_STATUSES.includes(c.status)) return null
+  const period = contractPeriod(c)
+  if (!c.unit_id || !period) return null
   const type: StayType =
     c.rent_type === 'STR' || c.rent_type === 'MTR' || c.rent_type === 'LTR' ? c.rent_type : 'LTR'
   return {
@@ -156,8 +222,7 @@ export function contractToStay(c: ContractRow): CalendarStay | null {
     type,
     person: one<{ name: string }>(c.occupant)?.name ?? 'Sin inquilino',
     unitId: c.unit_id,
-    start: c.start_date,
-    endExclusive: c.end_date ? addDaysISO(c.end_date, 1) : null,
+    ...period,
     moveOutDay: c.end_date ?? null,
     status: c.status,
     tentative: c.status === 'pending',
@@ -169,16 +234,15 @@ export function contractToStay(c: ContractRow): CalendarStay | null {
 }
 
 export function reservationToStay(r: ReservationRow): CalendarStay | null {
-  if (!r.check_in || !r.check_out) return null
-  if (!RESERVATION_VISIBLE_STATUSES.includes(r.status)) return null
+  const period = reservationPeriod(r)
+  if (!period) return null
   return {
     key: `r-${r.id}`,
     kind: 'reservacion',
     type: 'STR',
     person: r.guest_name ?? 'Sin huésped',
     unitId: r.unit_id,
-    start: r.check_in,
-    endExclusive: r.check_out,
+    ...period,
     moveOutDay: r.check_out,
     status: r.status,
     tentative: r.status === 'tentative',
@@ -195,13 +259,11 @@ export function reservationToStay(r: ReservationRow): CalendarStay | null {
 
 /** true si la estancia es una cotización tentativa cuyo apartado ya venció. */
 export function isHoldExpired(stay: CalendarStay, nowIso: string): boolean {
-  return (
-    stay.kind === 'reservacion' &&
-    stay.status === 'tentative' &&
-    stay.holdExpiresAt !== null &&
-    stay.holdExpiresAt !== undefined &&
-    stay.holdExpiresAt <= nowIso
-  )
+  return stay.kind === 'reservacion' && isExpiredQuote(stay.status, stay.holdExpiresAt, Date.parse(nowIso))
+}
+
+function isExpiredQuote(status: string, expiresAt: string | null | undefined, now: number): boolean {
+  return status === 'tentative' && !!expiresAt && (expiresAt === '-infinity' || Date.parse(expiresAt) <= now)
 }
 
 export interface BlockRow {
@@ -227,8 +289,7 @@ export function blockToStay(b: BlockRow): CalendarStay {
     type: null,
     person: BLOCK_REASON_LABEL[b.reason] ?? 'Bloqueado',
     unitId: b.unit_id,
-    start: b.start_date,
-    endExclusive: addDaysISO(b.end_date, 1),
+    ...blockPeriod(b),
     moveOutDay: b.end_date,
     status: b.reason,
     tentative: false,
@@ -246,8 +307,7 @@ export function holdToStay(h: HoldRow): CalendarStay {
     type: null,
     person: h.guest_email ? `Hold · ${h.guest_email}` : 'Hold booking público',
     unitId: h.unit_id,
-    start: h.from_date,
-    endExclusive: h.to_date,
+    ...holdPeriod(h),
     moveOutDay: h.to_date,
     status: 'hold',
     tentative: true,
@@ -257,6 +317,10 @@ export function holdToStay(h: HoldRow): CalendarStay {
     guests: h.guests_count,
     notes: `Bloqueo temporal del sitio público, expira ${new Date(h.expires_at).toLocaleString('es-MX')}`,
   }
+}
+
+function holdPeriod(h: Pick<HoldRow, 'from_date' | 'to_date'>): OccupancyPeriod {
+  return { start: h.from_date, endExclusive: h.to_date === 'infinity' ? null : h.to_date }
 }
 
 /* ------------------------------ Temporadas ------------------------------ */
