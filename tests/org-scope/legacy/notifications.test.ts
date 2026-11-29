@@ -292,6 +292,27 @@ describe('#192 · sondeo del badge: el conteo es de la org activa', () => {
     stop()
   })
 
+  it('la respuesta de la compañía anterior llega ANTES que la de la nueva: tampoco se muestra', async () => {
+    const target = makeTarget()
+    const counts: number[] = []
+    const a = deferred()
+    const b = deferred()
+    const pending = [a, b]
+    const stop = startUnreadPolling((c) => counts.push(c), {
+      fetchCount: () => pending.shift()!.promise,
+      target,
+      intervalMs: 60_000,
+    })
+    target.emit(ACTIVE_ORG_CHANGED_EVENT) // cambia a B con la petición de A en vuelo
+    a.resolve(5) // llega primero la de A: no debe verse ni un instante
+    await flush()
+    expect(counts).toEqual([0])
+    b.resolve(1)
+    await flush()
+    expect(counts).toEqual([0, 1])
+    stop()
+  })
+
   it('dos lecturas de la MISMA compañía que se cruzan: gana la que se pidió después, no la que llega después', async () => {
     const counts: number[] = []
     const first = deferred()
