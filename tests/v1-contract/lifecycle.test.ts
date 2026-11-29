@@ -170,6 +170,38 @@ describe('POST /v1/lifecycle', () => {
     })
   })
 
+  describe('cascada de edificios', () => {
+    it('archivar un edificio de A archiva sus unidades de A', async () => {
+      const w = ctx.w
+      const BLD = '00000000-0000-4000-8000-0000000000b1'
+      w.db.tables.buildings.push({ id: BLD, org_id: ORG_A, archived_at: null })
+      w.db.rows('units', { id: ids.unitA1 })[0].building_id = BLD
+      const key = await w.key({ scopes: ['lifecycle:archive'] })
+      const resolver = await w.key({ scopes: ['approvals:resolve'] })
+      const p = await post(key, { entity: 'building', id: BLD })
+      expect((await grant(resolver, p.json.data.approval_id)).status).toBe(200)
+      expect(w.db.rows('buildings', { id: BLD })[0].archived_at).toBeTruthy()
+      expect(archivedAt(ids.unitA1)).toBeTruthy()
+      expect(archivedAt(ids.unitA2)).toBeNull() // otra unidad de A, sin edificio: intacta
+    })
+
+    // BUG (defensa en profundidad): archiveEntity('building') actualiza units con
+    // .eq('building_id', id) SIN org_id. Si una unidad de otra org quedó ligada a un edificio
+    // (los ids se enlazan sin FK compuesta con org), el archivado de A la archiva también.
+    // Fuente: src/lib/lifecycle.ts:134 (cascada sin filtro de org; restoreEntity :142 igual).
+    it.fails('BUG: la cascada de un edificio de A no archiva unidades de OTRA org ligadas a él', async () => {
+      const w = ctx.w
+      const BLD = '00000000-0000-4000-8000-0000000000b1'
+      w.db.tables.buildings.push({ id: BLD, org_id: ORG_A, archived_at: null })
+      w.db.rows('units', { id: ids.unitB1 })[0].building_id = BLD
+      const key = await w.key({ scopes: ['lifecycle:archive'] })
+      const resolver = await w.key({ scopes: ['approvals:resolve'] })
+      const p = await post(key, { entity: 'building', id: BLD })
+      await grant(resolver, p.json.data.approval_id)
+      expect(archivedAt(ids.unitB1)).toBeNull()
+    })
+  })
+
   describe('Idempotency-Key', () => {
     it('la misma llave dos veces → mismo approval_id y UNA sola fila en agent_approvals', async () => {
       const w = ctx.w

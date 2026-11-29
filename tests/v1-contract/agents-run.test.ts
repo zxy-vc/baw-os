@@ -37,6 +37,7 @@ describe('POST /v1/agents/:id/run', () => {
   describeAuth(ctx, {
     route: route.POST, method: 'POST', path: '/agents/alicia-ops/run', scope: 'agents:run',
     wrongScope: 'agents:read', body: { input: {} },
+    okStatus: [501], // alicia-ops no tiene runner: autenticó y llegó al handler
   })
 
   describe('AUTO (LOG) → 200 + filas en agent_runs y agent_actions', () => {
@@ -186,6 +187,38 @@ describe('POST /v1/agents/:id/run', () => {
       expect(notJson.json.error.code).toBe('invalid_json')
       expect(run).not.toHaveBeenCalled()
       expect(w.db.writesTo()).toEqual([])
+    })
+  })
+
+  describe('guard de agente ajeno (slug ≠ credencial)', () => {
+    // BUG: el 403 forbidden_agent vive DENTRO del handler, pero el wrapper v1Write antes
+    // consulta la caché y clasifica. Con override REQUIRE_APPROVAL, pedirle a otro agente que
+    // corra se ENCOLA (202) en vez de rechazarse; y con la misma Idempotency-Key una llamada a
+    // otro slug recibe el replay 200 del primero. Fuente: src/lib/agents/v1/handler.ts:159-200
+    // (caché y approval) vs src/app/api/v1/agents/[id]/run/route.ts (check del slug).
+    it.fails('BUG: con REQUIRE_APPROVAL, un slug ajeno se rechaza (403) y NO se encola aprobación', async () => {
+      const w = ctx.w
+      const key = await w.key(COBRANZA)
+      w.policy(ORG_A, 'cobranza', { autonomy_level: 2, per_action: { 'agent.run': 'REQUIRE_APPROVAL' } })
+      const appr = w.db.count('agent_approvals')
+      const r = await post(key, 'renovaciones', {})
+      expect(r.status).toBe(403)
+      expect(w.db.count('agent_approvals')).toBe(appr)
+    })
+
+    it.fails('BUG: con la misma Idempotency-Key, un slug ajeno no recibe el replay del propio (403)', async () => {
+      const w = ctx.w
+      const key = await w.key(COBRANZA)
+      const own = await post(key, 'cobranza', {}, { idempotencyKey: 'run-slug' })
+      expect(own.status).toBe(200)
+      const other = await post(key, 'renovaciones', {}, { idempotencyKey: 'run-slug' })
+      expect(other.status).toBe(403)
+    })
+
+    it('sin caché ni aprobación previas, el slug ajeno → 403 sin escrituras (ya cubierto arriba)', async () => {
+      const key = await ctx.w.key(COBRANZA)
+      expect((await post(key, 'renovaciones', {})).status).toBe(403)
+      expect(ctx.w.db.writesTo()).toEqual([])
     })
   })
 

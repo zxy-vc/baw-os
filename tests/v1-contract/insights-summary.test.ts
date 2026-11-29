@@ -4,14 +4,14 @@ import { describe, it, expect, vi } from 'vitest'
 vi.mock('@/lib/supabase', async () => (await import('./harness')).supabaseMock)
 
 import * as route from '@/app/api/v1/insights/summary/route'
-import { call, ORG_A, ORG_B } from './harness'
+import { call, newWorld, ORG_A, ORG_B } from './harness'
 import { useWorld, describeAuth } from './contract'
 
 const ctx = useWorld()
 const get = (key?: string) => call(route.GET, { path: '/insights/summary', key })
 
 describe('GET /v1/insights/summary', () => {
-  describeAuth(ctx, { route: route.GET, method: 'GET', path: '/insights/summary', scope: 'insights:read', wrongScope: 'runs:read' })
+  describeAuth(ctx, { route: route.GET, method: 'GET', path: '/insights/summary', scope: 'insights:read', wrongScope: 'runs:read', okStatus: [200] })
 
   it('agrega SOLO la org A: unidades, contratos activos, pagos, incidencias abiertas y tareas', async () => {
     const key = await ctx.w.key({ scopes: ['insights:read'] })
@@ -60,7 +60,24 @@ describe('GET /v1/insights/summary', () => {
     })
   })
 
-  it('un error de consulta devuelve 500 query_error (no un 200 con datos a medias)', async () => {
+  it.each(['units', 'payments', 'incidents', 'tasks'])('si falla la lectura de %s → 500 query_error (no un 200 con datos a medias)', async (table) => {
+    const w = await newWorld({}, { failReads: new Set([table]) })
+    const r = await get(await w.key({ scopes: ['insights:read'] }))
+    expect(r.status).toBe(500)
+    expect(r.json.error.code).toBe('query_error')
+  })
+
+  // BUG: el conteo de contratos activos no revisa `error` (solo los otros cuatro agregados):
+  // si esa consulta falla, el resumen responde 200 con contracts.active = 0 — un dato falso
+  // que un agente tomaría por real. Fuente: src/app/api/v1/insights/summary/route.ts:32 (el if
+  // de errores omite activeContractsRes.error) y :80 (usa ?? 0).
+  it.fails('BUG: si falla la lectura de contracts → 500, no 200 con active=0', async () => {
+    const w = await newWorld({}, { failReads: new Set(['contracts']) })
+    const r = await get(await w.key({ scopes: ['insights:read'] }))
+    expect(r.status).toBe(500)
+  })
+
+  it('una excepción inesperada en la consulta cae en el wrapper: 500 internal_error', async () => {
     const w = ctx.w
     const key = await w.key({ scopes: ['insights:read'] })
     const orig = w.db.from

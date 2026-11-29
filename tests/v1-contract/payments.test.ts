@@ -7,7 +7,7 @@ vi.mock('@/lib/supabase', async () => (await import('./harness')).supabaseMock)
 vi.mock('@/lib/payment-receipt', async () => ({ sendPaymentReceipt: (await import('./harness')).receiptSpy }))
 
 import * as route from '@/app/api/v1/payments/route'
-import { call, ids, ORG_A, receiptSpy } from './harness'
+import { call, ids, ORG_A, ORG_B, receiptSpy } from './harness'
 import { useWorld, describeRead, describeWrite, describeForeignRefs } from './contract'
 
 const ctx = useWorld()
@@ -92,10 +92,11 @@ describe('POST /v1/payments', () => {
         reference: 'recibo-77', paid_date: '2026-06-02', due_date: '2026-06-01',
       })
     },
-    afterExecute: () => {
-      // el comprobante sale exactamente una vez, para el pago creado y la org de la credencial
+    afterExecute: (data) => {
+      // el comprobante sale exactamente una vez, para el pago persistido (id exacto) y la org de la credencial
       expect(receiptSpy).toHaveBeenCalledTimes(1)
-      expect(receiptSpy).toHaveBeenCalledWith(expect.any(String), ORG_A)
+      expect(receiptSpy).toHaveBeenCalledWith(data.id, ORG_A)
+      expect(ctx.w.db.rows('payments', { id: data.id as string })).toHaveLength(1)
     },
     afterNotExecuted: () => expect(receiptSpy).not.toHaveBeenCalled(),
   })
@@ -116,6 +117,17 @@ describe('POST /v1/payments', () => {
         missingId: MISSING,
       },
     ],
+  })
+
+  it('el comprobante de una credencial de la org B se pide con el id del pago de B y la org B', async () => {
+    const w = ctx.w
+    const key = await w.key({ org: ORG_B, scopes: ['payments:write'] })
+    w.policy(ORG_B, 'alicia-ops', autoPolicy)
+    const r = await call(route.POST, { method: 'POST', path: '/payments', key, body: { contract_id: ids.contractB1, amount: 5 } })
+    expect(r.status).toBe(200)
+    expect(receiptSpy).toHaveBeenCalledTimes(1)
+    expect(receiptSpy).toHaveBeenCalledWith(r.json.data.id, ORG_B)
+    expect(w.db.rows('payments', { id: r.json.data.id })[0].org_id).toBe(ORG_B)
   })
 
   it('un contrato de otra org tampoco dispara el comprobante de WhatsApp', async () => {

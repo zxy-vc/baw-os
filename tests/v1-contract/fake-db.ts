@@ -30,6 +30,10 @@ export interface WriteLog {
 export interface FakeDbOptions {
   /** UNIQUE (cols) por tabla; el insert que choque devuelve 23505. */
   unique?: Record<string, string[][]>
+  /** Columnas NOT NULL por tabla: un insert que las omita/nulee devuelve 23502 (como Postgres). */
+  notNull?: Record<string, string[]>
+  /** Hace fallar cualquier lectura (select) a estas tablas, como un error de PostgREST. */
+  failReads?: Set<string>
   /** Defaults por tabla (además de id / created_at). */
   defaults?: Record<string, () => Row>
   /** Hace fallar cualquier escritura a estas tablas. */
@@ -213,6 +217,10 @@ export function makeFakeDb(tables: Tables, opts: FakeDbOptions = {}): FakeDb {
         return { data: null, error: { message: `fake db: embed no soportado en ${table}: ${st.cols}` } }
       }
 
+      if (st.op === 'select' && opts.failReads?.has(table)) {
+        return { data: null, error: { code: 'XX000', message: `read of ${table} failed` } }
+      }
+
       const all = tables[table] ?? (tables[table] = [])
       let rows: Row[]
 
@@ -222,6 +230,16 @@ export function makeFakeDb(tables: Tables, opts: FakeDbOptions = {}): FakeDb {
         rows = []
         for (const p of list) {
           if (st.op === 'upsert' && st.onConflict) {
+            // Postgres exige un índice UNIQUE exactamente sobre las columnas de onConflict (42P10).
+            const hasIndex = (opts.unique?.[table] ?? []).some(
+              (u) => u.length === st.onConflict!.length && u.every((c) => st.onConflict!.includes(c))
+            )
+            if (!hasIndex) {
+              return {
+                data: null,
+                error: { code: '42P10', message: `there is no unique constraint matching the ON CONFLICT specification on ${table}` },
+              }
+            }
             const existing = all.find((r) => st.onConflict!.every((c) => r[c] === p[c]))
             if (existing) {
               Object.assign(existing, p)
@@ -231,6 +249,11 @@ export function makeFakeDb(tables: Tables, opts: FakeDbOptions = {}): FakeDb {
             }
           }
           const row: Row = { id: nextId(), created_at: nextTs(), ...(opts.defaults?.[table]?.() ?? {}), ...p }
+          for (const c of opts.notNull?.[table] ?? []) {
+            if (row[c] === undefined || row[c] === null) {
+              return { data: null, error: { code: '23502', message: `null value in column "${c}" of relation "${table}" violates not-null constraint` } }
+            }
+          }
           for (const uniq of opts.unique?.[table] ?? []) {
             if (all.some((r) => uniq.every((c) => r[c] === row[c]))) {
               return {

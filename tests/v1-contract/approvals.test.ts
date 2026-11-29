@@ -227,6 +227,34 @@ describe('POST /v1/approvals/:id/grant', () => {
     expect(r.json.data.result).toMatchObject({ channel: 'whatsapp', to: '+52555', delivery_status: 'queued' })
   })
 
+  // BUG: un body JSON `null` pasa el JSON.parse y luego `bodyJson.resolution_note` lanza
+  // TypeError — DESPUÉS de ejecutar el dispatcher y ANTES de marcar la aprobación: la acción
+  // se ejecutó, la respuesta es 500 y la aprobación sigue pending (el reintento ejecuta otra vez).
+  // Fuente: src/app/api/v1/approvals/[id]/grant/route.ts:61 (dispatch) y :76 (bodyJson.resolution_note).
+  it.fails('BUG: grant con body JSON null responde 400 y NO ejecuta la acción', async () => {
+    const w = ctx.w
+    const key = await w.key({ scopes: ['approvals:resolve'] })
+    const n = w.db.count('incidents')
+    const r = await grant(key, ids.apprA1, undefined, { rawBody: 'null' }).catch(() => ({ status: 500 }))
+    expect(r.status).toBe(400)
+    expect(w.db.count('incidents')).toBe(n)
+  })
+
+  // BUG: si el update que persiste la resolución falla, el error se ignora: responde 200
+  // "granted" con la acción ya ejecutada y la aprobación sigue pending → re-concedible → doble
+  // ejecución. Fuente: src/app/api/v1/approvals/[id]/grant/route.ts:72-82 (update sin revisar error).
+  it.fails('BUG: si no se puede persistir la resolución, grant no responde 200 dejando la aprobación pending', async () => {
+    const w = await newWorld({}, { failWrites: new Set(['agent_approvals']) })
+    const key = await w.key({ scopes: ['approvals:resolve'] })
+    const r = await grant(key, ids.apprA1)
+    const status = w.db.rows('agent_approvals', { id: ids.apprA1 })[0].status
+    expect(r.status === 200 && status === 'pending').toBe(false)
+  })
+
+  // docs/AGENT_INTEGRATION.md:294 pide Idempotency-Key en TODOS los POST con replay de la
+  // respuesta; grant/deny no usan v1Write: el reintento recibe 409 invalid_state, no el 200.
+  it.todo('grant/deny con la misma Idempotency-Key devuelven el 200 original (hoy el reintento recibe 409)')
+
   // BUG (ver descripción del PR): grant lee la aprobación (status=pending), ejecuta el
   // dispatcher y SOLO DESPUÉS marca granted, con un update sin `.eq('status','pending')`.
   // Dos grants concurrentes (doble clic, Discord + UI, reintento del skill) pasan los dos
@@ -262,6 +290,14 @@ describe('POST /v1/approvals/:id/deny', () => {
     expect(w.db.count('incidents')).toBe(n)
     expect(w.db.count('agent_runs')).toBe(4)
     expect(w.db.count('agent_actions')).toBe(0)
+  })
+
+  // BUG: igual que grant: `bodyJson.resolution_note` con body JSON null lanza TypeError → 500
+  // sin mensaje. Fuente: src/app/api/v1/approvals/[id]/deny/route.ts:46.
+  it.fails('BUG: deny con body JSON null responde 400', async () => {
+    const key = await ctx.w.key({ scopes: ['approvals:resolve'] })
+    const r = await deny(key, ids.apprA1, undefined, { rawBody: 'null' }).catch(() => ({ status: 500 }))
+    expect(r.status).toBe(400)
   })
 
   it('JSON inválido → 400, aprobación inexistente → 404, sin cambios', async () => {

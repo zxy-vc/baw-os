@@ -148,7 +148,12 @@ export function seedTables(): Tables {
 
 export const DEFAULT_DB_OPTIONS: FakeDbOptions = {
   // units tiene UNIQUE (org_id, number): v1 devuelve 409 'duplicate' con 23505.
-  unique: { units: [['org_id', 'number']] },
+  // idempotency_keys: UNIQUE (org_id, agent_id, idempotency_key) — el upsert de persistIdempotency
+  // depende de ese índice. NOTA units: el esquema real (migración 20260429041233) es
+  // UNIQUE (building_id, number) con building_id NOT NULL; este valor por defecto es
+  // deliberadamente permisivo para que el resto del contrato de units sea ejercitable, y el
+  // bug se prueba aparte con notNull/unique reales (ver units.test.ts).
+  unique: { units: [['org_id', 'number']], idempotency_keys: [['org_id', 'agent_id', 'idempotency_key']] },
   defaults: {
     agent_approvals: () => ({
       status: 'pending',

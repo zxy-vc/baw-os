@@ -82,10 +82,31 @@ describe('doble de Supabase', () => {
   })
 
   it('upsert con onConflict reemplaza en vez de duplicar', async () => {
-    const db = mk({ k: [{ id: '1', org_id: 'a', key: 'x', v: 1 }] })
+    const db = mk({ k: [{ id: '1', org_id: 'a', key: 'x', v: 1 }] }, { unique: { k: [['org_id', 'key']] } })
     await q(db, 'k').upsert({ org_id: 'a', key: 'x', v: 2 }, { onConflict: 'org_id,key' })
     expect(db.tables.k).toHaveLength(1)
     expect(db.tables.k[0].v).toBe(2)
+  })
+
+  it('upsert con onConflict SIN índice único exacto → 42P10 y no escribe (como Postgres)', async () => {
+    const db = mk({ k: [{ id: '1', org_id: 'a', key: 'x', v: 1 }] }, { unique: { k: [['org_id', 'key']] } })
+    const r = await q(db, 'k').upsert({ org_id: 'a', key: 'x', endpoint: '/e', v: 2 }, { onConflict: 'org_id,key,endpoint' })
+    expect(r.error).toMatchObject({ code: '42P10' })
+    expect(db.tables.k[0].v).toBe(1)
+    expect(db.writes).toEqual([])
+  })
+
+  it('NOT NULL: un insert que omite la columna → 23502 y no escribe', async () => {
+    const db = mk({ units: [] }, { notNull: { units: ['building_id'] } })
+    const r = await q(db, 'units').insert({ number: '1' }).select('id').single()
+    expect(r.error).toMatchObject({ code: '23502' })
+    expect(db.tables.units).toHaveLength(0)
+  })
+
+  it('failReads hace fallar solo los select de esa tabla', async () => {
+    const db = mk({ a: [{ id: '1' }], b: [{ id: '1' }] }, { failReads: new Set(['a']) })
+    expect((await q(db, 'a').select('id')).error).toBeTruthy()
+    expect((await q(db, 'b').select('id')).error).toBeFalsy()
   })
 
   it('single() sin fila y maybeSingle() con varias filas devuelven error', async () => {

@@ -46,6 +46,8 @@ export interface AuthCfg {
   query?: Record<string, string>
   /** Scope de otro recurso/otra operación que NO debe servir. */
   wrongScope: string
+  /** Status HTTP que significan "pasó la autenticación" con una credencial válida (default 200/202). */
+  okStatus?: number[]
 }
 
 export function describeAuth(ctx: Ctx, cfg: AuthCfg) {
@@ -115,16 +117,16 @@ export function describeAuth(ctx: Ctx, cfg: AuthCfg) {
       WRITE_TABLES_NOTHING(ctx.w)
     })
 
-    it('x-api-key también autentica (no cae en 401/403)', async () => {
+    it('x-api-key también autentica (resultado exitoso, no 401/403/500)', async () => {
       const key = await ctx.w.key({ scopes: [cfg.scope] })
       const r = await req(key, { keyHeader: 'x-api-key' })
-      expect([401, 403]).not.toContain(r.status)
+      expect(cfg.okStatus ?? [200, 202]).toContain(r.status)
     })
 
-    it("el scope comodín '*' autentica", async () => {
+    it("el scope comodín '*' autentica (resultado exitoso, no 401/403/500)", async () => {
       const key = await ctx.w.key({ scopes: ['*'] })
       const r = await req(key)
-      expect([401, 403]).not.toContain(r.status)
+      expect(cfg.okStatus ?? [200, 202]).toContain(r.status)
     })
   })
 }
@@ -221,11 +223,17 @@ export function describeRead(ctx: Ctx, cfg: ReadCfg) {
       })
     }
 
-    it('un filtro no permite alcanzar la org B aunque se pida su valor', async () => {
-      const key = await ctx.w.key({ scopes: [cfg.scope] })
-      const r = await get(key, { limit: 200 })
-      expect(r.json.data.every((x: Row) => !cfg.idsB.includes(x.id as string))).toBe(true)
-    })
+    // Filtros de la org A usados con la credencial de B: solo puede devolver filas de B.
+    for (const f of cfg.filters ?? []) {
+      it(`filtro ${f.name} con la credencial de la org B nunca devuelve filas de A`, async () => {
+        const key = await ctx.w.key({ org: ORG_B, scopes: [cfg.scope] })
+        const r = await get(key, { ...f.query, limit: 200 })
+        expect(r.status).toBe(200)
+        const got = r.json.data.map((x: Row) => x.id as string)
+        for (const id of got) expect(cfg.idsB).toContain(id)
+        for (const id of f.ids) expect(got).not.toContain(id)
+      })
+    }
   })
 }
 
@@ -259,7 +267,7 @@ export interface WriteCfg {
   /** Verificación extra de la fila creada y de la respuesta. */
   checkCreated?: (row: Row | undefined, body: Record<string, unknown>, data: Row) => void
   /** Se llama tras una ejecución AUTO exitosa (p. ej. efectos secundarios simulados). */
-  afterExecute?: () => void
+  afterExecute?: (data: Row) => void
   /** Se llama tras una ejecución diferida o rechazada: nada debió dispararse. */
   afterNotExecuted?: () => void
 }
@@ -391,7 +399,7 @@ export function describeWrite(ctx: Ctx, cfg: WriteCfg) {
 
       // y no pasó por la cola de aprobaciones
       expect(n('agent_approvals')).toBe(before.appr)
-      cfg.afterExecute?.()
+      cfg.afterExecute?.(r.json.data)
     })
 
     it(`a autonomía L2 sin overrides ${cfg.actionType} es ${cfg.defaultAtL2}`, async () => {
@@ -470,7 +478,7 @@ export function describeWrite(ctx: Ctx, cfg: WriteCfg) {
       expect(w.db.rows('idempotency_keys')[0]).toMatchObject({
         org_id: ORG_A, agent_id: AGENT, idempotency_key: 'k-auto-1', endpoint: cfg.endpoint, method, response_status: 200,
       })
-      cfg.afterExecute?.()
+      cfg.afterExecute?.(first.json.data)
     })
 
     it('REQUIRE_APPROVAL: la misma llave dos veces → mismo approval_id y UNA sola fila', async () => {

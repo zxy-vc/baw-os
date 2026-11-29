@@ -5,7 +5,8 @@ import { describe, it, expect, vi } from 'vitest'
 vi.mock('@/lib/supabase', async () => (await import('./harness')).supabaseMock)
 
 import * as route from '@/app/api/v1/units/route'
-import { call, ids, ORG_A, ORG_B } from './harness'
+import * as grantRoute from '@/app/api/v1/approvals/[id]/grant/route'
+import { call, ids, newWorld, DEFAULT_DB_OPTIONS, ORG_A, ORG_B } from './harness'
 import { useWorld, describeRead, describeWrite } from './contract'
 
 const ctx = useWorld()
@@ -59,7 +60,9 @@ describe('POST /v1/units', () => {
     },
   })
 
-  it('unidad duplicada (org, number) → 409 duplicate, sin fila nueva ni audit de acción', async () => {
+  // El 23505 se simula con UNIQUE (org_id, number) del doble permisivo; lo que se afirma es el
+  // mapeo de cualquier unique_violation a 409 'duplicate' (la restricción real es por building).
+  it('unidad duplicada (unique_violation 23505) → 409 duplicate, sin fila nueva ni audit de acción', async () => {
     const w = ctx.w
     const key = await w.key({ scopes: ['units:write'] })
     w.policy(ORG_A, 'alicia-ops', { autonomy_level: 2, per_action: { 'unit.create': 'AUTO' } })
@@ -73,17 +76,31 @@ describe('POST /v1/units', () => {
     expect(w.db.count('agent_runs')).toBe(runs) // el run sintético es perezoso: sin éxito no hay run
   })
 
-  it('el mismo number en otra org NO choca (la unicidad es por org)', async () => {
-    const w = ctx.w
-    const key = await w.key({ org: ORG_B, scopes: ['units:write'] })
-    w.policy(ORG_B, 'alicia-ops', { autonomy_level: 2, per_action: { 'unit.create': 'AUTO' } })
-    // '102' existe en org A, no en B
-    const r = await call(route.POST, { method: 'POST', path: '/units', key, body: { number: '102' } })
+  // BUG: el esquema real exige units.building_id NOT NULL (migración 20260429041233:108-114;
+  // la unicidad pasó a UNIQUE (building_id, number)), pero ni POST /v1/units ni el
+  // dispatcher de 'unit.create' envían building_id: contra la BD real el insert falla
+  // (23502) y la API responde 500 insert_error SIEMPRE. El resto de este archivo usa el doble
+  // permisivo por defecto (ver harness.ts) para poder ejercitar el contrato; aquí el doble
+  // aplica el NOT NULL real. Fuente: src/app/api/v1/units/route.ts:87 (insert) y dispatcher.ts:100 (case 'unit.create').
+  it.fails('BUG: POST /v1/units crea la unidad con el esquema real (building_id NOT NULL)', async () => {
+    const w = await newWorld({}, { ...DEFAULT_DB_OPTIONS, notNull: { units: ['building_id'] } })
+    const key = await w.key({ scopes: ['units:write'] })
+    w.policy(ORG_A, 'alicia-ops', { autonomy_level: 2, per_action: { 'unit.create': 'AUTO' } })
+    const r = await call(route.POST, { method: 'POST', path: '/units', key, body: { number: 'NEW-9' } })
     expect(r.status).toBe(200)
-    expect(w.db.rows('units', { id: r.json.data.id })[0].org_id).toBe(ORG_B)
   })
 
-  it('el approval creado por la credencial A no aparece al leer con la credencial B', async () => {
+  it.fails('BUG: conceder una aprobación unit.create crea la unidad con el esquema real (building_id NOT NULL)', async () => {
+    const w = await newWorld({}, { ...DEFAULT_DB_OPTIONS, notNull: { units: ['building_id'] } })
+    const key = await w.key({ scopes: ['units:write'] })
+    const resolver = await w.key({ scopes: ['approvals:resolve'] })
+    const pending = await call(route.POST, { method: 'POST', path: '/units', key, body: { number: 'NEW-9' } })
+    expect(pending.status).toBe(202)
+    const g = await call(grantRoute.POST, { method: 'POST', path: `/approvals/${pending.json.data.approval_id}/grant`, key: resolver })
+    expect(g.status).toBe(200)
+  })
+
+  it('la aprobación encolada por la credencial A queda en la org A (no en B)', async () => {
     const w = ctx.w
     const keyA = await w.key({ scopes: ['units:write'] })
     const r = await call(route.POST, { method: 'POST', path: '/units', key: keyA, body: { number: 'SOLO-A' } })
