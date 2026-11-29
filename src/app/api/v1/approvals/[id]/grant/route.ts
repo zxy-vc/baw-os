@@ -9,7 +9,8 @@ import { NextRequest, NextResponse } from 'next/server'
 import { v1Ok, v1Error } from '@/lib/agents/v1/responses'
 import { createServiceClient } from '@/lib/supabase'
 import { authenticateAgentRequest, agentAuthErrorResponse } from '@/lib/agents/auth'
-import { dispatchApprovedAction } from '@/lib/agents/v1/dispatcher'
+import { dispatchApprovedAction, resolvePatchApproval } from '@/lib/agents/v1/dispatcher'
+import { patchApprovalColumns } from '@/lib/agents/v1/resource-approval'
 
 function extractId(req: NextRequest): string | null {
   const m = req.nextUrl.pathname.match(/\/v1\/approvals\/([^/]+)\/grant/)
@@ -34,13 +35,22 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   const supabase = createServiceClient()
   const { data: approval, error } = await supabase
     .from('agent_approvals')
-    .select('id, org_id, agent_id, action_type, payload, status, expires_at')
+    .select(patchApprovalColumns)
     .eq('id', id)
     .eq('org_id', auth.orgId)
     .maybeSingle()
 
   if (error) return v1Error('query_error', error.message, 500)
   if (!approval) return v1Error('not_found', `approval ${id} not found`, 404)
+
+  const patch = resolvePatchApproval(supabase, approval, {
+    decision: 'grant', note: bodyJson.resolution_note,
+  })
+  if (patch) {
+    const resolved = await patch
+    if (!resolved.ok) return v1Error('resolution_failed', resolved.error ?? 'No se pudo resolver', resolved.errorStatus ?? 500)
+    return v1Ok({ approval_id: id, status: 'granted', action_type: approval.action_type, result: resolved.result })
+  }
 
   if (approval.status !== 'pending') {
     return v1Error(
