@@ -5,12 +5,13 @@
 
 SELECT '## BAW-1 · aislamiento RLS con dos orgs sintéticas';
 SELECT '';
-SELECT format('Actores: **A**/**B** (pm_owner de su org) · **A2**/**B2** (rol legacy owner) · **C** (ex-miembro de B, is_active=false) · **anon**. '
-  'Rol de base `authenticated`/`anon` + `request.jwt.claims`; nunca service_role. Tablas con alcance descubiertas en el catálogo: **%s** '
-  '(org: %s · usuario: %s · organizations: 1).',
+SELECT format('Actores: **A**/**B** (pm_owner de su org) · **A2**/**B2** (rol legacy owner) · **C**/**C2** (ex-miembros de B, is_active=false) · **O** (propietario con portal) · **anon** · **server** (solo 2 controles de servidor). '
+  'Rol de base `authenticated`/`anon` + `request.jwt.claims`; service_role nunca actúa como actor de aislamiento. Tablas con alcance descubiertas en el catálogo: **%s** '
+  '(org: %s · usuario: %s · heredado por FK: %s · organizations: 1).',
   (SELECT count(*) FROM rls_test.tables WHERE scope_kind <> 'global'),
   (SELECT count(*) FROM rls_test.tables WHERE scope_kind = 'org'),
-  (SELECT count(*) FROM rls_test.tables WHERE scope_kind = 'user'));
+  (SELECT count(*) FROM rls_test.tables WHERE scope_kind = 'user'),
+  (SELECT count(*) FROM rls_test.tables WHERE scope_kind = 'parent'));
 SELECT '';
 SELECT '| status | casos |';
 SELECT '|---|---|';

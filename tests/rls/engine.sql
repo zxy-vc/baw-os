@@ -91,7 +91,8 @@ CREATE TABLE rls_test.tables (
   pk_col       text,
   pk_type      text,
   rls_enabled  boolean NOT NULL,
-  scope_unique boolean NOT NULL DEFAULT false
+  scope_unique boolean NOT NULL DEFAULT false,
+  scope_parent text                  -- scope_kind='parent': tabla tenant de la que hereda la org
 );
 
 CREATE TABLE rls_test.seeds (
@@ -109,7 +110,7 @@ CREATE TABLE rls_test.expected_failures (
   section   text NOT NULL,
   tbl       text NOT NULL,
   operation text NOT NULL,
-  actor     text NOT NULL DEFAULT '*',
+  actor     text NOT NULL,            -- exacto: cada exención es por actor (sin comodines)
   gap_id    text NOT NULL,           -- p.ej. H1 → ancla en el doc
   reason    text NOT NULL,
   PRIMARY KEY (section, tbl, operation, actor)
@@ -156,8 +157,8 @@ BEGIN
   PERFORM set_config('request.jwt.claim.sub', '', true);
   PERFORM set_config('request.jwt.claim.role', '', true);
   PERFORM set_config('request.jwt.claim', '', true);
-  IF a.db_role = 'anon' THEN
-    PERFORM set_config('request.jwt.claims', json_build_object('role', 'anon')::text, true);
+  IF a.db_role IN ('anon', 'service_role') THEN
+    PERFORM set_config('request.jwt.claims', json_build_object('role', a.db_role)::text, true);
   ELSE
     PERFORM set_config('request.jwt.claims', json_build_object(
       'sub', a.user_id, 'role', 'authenticated', 'aud', 'authenticated', 'email', a.email
@@ -236,6 +237,25 @@ LANGUAGE sql AS $$
   VALUES (p_section, p_actor, p_actor_org, p_target_org, p_tbl, p_op, p_expected, p_outcome, p_detail)
 $$;
 
+-- ¿El rol del actor tiene algún privilegio de columna sin tener el de tabla?
+CREATE FUNCTION rls_test.partial_column_privs(p_actor text, p_tbl text) RETURNS boolean
+LANGUAGE plpgsql STABLE AS $$
+DECLARE
+  v_role text;
+  v_rel  regclass := to_regclass(format('public.%I', p_tbl));
+  v_priv text;
+BEGIN
+  IF v_rel IS NULL THEN RETURN false; END IF;
+  SELECT db_role INTO v_role FROM rls_test.actors WHERE name = p_actor;
+  IF v_role IS NULL THEN RETURN false; END IF;
+  FOREACH v_priv IN ARRAY ARRAY['SELECT', 'INSERT', 'UPDATE'] LOOP
+    IF NOT has_table_privilege(v_role, v_rel, v_priv) AND has_any_column_privilege(v_role, v_rel, v_priv) THEN
+      RETURN true;
+    END IF;
+  END LOOP;
+  RETURN false;
+END $$;
+
 -- Corre una sonda y la registra.
 CREATE FUNCTION rls_test.probe(
   p_section text, p_actor text, p_target_org text, p_tbl text, p_op text,
@@ -248,6 +268,14 @@ DECLARE
 BEGIN
   r := rls_test.run_as(p_actor, p_sql, p_mode, p_prelude);
   v_outcome := rls_test.classify(r, p_mode);
+  -- Un "permission denied" con privilegios PARCIALES de columna no prueba nada:
+  -- el rol podría leer/escribir otras columnas de las filas ajenas (la sonda
+  -- solo tocó una sin permiso). Se marca no concluyente → ERROR.
+  IF r->>'sqlstate' = '42501' AND coalesce(r->>'msg', '') NOT LIKE '%row-level security%'
+     AND rls_test.partial_column_privs(p_actor, p_tbl) THEN
+    v_outcome := 'error';
+    r := jsonb_set(r, '{msg}', to_jsonb('privilegios parciales de columna: sonda no concluyente · ' || coalesce(r->>'msg', '')));
+  END IF;
   PERFORM rls_test.record(
     p_section, p_actor, (SELECT org_label FROM rls_test.actors WHERE name = p_actor),
     p_target_org, p_tbl, p_op, p_expected, v_outcome, rls_test.describe(r)
@@ -346,6 +374,27 @@ BEGIN
   ) pk ON true
   WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p');
 
+  -- Alcance HEREDADO: tablas sin org_id ni FK a auth.users pero con una FK
+  -- obligatoria a una tabla tenant (p.ej. solo unit_id → units). Se repite
+  -- hasta estabilizar para cubrir cadenas (hijo de hijo).
+  LOOP
+    UPDATE rls_test.tables t SET scope_kind = 'parent', scope_col = x.attname, scope_type = x.ftype, scope_parent = x.parent
+    FROM (
+      SELECT DISTINCT ON (c.relname) c.relname, a.attname, format_type(a.atttypid, a.atttypmod) AS ftype, cf.relname AS parent
+      FROM pg_constraint k
+      JOIN pg_class c ON c.oid = k.conrelid
+      JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = 'public'
+      JOIN pg_class cf ON cf.oid = k.confrelid
+      JOIN pg_namespace nf ON nf.oid = cf.relnamespace AND nf.nspname = 'public'
+      JOIN pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = k.conkey[1]
+      JOIN rls_test.tables pt ON pt.tbl = cf.relname AND pt.scope_kind IN ('org', 'parent') AND pt.tbl <> c.relname
+      WHERE k.contype = 'f' AND array_length(k.conkey, 1) = 1 AND a.attnotnull
+      ORDER BY c.relname, a.attname
+    ) x
+    WHERE t.tbl = x.relname AND t.scope_kind = 'global' AND t.tbl <> 'platform_admins';
+    EXIT WHEN NOT FOUND;
+  END LOOP;
+
   -- ¿La columna de alcance sola es UNIQUE? (user_profiles.id, user_preferences.user_id)
   UPDATE rls_test.tables t SET scope_unique = true
   WHERE t.scope_kind = 'user' AND EXISTS (
@@ -365,6 +414,9 @@ BEGIN
   SELECT * INTO STRICT t FROM rls_test.tables WHERE tbl = p_tbl;
   IF t.scope_kind = 'user' THEN
     v := rls_test.org_user(p_org)::text;
+  ELSIF t.scope_kind = 'parent' THEN
+    SELECT s.pk INTO v FROM rls_test.seeds s WHERE s.tbl = t.scope_parent AND s.org_label = p_org AND s.variant = 0;
+    IF v IS NULL THEN RETURN NULL; END IF;
   ELSE
     v := rls_test.org_id(p_org)::text;
   END IF;
@@ -498,6 +550,7 @@ BEGIN
     IF v_expr IS NULL THEN
       IF col.attname = t.scope_col THEN
         v_expr := rls_test.scope_literal(p_tbl, p_org);
+        IF v_expr IS NULL THEN sql := NULL; RETURN; END IF;   -- padre de alcance aún no sembrado
       ELSIF col.attname = t.pk_col THEN
         pk := CASE WHEN t.pk_type = 'uuid' THEN gen_random_uuid()::text
                    ELSE format('rls-%s-%s-%s', p_tbl, p_org, p_variant) END;
@@ -510,7 +563,7 @@ BEGIN
           v_expr := quote_literal(rls_test.org_id(p_porg)::text) || '::uuid';
         ELSIF v_pnsp = 'auth' AND v_parent = 'users' THEN
           v_expr := CASE WHEN col.attnotnull THEN quote_literal(rls_test.org_user(p_porg)::text) || '::uuid' END;
-        ELSIF v_pnsp = 'public' AND v_parent IN (SELECT tbl FROM rls_test.tables WHERE scope_kind = 'org') THEN
+        ELSIF v_pnsp = 'public' AND v_parent IN (SELECT tbl FROM rls_test.tables WHERE scope_kind IN ('org', 'parent')) THEN
           SELECT s.pk INTO v_ppk FROM rls_test.seeds s WHERE s.tbl = v_parent AND s.org_label = p_porg AND s.variant = 0;
           IF v_ppk IS NOT NULL THEN
             v_expr := quote_literal(v_ppk) || '::' || col.ftype;
@@ -552,6 +605,85 @@ BEGIN
                 array_to_string(v_cols, ', '), array_to_string(v_vals, ', '));
 END $$;
 
+-- Columnas "padre tenant" de una tabla (FK real o suave a una tabla con alcance
+-- por org/heredado), excluida la columna de alcance. Misma regla que build_insert.
+CREATE FUNCTION rls_test.parent_cols(p_tbl text)
+RETURNS TABLE (col text, parent text, ftype text)
+LANGUAGE sql STABLE AS $$
+  SELECT a.attname::text, coalesce(fk.relname, rls_test.soft_fk(a.attname))::text, format_type(a.atttypid, a.atttypmod)
+  FROM pg_attribute a
+  JOIN rls_test.tables t ON t.tbl = p_tbl
+  LEFT JOIN LATERAL (
+    SELECT cf.relname FROM pg_constraint k
+    JOIN pg_class cf ON cf.oid = k.confrelid
+    JOIN pg_namespace cn ON cn.oid = cf.relnamespace AND cn.nspname = 'public'
+    WHERE k.conrelid = a.attrelid AND k.contype = 'f' AND k.conkey = ARRAY[a.attnum]
+    LIMIT 1
+  ) fk ON true
+  WHERE a.attrelid = format('public.%I', p_tbl)::regclass AND a.attnum > 0 AND NOT a.attisdropped
+    AND a.attname IS DISTINCT FROM t.scope_col
+    AND coalesce(fk.relname, CASE WHEN format_type(a.atttypid, a.atttypmod) = 'uuid' THEN rls_test.soft_fk(a.attname) END)
+        IN (SELECT tbl FROM rls_test.tables WHERE scope_kind IN ('org', 'parent'))
+    AND rls_test.override(p_tbl, a.attname, 'A', 'A', 0) IS NULL
+  ORDER BY a.attnum
+$$;
+
+-- Sonda REF: fila propia que apunta a padres de la otra org.
+--   1. control de forma: la misma escritura con padres PROPIOS debe funcionar
+--      como postgres (si no, la fixture está rota → ERROR; salvo UPDATE
+--      bloqueado para todos por trigger/constraint → nadie puede re-apuntar).
+--   2. control cruzado como postgres: si una FK compuesta / trigger / CHECK
+--      rechaza la referencia cruzada incluso a postgres, el cruce está
+--      cerrado por constraint → 'denied' (así el arreglo que propone H5 no
+--      queda como ERROR).
+--   3. si postgres sí puede, la sonda del actor decide (clasificación normal).
+CREATE FUNCTION rls_test.probe_ref(
+  p_actor text, p_target_org text, p_tbl text, p_op text, p_sql_cross text, p_sql_shape text
+) RETURNS void
+LANGUAGE plpgsql AS $$
+DECLARE
+  c jsonb;
+  v_pre text;
+  v_org text := (SELECT org_label FROM rls_test.actors WHERE name = p_actor);
+BEGIN
+  IF p_sql_cross IS NULL OR p_sql_shape IS NULL THEN
+    PERFORM rls_test.record('REF', p_actor, v_org, p_target_org, p_tbl, p_op, 'denied', 'error',
+      'el generador no pudo construir la fila (falta padre sembrado)');
+    RETURN;
+  END IF;
+  c := rls_test.run_as('postgres', p_sql_shape, 'dml');
+  -- UNIQUE sobre combinaciones de padres: libera las semillas de la tabla (en la
+  -- misma subtransacción revertida) para los tres pasos.
+  IF c->>'sqlstate' = '23505' AND p_op LIKE 'INSERT%' THEN
+    SELECT format('DELETE FROM public.%I WHERE %I::text IN (%s)', t.tbl, t.pk_col,
+                  (SELECT string_agg(quote_literal(s.pk), ', ') FROM rls_test.seeds s WHERE s.tbl = t.tbl))
+    INTO v_pre FROM rls_test.tables t WHERE t.tbl = p_tbl;
+    c := rls_test.run_as('postgres', p_sql_shape, 'dml', v_pre);
+  END IF;
+  IF NOT (c->>'ok')::boolean OR (c->>'n')::bigint <> 1 THEN
+    IF p_op LIKE 'UPDATE%' AND (left(c->>'sqlstate', 2) = '23' OR c->>'sqlstate' = 'P0001') THEN
+      PERFORM rls_test.record('REF', p_actor, v_org, p_target_org, p_tbl, p_op, 'denied', 'denied',
+        'UPDATE bloqueado para cualquier rol: ' || rls_test.describe(c));
+    ELSE
+      PERFORM rls_test.record('REF', p_actor, v_org, p_target_org, p_tbl, p_op, 'denied', 'error',
+        'CONTROL de forma (padres propios, como postgres) falló: ' || rls_test.describe(c) || ' · sql=' || left(p_sql_shape, 300));
+    END IF;
+    RETURN;
+  END IF;
+  c := rls_test.run_as('postgres', p_sql_cross, 'dml', v_pre);
+  IF NOT (c->>'ok')::boolean THEN
+    IF left(c->>'sqlstate', 2) = '23' OR c->>'sqlstate' = 'P0001' THEN
+      PERFORM rls_test.record('REF', p_actor, v_org, p_target_org, p_tbl, p_op, 'denied', 'denied',
+        'referencia cruzada rechazada por constraint/trigger (también para postgres): ' || rls_test.describe(c));
+    ELSE
+      PERFORM rls_test.record('REF', p_actor, v_org, p_target_org, p_tbl, p_op, 'denied', 'error',
+        'CONTROL cruzado como postgres con error inesperado: ' || rls_test.describe(c));
+    END IF;
+    RETURN;
+  END IF;
+  PERFORM rls_test.probe('REF', p_actor, p_target_org, p_tbl, p_op, 'denied', p_sql_cross, 'dml', v_pre);
+END $$;
+
 -- ---------------------------------------------------------------------------
 -- Fixture: dos orgs, un usuario por org, ex-miembro, siembra
 -- ---------------------------------------------------------------------------
@@ -578,6 +710,12 @@ BEGIN
     ('A2',   'authenticated', '0000b1a1-0000-4000-8000-0000000000a2', 'rls-a2@example.test', 'A', 'owner', true),
     ('B2',   'authenticated', '0000b1a1-0000-4000-8000-0000000000b2', 'rls-b2@example.test', 'B', 'owner', true),
     ('C',    'authenticated', '0000b1a1-0000-4000-8000-0000000000c1', 'rls-c@example.test', 'B', 'pm_owner', false),
+    -- C2: ex-miembro de B con rol legacy 'owner' (agent_credentials solo mira roles legacy).
+    ('C2',   'authenticated', '0000b1a1-0000-4000-8000-0000000000c2', 'rls-c2@example.test', 'B', 'owner', false),
+    -- O: propietario con portal (sin membresía), ligado a property_owners de A.
+    ('O',    'authenticated', '0000b1a1-0000-4000-8000-0000000000d1', 'rls-o@example.test', NULL, NULL, NULL),
+    -- server: SOLO para CONTROLES del flujo de servidor (/apply/<token>), nunca como actor de aislamiento.
+    ('server', 'service_role', NULL, NULL, NULL, NULL, NULL),
     ('anon', 'anon',          NULL, NULL, NULL, NULL, NULL);
 
   FOR i IN 1..20 LOOP
@@ -596,7 +734,7 @@ BEGIN
   -- (is_active=false, flujo real de /settings "Activo/Inactivo").
   INSERT INTO public.org_members (org_id, user_id, role, is_active)
   SELECT rls_test.org_id(org_label), user_id, member_role::member_role, active
-  FROM rls_test.actors WHERE db_role = 'authenticated';
+  FROM rls_test.actors WHERE db_role = 'authenticated' AND org_label IS NOT NULL;
 
   PERFORM rls_test.discover();
 
@@ -629,7 +767,7 @@ DECLARE
 BEGIN
   FOR v_pass IN 1..30 LOOP
     v_prog := false;
-    FOR t IN SELECT * FROM rls_test.tables WHERE scope_kind IN ('org', 'user') ORDER BY tbl LOOP
+    FOR t IN SELECT * FROM rls_test.tables WHERE scope_kind IN ('org', 'user', 'parent') ORDER BY tbl LOOP
       FOREACH o IN ARRAY ARRAY['A', 'B'] LOOP
         CONTINUE WHEN EXISTS (SELECT 1 FROM rls_test.seeds WHERE tbl = t.tbl AND org_label = o AND variant = 0);
         -- Fila ya creada por un trigger (p.ej. perfiles por usuario): se adopta.
@@ -686,7 +824,7 @@ BEGIN
   -- Toda tabla con alcance debe quedar sembrada para ambas orgs.
   FOR t IN
     SELECT tt.tbl, o2.label FROM rls_test.tables tt CROSS JOIN rls_test.orgs o2
-    WHERE tt.scope_kind IN ('org', 'user', 'self')
+    WHERE tt.scope_kind IN ('org', 'user', 'self', 'parent')
       AND NOT EXISTS (SELECT 1 FROM rls_test.seeds s WHERE s.tbl = tt.tbl AND s.org_label = o2.label AND s.variant = 0)
   LOOP
     PERFORM rls_test.record('FIXTURE', 'postgres', NULL, t.label, t.tbl, 'SEED', 'ok', 'fail',
@@ -700,26 +838,18 @@ END $$;
 CREATE FUNCTION rls_test.finalize() RETURNS void
 LANGUAGE plpgsql AS $$
 BEGIN
-  -- Fallo esperado aplicable a cada resultado (el específico del actor gana a '*').
-  UPDATE rls_test.results r SET gap_id = (
-    SELECT e.gap_id FROM rls_test.expected_failures e
-    WHERE e.section = r.section AND e.tbl = r.tbl AND e.operation = r.operation
-      AND e.actor IN ('*', r.actor)
-    ORDER BY e.actor = '*' LIMIT 1);
+  -- Cada fallo esperado aplica a UN caso exacto (sección, tabla, operación, actor).
+  UPDATE rls_test.results r SET gap_id = e.gap_id
+  FROM rls_test.expected_failures e
+  WHERE e.section = r.section AND e.tbl = r.tbl AND e.operation = r.operation AND e.actor = r.actor;
 
   UPDATE rls_test.results r SET status = CASE
+    WHEN r.status IS NOT NULL THEN r.status          -- ya resuelto (p.ej. comparación de propuesta)
     WHEN r.expected = 'info' THEN 'INFO'
     WHEN r.outcome = 'error' THEN 'ERROR'
     WHEN r.outcome <> r.expected AND r.gap_id IS NOT NULL THEN 'XFAIL'
     WHEN r.outcome <> r.expected THEN 'FAIL'
-    -- Pasa. Si estaba listado y NINGÚN caso del mismo fallo esperado sigue
-    -- fallando, el hueco se cerró: XPASS (rompe CI hasta actualizar la lista).
-    -- Si otro actor del mismo renglón '*' sigue fallando, es un PASS normal
-    -- (p.ej. el rol legacy 'owner' no puede insertar en units de todos modos).
-    WHEN r.gap_id IS NOT NULL AND NOT EXISTS (
-      SELECT 1 FROM rls_test.results r2
-      WHERE r2.section = r.section AND r2.tbl = r.tbl AND r2.operation = r.operation
-        AND r2.gap_id = r.gap_id AND r2.outcome <> r2.expected) THEN 'XPASS'
+    WHEN r.gap_id IS NOT NULL THEN 'XPASS'            -- el hueco se cerró: actualiza la lista y el doc
     ELSE 'PASS'
   END;
 
@@ -730,8 +860,7 @@ BEGIN
   FROM rls_test.expected_failures e
   WHERE NOT EXISTS (
     SELECT 1 FROM rls_test.results r
-    WHERE r.section = e.section AND r.tbl = e.tbl AND r.operation = e.operation
-      AND (e.actor = '*' OR r.actor = e.actor)
+    WHERE r.section = e.section AND r.tbl = e.tbl AND r.operation = e.operation AND r.actor = e.actor
   );
 END $$;
 

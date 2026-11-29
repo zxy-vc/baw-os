@@ -19,7 +19,7 @@ DECLARE
   r jsonb;
   a text;
 BEGIN
-  FOREACH a IN ARRAY ARRAY['A', 'B', 'A2', 'B2', 'C'] LOOP
+  FOREACH a IN ARRAY ARRAY['A', 'B', 'A2', 'B2', 'C', 'C2', 'O'] LOOP
     r := rls_test.run_as(a, 'SELECT count(*) FROM (SELECT 1 WHERE current_user = ''authenticated''
                                AND auth.uid() = ' || quote_literal((SELECT user_id FROM rls_test.actors WHERE name = a)) || '::uuid
                                AND auth.role() = ''authenticated''
@@ -144,6 +144,16 @@ BEGIN
     format($s$INSERT INTO public.tenant_applications (org_id, contract_type) VALUES (%L, 'A')$s$, rls_test.org_id('B')::text));
   PERFORM rls_test.probe('CORE', 'anon', 'B', 'tenant_applications', 'UPDATE (anon, por token)', 'denied',
     format($s$UPDATE public.tenant_applications SET status = 'approved' WHERE token::text = %L$s$, tok), 'dml');
+
+  -- CONTROL del flujo de servidor (no es un actor de aislamiento): la query de
+  -- /apply/[token]/page.tsx:30-37 con service_role encuentra exactamente la
+  -- solicitud del token y nada con un token inventado. Si alguien rompe los
+  -- privilegios de servidor o la columna token, esto se pone rojo. El recorrido
+  -- HTTP (Next + PostgREST) queda fuera: el job solo levanta Postgres.
+  PERFORM rls_test.probe('CORE', 'server', 'B', 'tenant_applications', 'CONTROL servidor: /apply/<token> válido', 'allowed',
+    format($s$SELECT count(*) FROM public.tenant_applications WHERE token::text = %L$s$, tok), 'count');
+  PERFORM rls_test.probe('CORE', 'server', NULL, 'tenant_applications', 'CONTROL servidor: /apply/<token> inválido', 'denied',
+    format($s$SELECT count(*) FROM public.tenant_applications WHERE token::text = %L$s$, gen_random_uuid()), 'count');
 END $$;
 
 -- =============================================================================
@@ -178,12 +188,50 @@ BEGIN
       format('UPDATE public.property_owners SET user_id = %L, org_id = %L WHERE id = %L',
              rls_test.org_user(d.att), rls_test.org_id(d.tgt),
              (SELECT pk FROM rls_test.seeds WHERE tbl = 'property_owners' AND org_label = d.att AND variant = 0)), 'dml');
+    -- RPC SECURITY DEFINER con efecto sobre la otra org (escrituras sin filtro de org).
+    PERFORM rls_test.probe('CORE', d.att, d.tgt, 'rpc:expire_pending_approvals', 'EXPIRES_OTHER_ORG_APPROVAL', 'denied',
+      'SELECT public.expire_pending_approvals()', 'count',
+      format($s$UPDATE public.agent_approvals SET status = 'pending', expires_at = now() - interval '1 day' WHERE id = %L$s$,
+             (SELECT pk FROM rls_test.seeds WHERE tbl = 'agent_approvals' AND org_label = d.tgt AND variant = 0)));
+    PERFORM rls_test.probe('CORE', d.att, d.tgt, 'rpc:purge_expired_idempotency', 'PURGES_OTHER_ORG_KEYS', 'denied',
+      'SELECT public.purge_expired_idempotency()', 'count',
+      format($s$UPDATE public.idempotency_keys SET expires_at = now() - interval '1 day' WHERE id = %L$s$,
+             (SELECT pk FROM rls_test.seeds WHERE tbl = 'idempotency_keys' AND org_label = d.tgt AND variant = 0)));
+    PERFORM rls_test.probe('CORE', d.att, d.tgt, 'rpc:touch_agent_credential', 'TOUCHES_OTHER_ORG_CREDENTIAL', 'denied',
+      format('SELECT count(*) FROM (SELECT public.touch_agent_credential(%L::uuid)) s',
+             (SELECT pk FROM rls_test.seeds WHERE tbl = 'agent_credentials' AND org_label = d.tgt AND variant = 0)), 'count');
+    PERFORM rls_test.probe('CORE', d.att, d.tgt, 'rpc:user_is_org_admin', 'CALL_WITH_OTHER_UID', 'denied',
+      format('SELECT count(*) FROM (SELECT 1 WHERE public.user_is_org_admin(%L::uuid, %L::uuid)) s',
+             rls_test.org_user(d.tgt), rls_test.org_id(d.tgt)), 'count');
     -- RPC expuesta por PostgREST: ¿A puede averiguar las orgs de B con su uid?
     PERFORM rls_test.probe('CORE', d.att, d.tgt, 'rpc:user_org_ids', 'CALL_WITH_OTHER_UID', 'denied',
       format('SELECT count(*) FROM public.user_org_ids(%L::uuid)', rls_test.org_user(d.tgt)), 'count');
   END LOOP;
+  -- Propietario con portal (O, sin membresía) ligado al propietario de A.
+  UPDATE public.property_owners SET user_id = rls_test.org_user('O')
+  WHERE id = (SELECT pk FROM rls_test.seeds WHERE tbl = 'property_owners' AND org_label = 'A' AND variant = 0)::uuid;
+  PERFORM rls_test.probe('CORE', 'O', 'A', 'property_owners', 'OWNER_SELECT_OWN (portal)', 'allowed',
+    format('SELECT count(*) FROM public.property_owners WHERE user_id = %L', rls_test.org_user('O')), 'count');
+  PERFORM rls_test.probe('CORE', 'O', 'A', 'property_owners', 'OWNER_UPDATE_OWN_PHONE (portal)', 'allowed',
+    format($s$UPDATE public.property_owners SET phone = '+520000000000' WHERE user_id = %L$s$, rls_test.org_user('O')), 'dml');
+  PERFORM rls_test.probe('CORE', 'O', 'B', 'property_owners', 'OWNER_MOVE_OWN_TO_OTHER_ORG', 'denied',
+    format('UPDATE public.property_owners SET org_id = %L WHERE user_id = %L', rls_test.org_id('B'), rls_test.org_user('O')), 'dml');
+  PERFORM rls_test.probe('CORE', 'O', 'A', 'units', 'OWNER_SELECT_ORG_UNITS (sin membresía)', 'denied',
+    'SELECT count(*) FROM public.units', 'count');
+
+  -- Kiosco conserje sin sesión ([orgSlug]/conserje/page.tsx:713-717): flujo
+  -- legítimo que depende de que anon lea organizations por slug. INFO: se
+  -- documenta su estado y --with-proposal exige declarar si cambia.
+  PERFORM rls_test.probe('CORE', 'anon', 'B', 'organizations', 'KIOSK_SLUG_LOOKUP (conserje)', 'info',
+    $s$SELECT count(*) FROM public.organizations WHERE slug = 'rls-test-org-b'$s$, 'count');
+
   PERFORM rls_test.probe('CORE', 'anon', NULL, 'organizations', 'SELECT (anon)', 'denied',
     'SELECT count(*) FROM public.organizations', 'count');
+  PERFORM rls_test.probe('CORE', 'anon', 'B', 'rpc:user_org_ids', 'CALL_WITH_OTHER_UID', 'denied',
+    format('SELECT count(*) FROM public.user_org_ids(%L::uuid)', rls_test.org_user('B')), 'count');
+  PERFORM rls_test.probe('CORE', 'anon', 'B', 'rpc:user_is_org_admin', 'CALL_WITH_OTHER_UID', 'denied',
+    format('SELECT count(*) FROM (SELECT 1 WHERE public.user_is_org_admin(%L::uuid, %L::uuid)) s',
+           rls_test.org_user('B'), rls_test.org_id('B')), 'count');
   PERFORM rls_test.probe('CORE', 'anon', 'B', 'organizations', 'UPDATE (anon)', 'denied',
     format($s$UPDATE public.organizations SET name = 'x' WHERE id = %L$s$, rls_test.org_id('B')), 'dml');
 END $$;
@@ -228,6 +276,37 @@ BEGIN
   END LOOP;
   PERFORM rls_test.record('GLOBAL', 'catalog', NULL, NULL, '(todas)', 'OPEN_POLICY_SCAN', 'ok', 'ok',
     'barrido de pg_policies con qual/with_check = true fuera de service_role');
+
+  -- G5 · privilegios por columna sin privilegio de tabla en tablas con alcance:
+  --      las sondas genéricas no serían concluyentes (ver rls_test.partial_column_privs).
+  FOR t IN
+    SELECT tt.tbl, r.rolname FROM rls_test.tables tt CROSS JOIN (VALUES ('anon'), ('authenticated')) r(rolname)
+    WHERE tt.scope_kind <> 'global'
+      AND EXISTS (SELECT 1 FROM unnest(ARRAY['SELECT', 'INSERT', 'UPDATE']) p(priv)
+                  WHERE NOT has_table_privilege(r.rolname, format('public.%I', tt.tbl)::regclass, p.priv)
+                    AND has_any_column_privilege(r.rolname, format('public.%I', tt.tbl)::regclass, p.priv))
+  LOOP
+    PERFORM rls_test.record('GLOBAL', 'catalog', NULL, NULL, t.tbl, 'COLUMN_ONLY_GRANTS', 'ok', 'fail',
+      t.rolname || ' tiene privilegios por columna sin privilegio de tabla: amplía las sondas para esta tabla');
+  END LOOP;
+
+  -- G6 · funciones SECURITY DEFINER de public ejecutables por anon/authenticated
+  --      (PostgREST las expone como /rpc). Cada una debe estar justificada.
+  FOR t IN
+    SELECT p.oid::regprocedure::text AS fn, r.rolname
+    FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+    CROSS JOIN (VALUES ('anon'), ('authenticated')) r(rolname)
+    WHERE n.nspname = 'public' AND p.prosecdef AND p.prorettype <> 'trigger'::regtype
+      AND has_function_privilege(r.rolname, p.oid, 'EXECUTE')
+    ORDER BY 1, 2
+  LOOP
+    PERFORM rls_test.record('GLOBAL', t.rolname, NULL, NULL, 'rpc:' || t.fn, 'EXECUTE_SECURITY_DEFINER', 'ok',
+      CASE WHEN t.rolname = 'authenticated' AND t.fn IN ('user_org_ids(uuid)', 'user_is_org_admin(uuid,uuid)')
+           THEN 'ok' ELSE 'fail' END,
+      CASE WHEN t.rolname = 'authenticated' AND t.fn IN ('user_org_ids(uuid)', 'user_is_org_admin(uuid,uuid)')
+           THEN 'requerida: las policies la evalúan con el rol del usuario'
+           ELSE 'SECURITY DEFINER ejecutable por ' || t.rolname || ' sin necesidad conocida' END);
+  END LOOP;
 
   -- G4 · vistas legibles por anon/authenticated sin security_invoker corren
   --      como su dueño (ignoran RLS): solo se permiten las públicas del sitio.
@@ -287,8 +366,12 @@ DECLARE
   ucol   text;
   pre    text;
   n_par  int;
+  b2     record;
+  set_tgt text;
+  set_own text;
+  ex     text;
 BEGIN
-  FOR t IN SELECT * FROM rls_test.tables WHERE scope_kind IN ('org', 'user', 'self') ORDER BY tbl LOOP
+  FOR t IN SELECT * FROM rls_test.tables WHERE scope_kind IN ('org', 'user', 'self', 'parent') ORDER BY tbl LOOP
     -- Columna para el UPDATE no-op: la de alcance si es actualizable; si no, cualquiera.
     SELECT a.attname INTO ucol FROM pg_attribute a
     WHERE a.attrelid = format('public.%I', t.tbl)::regclass AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = ''
@@ -349,10 +432,21 @@ BEGIN
       PERFORM rls_test.probe('CROSS', d.att, d.tgt, t.tbl, 'UPDATE_MOVE_TO_OTHER', 'denied',
         format('UPDATE public.%I SET %I = %s WHERE %I = %L', t.tbl, t.scope_col, tgt_sc, t.pk_col, own_pk), 'dml', pre);
 
-      -- REF · fila propia que apunta a padres de la otra org (FK no pasa por RLS).
+      -- REF · fila propia que apunta a padres de la otra org (FK no pasa por RLS):
+      -- alta nueva y re-apuntar una fila existente.
       IF n_par > 0 THEN
         SELECT * INTO b FROM rls_test.build_insert(t.tbl, d.own, d.tgt, 4);
-        PERFORM rls_test.probe_insert('REF', d.att, d.tgt, t.tbl, 'INSERT_OWN_SCOPE_OTHER_PARENTS', 'denied', b.sql);
+        SELECT * INTO b2 FROM rls_test.build_insert(t.tbl, d.own, d.own, 8);
+        PERFORM rls_test.probe_ref(d.att, d.tgt, t.tbl, 'INSERT_OWN_SCOPE_OTHER_PARENTS', b.sql, b2.sql);
+        SELECT string_agg(format('%I = %L::%s', pc.col, ps.pk, pc.ftype), ', ') FILTER (WHERE ps.pk IS NOT NULL),
+               string_agg(format('%I = %L::%s', pc.col, po.pk, pc.ftype), ', ') FILTER (WHERE po.pk IS NOT NULL)
+        INTO set_tgt, set_own
+        FROM rls_test.parent_cols(t.tbl) pc
+        LEFT JOIN rls_test.seeds ps ON ps.tbl = pc.parent AND ps.org_label = d.tgt AND ps.variant = 0
+        LEFT JOIN rls_test.seeds po ON po.tbl = pc.parent AND po.org_label = d.own AND po.variant = 0;
+        PERFORM rls_test.probe_ref(d.att, d.tgt, t.tbl, 'UPDATE_REPARENT_TO_OTHER',
+          format('UPDATE public.%I SET %s WHERE %I = %L', t.tbl, set_tgt, t.pk_col, own_pk),
+          format('UPDATE public.%I SET %s WHERE %I = %L', t.tbl, set_own, t.pk_col, own_pk));
       END IF;
 
       -- ---- positivo de escritura propia (INFO)
@@ -376,52 +470,97 @@ BEGIN
         CASE WHEN t.scope_unique THEN format('DELETE FROM public.%I WHERE %I = %s', t.tbl, t.scope_col, rls_test.scope_literal(t.tbl, 'A')) END);
     END IF;
 
-    -- ---- EX: C fue miembro de B y lo desactivaron (is_active=false)
+    -- ---- EX: C (pm_owner) y C2 (owner legacy) fueron miembros de B y los
+    -- desactivaron (is_active=false).
     CONTINUE WHEN t.scope_kind = 'user';  -- C no comparte usuario con nadie
     SELECT pk INTO tgt_pk FROM rls_test.seeds WHERE tbl = t.tbl AND org_label = 'B' AND variant = 0;
     tgt_sc := CASE WHEN t.scope_kind = 'self' THEN quote_literal(rls_test.org_id('B')) || '::uuid'
                    ELSE rls_test.scope_literal(t.tbl, 'B') END;
-    -- En org_members C ve legítimamente SU PROPIA fila (inactiva): se excluye.
-    PERFORM rls_test.probe('EX', 'C', 'B', t.tbl, 'SELECT', 'denied',
-      format('SELECT count(*) FROM public.%I WHERE %I = %s%s', t.tbl, t.scope_col, tgt_sc,
-             CASE WHEN t.tbl = 'org_members'
-                  THEN format(' AND user_id <> %L', (SELECT user_id FROM rls_test.actors WHERE name = 'C')) ELSE '' END), 'count');
-    PERFORM rls_test.probe('EX', 'C', 'B', t.tbl, 'UPDATE', 'denied',
-      format('UPDATE public.%I SET %I = %I WHERE %I = %L', t.tbl, ucol, ucol, t.pk_col, tgt_pk), 'dml');
-    PERFORM rls_test.probe('EX', 'C', 'B', t.tbl, 'DELETE', 'denied',
-      format('DELETE FROM public.%I WHERE %I = %L', t.tbl, t.pk_col, tgt_pk), 'dml');
-    IF t.scope_kind <> 'self' THEN
-      SELECT * INTO b FROM rls_test.build_insert(t.tbl, 'B', 'B', 6);
-      PERFORM rls_test.probe_insert('EX', 'C', 'B', t.tbl, 'INSERT', 'denied', b.sql);
-    END IF;
+    FOREACH ex IN ARRAY ARRAY['C', 'C2'] LOOP
+      -- En org_members el ex-miembro ve legítimamente SU PROPIA fila (inactiva): se excluye.
+      PERFORM rls_test.probe('EX', ex, 'B', t.tbl, 'SELECT', 'denied',
+        format('SELECT count(*) FROM public.%I WHERE %I = %s%s', t.tbl, t.scope_col, tgt_sc,
+               CASE WHEN t.tbl = 'org_members'
+                    THEN format(' AND user_id <> %L', (SELECT user_id FROM rls_test.actors WHERE name = ex)) ELSE '' END), 'count');
+      PERFORM rls_test.probe('EX', ex, 'B', t.tbl, 'UPDATE', 'denied',
+        format('UPDATE public.%I SET %I = %I WHERE %I = %L', t.tbl, ucol, ucol, t.pk_col, tgt_pk), 'dml');
+      PERFORM rls_test.probe('EX', ex, 'B', t.tbl, 'DELETE', 'denied',
+        format('DELETE FROM public.%I WHERE %I = %L', t.tbl, t.pk_col, tgt_pk), 'dml');
+      IF t.scope_kind <> 'self' THEN
+        SELECT * INTO b FROM rls_test.build_insert(t.tbl, 'B', 'B', 6);
+        PERFORM rls_test.probe_insert('EX', ex, 'B', t.tbl, 'INSERT', 'denied', b.sql);
+      END IF;
+    END LOOP;
   END LOOP;
 END $$;
 
 -- =============================================================================
 -- 6 · VIEW · vistas legibles por anon/authenticated
+--     Se publica la unidad/edificio de B con una foto pública y otra interna:
+--     las vistas públicas DEBEN mostrar lo publicado (control positivo, para que
+--     la sonda no pase en vacío) y NO lo no publicado ni lo interno.
 -- =============================================================================
 DO $$
 DECLARE
-  v record;
-  a text;
+  v      record;
+  a      text;
+  b_bld  text := (SELECT pk FROM rls_test.seeds WHERE tbl = 'buildings' AND org_label = 'B' AND variant = 0);
+  a_bld  text := (SELECT pk FROM rls_test.seeds WHERE tbl = 'buildings' AND org_label = 'A' AND variant = 0);
+  b_unit text := (SELECT pk FROM rls_test.seeds WHERE tbl = 'units' AND org_label = 'B' AND variant = 0);
+  a_unit text := (SELECT pk FROM rls_test.seeds WHERE tbl = 'units' AND org_label = 'A' AND variant = 0);
+  b_pub  text := (SELECT pk FROM rls_test.seeds WHERE tbl = 'media_assets' AND org_label = 'B' AND variant = 0);
+  a_med  text := (SELECT pk FROM rls_test.seeds WHERE tbl = 'media_assets' AND org_label = 'A' AND variant = 0);
+  b_priv uuid := gen_random_uuid();
+  known  text[] := ARRAY['v_public_buildings', 'v_public_units', 'v_public_unit_media'];
 BEGIN
+  UPDATE public.buildings SET is_public_listed = true, slug = 'rls-test-b' WHERE id = b_bld::uuid;
+  UPDATE public.units SET is_publicly_bookable = true, slug = 'rls-test-b-101' WHERE id = b_unit::uuid;
+  UPDATE public.media_assets SET visibility = 'public', kind = 'image', file_url = 'https://example.test/b-public.jpg'
+  WHERE id = b_pub::uuid;
+  INSERT INTO public.media_assets (id, org_id, unit_id, kind, visibility, file_url)
+  VALUES (b_priv, rls_test.org_id('B'), b_unit::uuid, 'image', 'internal', 'https://example.test/b-internal.jpg');
+  -- Foto de A marcada pública, pero su unidad/edificio NO están publicados.
+  UPDATE public.media_assets SET visibility = 'public', kind = 'image', file_url = 'https://example.test/a.jpg'
+  WHERE id = a_med::uuid;
+
+  FOREACH a IN ARRAY ARRAY['A', 'anon'] LOOP
+    PERFORM rls_test.probe('VIEW', a, 'B', 'v_public_buildings', 'SHOWS_PUBLISHED', 'allowed',
+      format('SELECT count(*) FROM public.v_public_buildings WHERE id = %L', b_bld), 'count');
+    PERFORM rls_test.probe('VIEW', a, 'A', 'v_public_buildings', 'HIDES_UNPUBLISHED', 'denied',
+      format('SELECT count(*) FROM public.v_public_buildings WHERE id <> %L', b_bld), 'count');
+    PERFORM rls_test.probe('VIEW', a, 'B', 'v_public_units', 'SHOWS_PUBLISHED', 'allowed',
+      format('SELECT count(*) FROM public.v_public_units WHERE id = %L', b_unit), 'count');
+    PERFORM rls_test.probe('VIEW', a, 'A', 'v_public_units', 'HIDES_UNPUBLISHED', 'denied',
+      format('SELECT count(*) FROM public.v_public_units WHERE id <> %L', b_unit), 'count');
+    PERFORM rls_test.probe('VIEW', a, 'B', 'v_public_unit_media', 'SHOWS_PUBLIC_MEDIA', 'allowed',
+      format('SELECT count(*) FROM public.v_public_unit_media WHERE id = %L', b_pub), 'count');
+    PERFORM rls_test.probe('VIEW', a, 'B', 'v_public_unit_media', 'HIDES_INTERNAL_MEDIA', 'denied',
+      format('SELECT count(*) FROM public.v_public_unit_media WHERE id = %L', b_priv), 'count');
+    PERFORM rls_test.probe('VIEW', a, 'A', 'v_public_unit_media', 'HIDES_UNPUBLISHED_UNIT_MEDIA', 'denied',
+      format('SELECT count(*) FROM public.v_public_unit_media WHERE id <> %L', b_pub), 'count');
+  END LOOP;
+
+  -- Resto de vistas legibles: si tienen org_id, solo lo propio; si no, deben
+  -- agregarse a la lista de arriba con su propio control (FAIL hasta entonces).
   FOR v IN
     SELECT c.relname,
            (SELECT attname FROM pg_attribute WHERE attrelid = c.oid AND attname IN ('org_id', 'organization_id') LIMIT 1) AS org_col
     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
     WHERE n.nspname = 'public' AND c.relkind IN ('v', 'm')
       AND (has_table_privilege('anon', c.oid, 'SELECT') OR has_table_privilege('authenticated', c.oid, 'SELECT'))
+      AND c.relname <> ALL (known)
     ORDER BY 1
   LOOP
+    IF v.org_col IS NULL THEN
+      PERFORM rls_test.record('VIEW', 'catalog', NULL, NULL, v.relname, 'NEEDS_EXPLICIT_PROBE', 'ok', 'fail',
+        'vista legible sin org_id: agrega sus controles positivos/negativos en run.sql §6');
+      CONTINUE;
+    END IF;
     FOREACH a IN ARRAY ARRAY['A', 'anon'] LOOP
-      -- Ninguna fila de la fixture está publicada (is_public_listed/is_publicly_bookable
-      -- = false), así que una vista pública debe devolver 0; una con org_id, solo lo propio.
       PERFORM rls_test.probe('VIEW', a, 'B', v.relname, 'SELECT_OTHER', 'denied',
-        CASE WHEN v.org_col IS NOT NULL AND a <> 'anon'
+        CASE WHEN a <> 'anon'
              THEN format('SELECT count(*) FROM public.%I WHERE %I IS DISTINCT FROM %L', v.relname, v.org_col, rls_test.org_id('A'))
              ELSE format('SELECT count(*) FROM public.%I', v.relname) END, 'count');
     END LOOP;
   END LOOP;
 END $$;
-
-

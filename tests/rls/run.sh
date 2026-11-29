@@ -57,19 +57,41 @@ fi
 psqlq -c "select rls_test.finalize()" > /dev/null
 
 if [ -n "$proposal" ]; then
-  # Positivos (lo que cada actor SÍ puede hacer en su org) idénticos a la base.
+  # Cambios aceptados declarados en la propuesta (flujos legítimos que la
+  # propuesta cambia a sabiendas y que requieren decisión humana).
+  psqlq -c "create table rls_test.accepted_changes (section text, actor text, tbl text, operation text, reason text)"
+  sed -n 's/^-- rls-test-accepts-change: *//p' "$proposal" | while IFS= read -r line; do
+    key="${line%% — *}"; reason="${line#* — }"
+    IFS='|' read -r a_sec a_act a_tbl a_op <<<"$key"
+    psqlq -c "insert into rls_test.accepted_changes values (\$q\$$a_sec\$q\$, \$q\$$a_act\$q\$, \$q\$$a_tbl\$q\$, \$q\$$a_op\$q\$, \$q\$$reason\$q\$)"
+  done
+  # Todo resultado positivo/informativo (lo que cada actor SÍ puede hacer, y las
+  # denegaciones INFO) debe ser idéntico a la cadena actual, salvo lo aceptado.
   psqlq -c "
     insert into rls_test.results (section, actor, tbl, operation, expected, outcome, status, detail)
     select 'PROPOSAL', coalesce(n.actor, b.actor), coalesce(n.tbl, b.tbl), coalesce(n.operation, b.operation),
-           coalesce(b.outcome, 'ausente'), coalesce(n.outcome, 'ausente'), 'FAIL',
-           'resultado positivo distinto al de la cadena actual: la propuesta cambia un flujo legítimo'
-    from (select * from rls_baseline.results where expected in ('info', 'allowed')) b
-    full join (select * from rls_test.results where expected in ('info', 'allowed')) n
+           coalesce(b.outcome, 'ausente'), coalesce(n.outcome, 'ausente'),
+           case when ac.reason is not null then 'INFO' else 'FAIL' end,
+           case when ac.reason is not null
+                then 'CAMBIO ACEPTADO (declarado en la propuesta, requiere decisión): ' || ac.reason
+                else 'resultado positivo distinto al de la cadena actual: la propuesta cambia un flujo legítimo' end
+    from (select * from rls_baseline.results where expected in ('info', 'allowed') and section <> 'PROPOSAL') b
+    full join (select * from rls_test.results where expected in ('info', 'allowed') and section <> 'PROPOSAL') n
       on n.section = b.section and n.actor = b.actor and n.tbl = b.tbl and n.operation = b.operation
+    left join rls_test.accepted_changes ac
+      on ac.section = coalesce(n.section, b.section) and ac.actor = coalesce(n.actor, b.actor)
+     and ac.tbl = coalesce(n.tbl, b.tbl) and ac.operation = coalesce(n.operation, b.operation)
     where n.outcome is distinct from b.outcome;
     insert into rls_test.results (section, actor, tbl, operation, expected, outcome, status, detail)
+    select 'PROPOSAL', ac.actor, ac.tbl, ac.operation, 'cambio', 'sin cambio', 'FAIL',
+           'cambio aceptado declarado que no ocurre: quita la línea rls-test-accepts-change'
+    from rls_test.accepted_changes ac
+    where not exists (select 1 from rls_test.results r where r.section = 'PROPOSAL' and r.actor = ac.actor
+                        and r.tbl = ac.tbl and r.operation = ac.operation);
+    insert into rls_test.results (section, actor, tbl, operation, expected, outcome, status, detail)
     select 'PROPOSAL', '-', '(positivos)', 'SAME_AS_BASELINE', 'ok', 'ok', 'PASS',
-           (select count(*) from rls_test.results where expected in ('info', 'allowed'))::text || ' positivos comparados';"
+           (select count(*) from rls_test.results where expected in ('info', 'allowed') and section <> 'PROPOSAL')::text
+           || ' resultados positivos/INFO comparados con la cadena actual';"
 else
   psqlq -c "drop schema if exists rls_baseline cascade; create schema rls_baseline;
             revoke all on schema rls_baseline from public;

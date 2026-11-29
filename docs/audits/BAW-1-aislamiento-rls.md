@@ -6,45 +6,61 @@
 
 ## 0 · Resumen
 
-1. **Tablas cubiertas: 51, todas las que tienen datos de tenant.** Son 48 tablas con `org_id`/`organization_id`, más `organizations` y 2 tablas por usuario. Se generan desde el catálogo, no a mano. También se cubren las 8 tablas sin tenant y las 4 vistas expuestas: **2 305 casos por corrida**.
-2. **El aislamiento de lectura funciona.** Un usuario de la org A no ve ni una fila de la org B en ninguna de las 51 tablas, y viceversa, con `pm_owner` y con el rol legacy `owner`. `tasks` (incluido housekeeping) y `tenant_applications` (incluido `/apply/<token>` como anon) están aislados en todas las operaciones.
-3. **Huecos reales: 7 (H1–H7). Ninguno se parchó en silencio.** Quedan como 219 fallos esperados documentados (`XFAIL`). Los más relevantes:
-   - **H4:** un miembro desactivado conserva acceso en 28 tablas.
-   - **H5:** una org puede escribir filas que apuntan a unidades de otra; probado: bloquea la disponibilidad pública de la unidad ajena.
+1. **Tablas cubiertas: 51, todas las que tienen datos de tenant.** Son 48 tablas con `org_id`/`organization_id`, más `organizations` y 2 tablas por usuario, generadas desde el catálogo.
+   - El descubrimiento también incluye tablas cuyo alcance se hereda por FK obligatoria; hoy no hay ninguna.
+   - Además se cubren las 8 tablas sin tenant, las 4 vistas expuestas y las RPC `SECURITY DEFINER` ejecutables por clientes.
+   - Total: **2 662 casos por corrida**.
+2. **El aislamiento de lectura entre miembros activos funciona.** Un usuario de la org A no ve ni una fila de la org B en ninguna de las 51 tablas, y viceversa, con `pm_owner` y con el rol legacy `owner`. `tasks` (incluido housekeeping) y `tenant_applications` (incluido `/apply/<token>` como anon) están aislados en todas las operaciones.
+3. **Huecos reales: 8 (H1–H8). Ninguno se parchó en silencio.** Quedan como 367 fallos esperados documentados (`XFAIL`), cada uno fijado a un caso exacto. Los más graves:
+   - **H4:** un miembro desactivado conserva acceso en 28 tablas. Un ex-admin legacy puede incluso **crear credenciales de agente** para la org que lo desactivó.
+   - **H5:** una org puede escribir o re-apuntar filas hacia unidades de otra en 21 tablas. Probado: bloquea la disponibilidad pública de la unidad ajena.
    - **H1:** `organizations` queda sin RLS en cualquier base reconstruida desde el repo.
-4. **La propuesta `20261129030000` cierra H1, H2, H3 y H7 sin cambiar ninguno de los 415 resultados positivos.** CI lo demuestra en cada corrida. H4, H5 y H6 no son cambios pequeños y quedan como follow-up.
+4. **La propuesta `20261129030000` cierra H1, H2, H3, H7 y H8** (68 casos), sin cambiar ninguno de los otros 426 resultados positivos o informativos. Hay **un cambio aceptado y declarado**: el kiosco conserje sin sesión, si prod hoy no tiene RLS en `organizations`. H4, H5 y H6 no son pequeños y quedan como follow-up.
 5. **Qué falta para cerrar BAW-1:**
    - el OK de Fran a este PR;
-   - correr el pre-flight de solo lectura de la propuesta en prod y decidir si se adopta;
-   - abrir issues para H4, H5 y H6;
-   - el V4 manual en prod que pide `20261001020000` (abrir `/apply/<token>` y crear tareas): esta prueba no lo sustituye.
+   - el PRE-FLIGHT de solo lectura de la propuesta en prod, más la decisión del kiosco;
+   - abrir issues para H4, H5, H6 y H9 (hallazgo de código, §3);
+   - el V4 manual en prod de `20261001020000` (abrir `/apply/<token>`, crear tareas): esta prueba no lo sustituye.
 
 ## 1 · Método
 
-- **Base de datos:** la misma del job `db-reset`. Postgres local de Supabase CLI 2.119.0, reconstruido con `supabase/ci/bootstrap.sql` y las 76 migraciones. Antes de la fixture tiene 0 organizaciones; `run.sh` se niega a correr si encuentra otras.
+- **Base de datos:** la misma del job `db-reset`. Postgres local de Supabase CLI 2.119.0, reconstruido con `supabase/ci/bootstrap.sql` y las 76 migraciones. Antes de la fixture tiene 0 organizaciones; `run.sh` aborta si encuentra otras.
 - **Fixture sintética:**
   - orgs A y B, con UUIDs `0000b1a1-…` y emails `@example.test`;
-  - una fila por tabla y por org, sembrada por un generador genérico. Lee tipos, enums, CHECK con literales y FKs del catálogo, y siembra en orden topológico.
+  - una fila por tabla y por org, sembrada por un generador genérico que lee tipos, enums, CHECK y FKs del catálogo y siembra en orden topológico;
+  - para las vistas públicas se publican el edificio y la unidad de B, con una foto pública y otra interna.
 - **Actores** (todos con `SET LOCAL ROLE` + `request.jwt.claims`):
-  - **A** y **B**: `pm_owner`, el rol con más permisos dentro de su org;
-  - **A2** y **B2**: rol legacy `owner`, porque varias policies solo listan roles legacy;
-  - **C**: ex-miembro de B, `is_active=false`;
-  - **anon**.
+
+  | actor | quién es |
+  |---|---|
+  | **A**, **B** | `pm_owner` de su org |
+  | **A2**, **B2** | rol legacy `owner`; las policies de agentes solo listan roles legacy |
+  | **C**, **C2** | ex-miembros de B (`is_active=false`), con `pm_owner` y `owner` legacy |
+  | **O** | propietario con portal, sin membresía |
+  | **anon** | sin sesión |
+  | **server** | `service_role`, **solo** en dos controles del flujo de servidor de `/apply/<token>`; nunca como actor de aislamiento |
+
 - **Anti falso verde:**
-  - control como postgres en cada INSERT negativo;
-  - un error de integridad tras RLS cuenta como «permitido»;
-  - una subtransacción revertida por sonda;
-  - ningún actor puede ser platform admin;
-  - XPASS rompe CI.
-  - Prueba de mutación: con `allow_all` en `tasks`, RLS apagado en `units`, una policy con fuga en `reservations` y una tabla nueva sin RLS, la prueba marcó 106 casos en rojo. Detalle en `tests/rls/README.md`.
+  - Un INSERT negativo solo cuenta si su control como postgres funciona.
+  - En DML, un error de integridad posterior a RLS cuenta como «permitido».
+  - Un `42501` con privilegios parciales de columna cuenta como `ERROR` (no concluyente), y hay un chequeo GLOBAL de grants por columna.
+  - Cada sonda corre en una subtransacción revertida.
+  - Ningún actor puede ser platform admin.
+  - Las exenciones son por caso exacto; un XPASS rompe CI.
+- **Prueba de mutación** (detalle en `tests/rls/README.md`). La suite se pone roja con:
+  - un `allow_all`, RLS apagado o una policy con fuga;
+  - una tabla nueva sin RLS, también si solo hereda la org por `unit_id`;
+  - una tabla con fuga oculta tras grants por columna;
+  - una vista pública sin su filtro de visibilidad;
+  - una regresión de otro actor en una tabla que ya tiene XFAIL;
+  - una RPC `SECURITY DEFINER` nueva.
 
 ## 2 · Evidencia del recorrido mínimo (A → org B; B → org A es simétrico)
 
 | actor | su org | org objetivo | tabla | operación | resultado | status |
 |---|---|---|---|---|---|---|
 | A | A | — | (sesión) | IMPERSONATION (`auth.uid()` = sub, sin BYPASSRLS) | allowed | PASS |
-| A | A | A | tasks | INSERT_OWN (tasks/page) | allowed | PASS |
-| A | A | A | tasks | INSERT_OWN (housekeeping) | allowed | PASS |
+| A | A | A | tasks | INSERT_OWN (tasks/page / housekeeping) | allowed | PASS |
 | A | A | A | tasks | SELECT_OWN (tasks/page / housekeeping) | allowed | PASS |
 | A | A | A | tasks | UPDATE_OWN (moveTask) / DELETE_OWN | allowed | PASS |
 | A | A | B | tasks | SELECT_OTHER (lista sin filtro / housekeeping de hoy) | denied | PASS |
@@ -54,123 +70,141 @@
 | A | A | A | tenant_applications | SELECT_OWN / INSERT_OWN | denied (por diseño) | PASS |
 | A | A | B | tenant_applications | SELECT (incl. por token) / INSERT / UPDATE status=approved / DELETE | denied | PASS |
 | anon | — | B | tenant_applications | SELECT por token / SELECT todas / INSERT intake / UPDATE por token | denied | PASS |
+| server | — | B | tenant_applications | CONTROL: carga por token válido / token inválido | 1 fila / 0 | PASS |
 | A | A | B | org_members | autoalta como pm_owner / mover su membresía / ver miembros | denied | PASS |
 | A | A | — | platform_admins | INSERT_SELF / reclamar fila existente | denied | PASS |
+| O | — | A | property_owners | ver / editar su propia fila (portal) | allowed | PASS |
 | A | A | B | organizations | UPDATE settings / DELETE | allowed | XFAIL H1 |
-| A | A | B | property_owners | UPDATE_MOVE vía user_id propio | allowed | XFAIL H7 |
-| A | A | B | rpc:user_org_ids | CALL_WITH_OTHER_UID | allowed | XFAIL H6 |
+| A, O | — | B | property_owners | mover un propietario a otra org | allowed | XFAIL H7 |
+| A | A | B | rpc:expire_pending_approvals / purge_expired_idempotency / touch_agent_credential | efecto sobre filas de B | allowed | XFAIL H8 |
+| A, anon | — | B | rpc:user_org_ids / user_is_org_admin | con el uid de B | allowed | XFAIL H6 |
 
-**`tenant_applications` está denegado por diseño.** Tras `20261001020000` no hay policy para anon ni para authenticated. El navegador no toca la tabla: `/apply/[token]/page.tsx:30-37` e `/api/intake` usan service-role con `.eq('token')`, y `/api/applications` usa service-role con `.eq('org_id', auth.orgId)`. Por eso «A lee lo suyo» directo en la base es *denied*. Es lo correcto; el aislamiento de ese flujo vive en el código de servidor.
+**`tenant_applications` está denegado por diseño.** Tras `20261001020000` no hay policy para anon ni para authenticated. `/apply/[token]/page.tsx:30-37` e `/api/intake` usan service-role con `.eq('token')`; `/api/applications` usa service-role con `.eq('org_id', auth.orgId)`.
 
-La salida completa (2 305 filas: actor, org, operación, resultado, detalle) está en el artefacto de CI `baw1-rls-aislamiento` (`1-cadena-actual/rls-results.csv`) y en el resumen del job.
+**Lo que esta prueba no cubre del flujo `/apply/<token>`:** el recorrido HTTP completo (Next + PostgREST + GoTrue). El job solo levanta Postgres; los dos controles `server` cubren la query de servidor.
+
+La salida completa (actor, org, operación, resultado, detalle) está en el artefacto `baw1-rls-aislamiento` (`1-cadena-actual/rls-results.csv`) y en el resumen del job.
 
 ## 3 · Huecos encontrados
 
-Cada hueco tiene un `gap_id` en `tests/rls/expected-failures.sql`. Para reproducir:
+Cada hueco tiene su `gap_id` en `tests/rls/expected-failures.sql`, con una fila por caso exacto. Para reproducir:
 
 - Hazlo sobre la base efímera con la fixture cargada (`bash tests/rls/run.sh`).
-- `<A>` = `0000b1a1-0000-4000-8000-0000000000a1` (usuario A); `<C>` = `…c1`.
+- `<A>` = `0000b1a1-0000-4000-8000-0000000000a1`; `<C2>` = `…c2`.
 - `<ORG_A>` = `0000b1a1-0000-4000-8000-00000000000a`; `<ORG_B>` = `…0b`.
 
 ```sql
--- prefijo común (sustituye <USR>)
 BEGIN;
-SET LOCAL ROLE authenticated;
+SET LOCAL ROLE authenticated;   -- o anon
 SELECT set_config('request.jwt.claims', '{"sub":"<USR>","role":"authenticated"}', true);
 -- … sentencia …
 ROLLBACK;
 ```
 
-### H1 · `organizations` sin RLS en la cadena de migraciones — alta en entornos nuevos
+### H1 · `organizations` sin RLS en la cadena de migraciones — alta en entornos nuevos (30 casos)
 
-- **Qué pasa:** `supabase/ci/bootstrap.sql:18` crea la tabla sin `ENABLE ROW LEVEL SECURITY` y ninguna migración lo habilita. Las policies `organizations_select` y `organizations_update` (`20260429203827`) existen pero no aplican. Además anon y authenticated tienen ALL por los GRANT default.
+- **Qué pasa:** `supabase/ci/bootstrap.sql:18` crea la tabla sin `ENABLE ROW LEVEL SECURITY` y ninguna migración lo habilita. Las policies `organizations_select` y `organizations_update` (`20260429203827`) existen pero no aplican. anon y authenticated tienen ALL por los GRANT default.
 - **Reproducción:**
   - como anon: `SELECT count(*) FROM organizations` → todas;
   - como `<A>`: `UPDATE organizations SET settings='{"conserje_pin":"0000"}' WHERE id='<ORG_B>'` → 1 fila;
-  - `DELETE … WHERE id='<ORG_B>'` pasa RLS y borra en cascada; solo lo frena la FK `reservations_organization_id_fkey`.
-- **¿Prod?** `20260429203827_rls_hotfix_s9.sql:2` afirma que prod tenía RLS habilitado. **No se consultó prod** (regla del carril). La verificación de solo lectura está en el PRE-FLIGHT de la propuesta.
-  - Ojo: el kiosco conserje (`[orgSlug]/conserje/page.tsx:713-717`) resuelve la org por slug con el cliente anon. Si prod tiene RLS, ese paso ya devuelve vacío para un dispositivo sin sesión; si no lo tiene, habilitarlo lo rompería. Hay que decidirlo antes de adoptar H1.
-- **Casos:** CORE ×6, CROSS ×16, ANON ×3, GLOBAL ×2, EX DELETE ×1 (28).
-- **Arreglo:** propuesta §H1 (`ALTER TABLE … ENABLE ROW LEVEL SECURITY`; en prod sería no-op si ya está habilitado).
+  - un DELETE pasa RLS; solo lo frena la FK de `reservations`.
+- **¿Prod?** `20260429203827_rls_hotfix_s9.sql:2` dice que prod la tenía habilitada. No se consultó prod; la verificación de solo lectura está en el PRE-FLIGHT de la propuesta.
+- **Tensión con el kiosco:** `[orgSlug]/conserje/page.tsx:713-717` resuelve la org por slug como anon. La sonda `KIOSK_SLUG_LOOKUP` lo documenta. Con la propuesta cambia de `allowed` a `denied`, y por eso la propuesta lo declara como cambio aceptado que requiere decisión.
+- **Arreglo:** propuesta §H1.
 
-### H2 · `escalation_rules` y `unit_prices` sin RLS en la cadena — baja
+### H2 · `escalation_rules` / `unit_prices` sin RLS en la cadena — baja (10 casos)
 
-- **Qué pasa:** `20261001010000` les quitó `allow_all` pero no habilita RLS (en el repo solo existen como stubs del bootstrap). authenticated conserva SELECT/INSERT/UPDATE/DELETE.
-- **Reproducción:** como `<A>`: `SELECT count(*) FROM unit_prices` → filas; `INSERT INTO unit_prices DEFAULT VALUES` → 1 fila.
-- **Impacto:** ninguna de las dos tiene lectores en `src/`. En prod se desconoce su estado de RLS; ver el PRE-FLIGHT.
+- **Qué pasa:** `20261001010000` les quitó `allow_all` sin habilitar RLS. authenticated lee, inserta, actualiza y borra.
+- **Impacto:** no hay lectores en `src/`.
 - **Arreglo:** propuesta §H2.
 
-### H3 · `media_assets` / `unit_spaces`: la columna `org_id` no se valida — media
+### H3 · `media_assets` / `unit_spaces`: la columna `org_id` no se valida — media (16 casos)
 
-- **Policies:** `media_assets_insert/update` y `unit_spaces_insert/update` (`20261001010000`). Solo exigen que la **unidad** sea de una org del usuario.
-- **Reproducción:** como `<A>`:
-  - `INSERT INTO media_assets (unit_id, org_id) VALUES ('<unidad de A>', '<ORG_B>')` → 1 fila;
-  - `UPDATE media_assets SET org_id='<ORG_B>' WHERE id='<media de A>'` → 1 fila.
-- **Impacto:** A escribe filas etiquetadas como de B. Hoy nadie lee estas tablas por `org_id` (la vista pública y la UI filtran por unidad), pero el dato miente y cualquier lector futuro por org heredaría la fuga.
-- **Arreglo:** propuesta §H3. Exige `org_id IS NULL OR org_id = units.org_id`; el navegador ya escribe `org_id = unit.org_id` (`units/[id]/media/page.tsx:68-70,116-118`).
+- **Policies:** `*_insert/update` de `20261001010000` solo exigen que la **unidad** sea de una org del usuario.
+- **Reproducción:** como `<A>`: `UPDATE media_assets SET org_id='<ORG_B>' WHERE id='<media de A>'` → 1 fila.
+- **Impacto:** hoy nadie lee estas tablas por `org_id`, pero el dato miente.
+- **Arreglo:** propuesta §H3. Exige `org_id IS NULL OR org_id = units.org_id`; el navegador ya escribe así (`units/[id]/media/page.tsx:68-70,116-118`).
 
-### H4 · Un miembro desactivado conserva acceso — alta
+### H4 · Un miembro desactivado conserva acceso — alta (163 casos, 28 tablas)
 
-- **Causa:** muchas policies consultan `org_members` directamente, sin `is_active`. `user_org_ids()` y `user_is_org_admin()` sí lo filtran. La UI permite desactivar miembros (`settings/page.tsx:336`, botón Activo/Inactivo), pero la base no les retira el acceso.
-- **Tablas afectadas (28):**
-  - SELECT, INSERT, UPDATE y DELETE: `ancillary_assets`, `ancillary_charges`, `buildings`, `contracts`, `crm_contacts`, `crm_opportunities`, `engagements`, `incidents`, `occupants`, `owner_invites`, `ownership_stakes`, `payment_receipts`, `payments`, `property_owners`, `service_rates`, `stay_occupants`, `unit_blocks`, `unit_rate_overrides`, `units`, `agent_conversations`;
-  - parcial: `agent_runs` (SELECT, INSERT, UPDATE), `agent_actions` (SELECT, INSERT), `organizations` (SELECT, UPDATE: ve `settings` con `conserje_pin`), `agent_approvals`, `agent_interactions`, `agent_policies`, `idempotency_keys` (SELECT).
-- **Reproducción:** con `<C>`: `SELECT count(*) FROM payments WHERE org_id='<ORG_B>'` → filas; `UPDATE units SET … WHERE org_id='<ORG_B>'` → filas.
-- **Arreglo (no es pequeño):** reescribir unas 60 policies para usar `user_org_ids(auth.uid())`, o un helper `user_org_ids_with_role(uid, roles[])` con `is_active`, en una migración dedicada con su propia prueba (esta suite ya la cubre: los 91 XFAIL de EX pasarían a XPASS). Una policy RESTRICTIVE genérica no sirve: rompería las ramas de propietario (`property_owners.user_id`, `owner_statements_select_owner`) y de platform admin.
+- **Causa:** muchas policies consultan `org_members` sin `is_active`; `user_org_ids()` y `user_is_org_admin()` sí lo filtran. La UI desactiva miembros (`settings/page.tsx:336`), pero la base no les retira el acceso.
+- **Con C (`pm_owner` desactivado):** lectura, alta, edición y borrado en `units`, `buildings`, `contracts`, `payments`, `payment_receipts`, `occupants`, `incidents`, `property_owners`, `ownership_stakes`, `owner_invites`, `crm_*`, `engagements`, `ancillary_*`, `service_rates`, `stay_occupants`, `unit_blocks`, `unit_rate_overrides` y `agent_conversations`. También lee `organizations`, incluidos sus `settings` con `conserje_pin`.
+- **Con C2 (`owner` legacy desactivado), además:**
+  - `agent_credentials`: SELECT, INSERT y UPDATE. Puede **dar de alta credenciales de agente para B**, con el `api_key_hash` que elija y sin pasar por `ISSUABLE_SCOPES`;
+  - `agent_policies`: CRUD completo;
+  - `agent_approvals`: SELECT y UPDATE.
+- **Reproducción:** con `<C2>`: `INSERT INTO agent_credentials (org_id, agent_id, label, api_key_hash, api_key_prefix) VALUES ('<ORG_B>', 'baw', 'x', 'x', 'x')` → 1 fila.
+- **Arreglo (no es pequeño):** reescribir unas 60 policies sobre helpers que filtren `is_active` (`user_org_ids` o un `user_org_ids_with_role(uid, roles[])`), en una migración dedicada; esta suite la valida.
+  - Una policy RESTRICTIVE genérica no sirve: rompería las ramas de propietario y de platform admin.
+  - Mientras tanto, mitigación operativa: borrar la membresía en vez de desactivarla.
+  - Relacionado (mismo tenant, fuera de BAW-1): un `owner` legacy **activo** también puede insertar credenciales directo por PostgREST, sin `ISSUABLE_SCOPES` (#173).
 
-### H5 · Una fila propia puede apuntar a padres de otra org — alta para disponibilidad
+### H5 · Fila propia que apunta a padres de otra org — alta para disponibilidad (128 casos, 21 tablas)
 
-- **Causa:** las FKs no pasan por RLS y las policies validan solo el `org_id` de la fila, no el de su unidad, contrato, edificio, etc.
-- **Tablas afectadas (20):** `agent_actions`, `agent_runs`, `ancillary_assets`, `ancillary_charges`, `contracts`, `crm_opportunities`, `engagements`, `expenses`, `incidents`, `owner_invites`, `ownership_stakes`, `payment_ledger`, `payment_receipts`, `payments`, `reservations`, `service_rates`, `stay_occupants`, `unit_blocks`, `unit_rate_overrides`, `units`.
+- **Causa:** las FKs no pasan por RLS y las policies validan solo el `org_id` de la fila.
+- **Alta nueva (20 tablas):** `agent_actions`, `agent_runs`, `ancillary_assets`, `ancillary_charges`, `contracts`, `crm_opportunities`, `engagements`, `expenses`, `incidents`, `owner_invites`, `ownership_stakes`, `payment_ledger`, `payment_receipts`, `payments`, `reservations`, `service_rates`, `stay_occupants`, `unit_blocks`, `unit_rate_overrides` y `units`.
+- **Re-apuntar una fila existente con UPDATE (17 tablas):** las mismas menos `agent_actions`, `ownership_stakes`, `payment_ledger` y `stay_occupants` (que no lo permiten), más `agent_approvals`.
 - **Reproducción probada:**
 
   ```sql
   -- como <A>
   INSERT INTO reservations (organization_id, unit_id, guest_name, check_in, check_out, mode, price_per_night, total_price)
-  VALUES ('<ORG_A>', '<unidad de B>', 'x', '2032-03-01', '2032-03-05', 'full', 1, 4);   -- 1 fila, status por defecto 'confirmed'
+  VALUES ('<ORG_A>', '<unidad de B>', 'x', '2032-03-01', '2032-03-05', 'full', 1, 4);   -- 1 fila; status por defecto 'confirmed'
   -- como postgres:
   SELECT fn_unit_is_available('<unidad de B>', '2032-03-01', '2032-03-05');           -- antes true, después false
   ```
 
 - **Impacto:**
-  - El checkout público de B deja de vender esas noches.
-  - El EXCLUDE `no_overlap_per_unit` impide a B confirmar su propia reserva en esas fechas.
+  - El checkout público de B deja de vender esas noches, y el EXCLUDE `no_overlap_per_unit` le impide confirmar su propia reserva.
   - Lo mismo con `unit_blocks` y `unit_rate_overrides`.
-  - Los ids de unidad de edificios publicados son públicos (`v_public_units.id`).
-  - El riel de agentes ya valida esto en código (`src/lib/agents/v1/org-refs.ts`, BAW-26); el navegador con anon key + sesión no pasa por ahí.
-- **Arreglo (no es pequeño):** triggers o FKs compuestas `(unit_id, org_id) → units(id, org_id)` por tabla. Prioridad: `reservations`, `unit_blocks`, `unit_rate_overrides`, `reservation_holds` y `contracts`.
+  - Los ids de unidades publicadas son públicos (`v_public_units.id`).
+  - El riel de agentes ya valida esto en código (`src/lib/agents/v1/org-refs.ts`); el navegador no.
+- **Arreglo (no es pequeño):** FKs compuestas `(unit_id, org_id) → units(id, org_id)` o triggers. La sonda ya acepta ese arreglo: si la referencia cruzada la rechaza una constraint, incluso para postgres, cuenta como `denied`. Prioridad: `reservations`, `unit_blocks`, `unit_rate_overrides`, `reservation_holds` y `contracts`.
 
-### H6 · RPC `user_org_ids(uid)` revela las orgs de otro usuario — baja
+### H6 · RPC `user_org_ids(uid)` / `user_is_org_admin(uid, org)` — baja (8 casos)
 
-- **Qué pasa:** es `SECURITY DEFINER` y authenticated tiene EXECUTE (lo necesitan las policies).
-- **Reproducción:** como `<A>`: `SELECT * FROM user_org_ids('<uid de B>')` → la org de B.
-- **Impacto:** requiere conocer el UUID del otro usuario; filtra ids, no datos.
-- **Arreglo:** follow-up. Ignorar el parámetro salvo que sea `auth.uid()` o el rol sea service_role, verificando que ningún caller de servidor pase otro uid.
+- **Qué pasa:** son `SECURITY DEFINER` y las ejecutan authenticated **y anon**.
+- **Reproducción:** como anon: `SELECT * FROM user_org_ids('<uid de B>')` → la org de B; `user_is_org_admin('<uid B>', '<ORG_B>')` → true.
+- **Impacto:** requiere conocer el UUID del otro usuario; filtra ids y rol, no datos.
+- **Arreglo:** follow-up. `REVOKE EXECUTE … FROM anon` es trivial, pero hay que confirmar que ninguna policy aplicable a anon las usa. Para authenticated: ignorar el parámetro salvo que sea `auth.uid()`.
 
-### H7 · `property_owners`: mover un propietario a otra org — media
+### H7 · `property_owners`: mover un propietario a otra org — media (3 casos)
 
-- **Policy:** `property_owners_update`. Tiene USING `(org_id IN pm-orgs) OR user_id = auth.uid()` y **no tiene WITH CHECK**, así que Postgres reutiliza el USING como check y la fila nueva pasa por la rama `user_id`.
-- **Reproducción:** como `<A>`: `UPDATE property_owners SET user_id='<A>', org_id='<ORG_B>' WHERE id='<propietario de A>'` → 1 fila.
-- **Impacto:**
-  - B ve un propietario fantasma que A sigue controlando.
-  - Si B lo liga a participaciones o liquidaciones, A las lee por las ramas de propietario (`ownership_stakes_select`, `owner_statements_select_owner`).
-  - Un propietario con portal puede hacer lo mismo con su propia fila.
-- **Arreglo:** propuesta §H7. Un trigger que, para clientes authenticated, solo permite cambiar `org_id` hacia una org donde el usuario es PM activo. No se puede expresar en una policy sin recursión.
+- **Policy:** `property_owners_update`. No tiene WITH CHECK y su USING incluye `OR user_id = auth.uid()`, así que Postgres reutiliza el USING como check.
+- **Quién puede:**
+  - un PM de A, en una sola sentencia: `SET user_id = <él>, org_id = <ORG_B>`;
+  - un propietario con portal (O), con su propia fila: `SET org_id = <ORG_B>`.
+- **Impacto:** B ve un propietario fantasma que otro controla. Lo que B ligue a él (participaciones, liquidaciones) se lee por las ramas de propietario.
+- **Arreglo:** propuesta §H7. Un trigger que solo permite cambiar `org_id` hacia una org donde el usuario es PM activo. La edición legítima de su propia fila por el propietario (`OWNER_UPDATE_OWN_PHONE`) sigue igual: CI lo compara.
+
+### H8 · RPC internas ejecutables por authenticated — media (9 casos)
+
+- **Qué pasa:** `20260503133055_v1_security_hardening.sql:18-26` quiso dejar «solo service_role» a `expire_pending_approvals()`, `purge_expired_idempotency()` y `touch_agent_credential(uuid)`, pero solo revocó a anon y public. authenticated conserva EXECUTE.
+- **Reproducción:** como `<A>`, con una aprobación vencida de B: `SELECT expire_pending_approvals()` → 1; la expira.
+- **Impacto:** escriben sin filtro de org: expiran aprobaciones, borran llaves de idempotencia y tocan credenciales de cualquier org.
+- **Arreglo:** propuesta §H8 (`REVOKE … FROM authenticated`). Único caller: `src/lib/agents/auth.ts:198,297`, con service-role.
+
+### H9 · Hallazgo de código (no RLS, sin caso en la suite) — media
+
+- **Qué pasa:** `POST /api/applications` (`src/app/api/applications/route.ts:39-48`) inserta con service-role el `unit_id` del body sin validar que la unidad sea de `auth.orgId`.
+- **Impacto:** un miembro de A crea solicitudes ligadas a unidades de B. Es el mismo patrón que H5, pero en código de servidor.
+- **Arreglo:** follow-up en código, validando como `src/lib/agents/v1/org-refs.ts`.
 
 ## 4 · Propuesta 20261129030000
 
-[`BAW-1-20261129030000_rls_aislamiento_propuesta.sql`](BAW-1-20261129030000_rls_aislamiento_propuesta.sql) cierra H1, H2, H3 y H7.
+[`BAW-1-20261129030000_rls_aislamiento_propuesta.sql`](BAW-1-20261129030000_rls_aislamiento_propuesta.sql) cierra H1, H2, H3, H7 y H8.
 
 - **Evidencia:** en cada corrida de CI, el paso «cadena + propuesta» aplica el archivo en la base efímera y vuelve a correr la suite. Resultado:
-  - H1, H2, H3 y H7 pasan (los XFAIL bajan de 219 a 163; los 56 casos cerrados quedan PASS);
-  - los **415 resultados positivos** (lo que cada actor sí puede hacer en su org) son idénticos a los de la cadena actual;
+  - los 68 casos de esos huecos pasan (los XFAIL bajan de 367 a 299);
+  - de los 427 resultados positivos o informativos, 426 son idénticos a la cadena actual;
+  - el único que cambia es el kiosco, declarado en la cabecera (`rls-test-accepts-change`). Un cambio no declarado, o declarado que no ocurre, pone CI en rojo;
   - no aparece ningún FAIL nuevo.
-- **Para adoptarla:** sigue los pasos de su cabecera (PRE-FLIGHT de solo lectura en prod, `git mv` a `supabase/migrations/`, quitar los XFAIL H1/H2/H3/H7 y agregar el sha256 al manifiesto). Requiere el OK de Fran (CLAUDE.md §1.4).
+- **Alcance de la afirmación:** cubre los flujos que la suite ejecuta: positivos genéricos por tabla, `tasks`, propietario con portal y kiosco. No cubre flujos HTTP ni de servicio.
+- **Para adoptarla:** sigue los pasos de su cabecera (PRE-FLIGHT de solo lectura, decisión del kiosco, `git mv` a `supabase/migrations/`, quitar los XFAIL H1/H2/H3/H7/H8 y agregar el sha256). Requiere el OK de Fran (CLAUDE.md §1.4).
 
 ## 5 · Observaciones que no son huecos de aislamiento
 
-- **`agent_credentials`:** sus policies solo aceptan los roles legacy `owner`/`admin`. Un `pm_owner` no ve las credenciales de su propia org por RLS (la UI usa service-role). Es un tema funcional del issue #23. Por esto la suite incluye a A2/B2: sin ellos, el aislamiento de esa tabla quedaría probado en vacío. Con A2/B2 sí se prueba, y aísla.
-- **`incidents_org_isolation` (ALL, sin roles):** se suma de forma permisiva a `incidents_insert/update/delete`, así que un `pm_viewer` puede borrar incidencias de su org. Es escalamiento dentro del mismo tenant, no entre tenants.
-- **`whatsapp_notifications`, `connector_*`, `invoices`, `owner_statements`, `owner_payouts`, etc.:** solo lectura, o denegación total, para authenticated. Aíslan.
-- **Storage (fuera de alcance):** `api/intake/upload/route.ts` sube documentos de aplicantes (INE) al bucket `tenant-docs` y guarda `getPublicUrl()`. Ninguna migración crea ese bucket. Si en prod es público, los documentos son accesibles por URL. Hay que verificarlo en el dashboard (solo lectura).
-- **Fidelidad de CI:** el bootstrap reproduce el esquema previo al repo, no prod. Todo lo de arriba es verdad **de la cadena de migraciones**. H1 y H2 dependen de lo que prod tenga fuera del repo; los demás son definiciones de policy que el repo aplica igual en prod.
+- **`agent_credentials`:** sus policies solo aceptan los roles legacy `owner`/`admin`, así que un `pm_owner` no ve las credenciales de su propia org por RLS. Es funcional, del issue #23. Por eso la suite incluye a A2/B2 y C2.
+- **`incidents_org_isolation` (ALL):** anula las restricciones por rol de `incidents_*` dentro del mismo tenant.
+- **Storage (fuera de alcance):** `api/intake/upload/route.ts` guarda `getPublicUrl()` de documentos de aplicantes (INE) en el bucket `tenant-docs`, que ninguna migración crea. Si es público, los documentos son accesibles por URL. Hay que verificarlo en el dashboard.
+- **Fidelidad de CI:** el bootstrap reproduce el esquema previo al repo, no prod. H1 y H2 dependen del estado de prod fuera del repo; los demás huecos son definiciones de policy o de grants que el repo aplica igual en prod.

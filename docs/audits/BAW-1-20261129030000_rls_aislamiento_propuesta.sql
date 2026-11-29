@@ -1,5 +1,5 @@
 -- =============================================================================
--- BAW-1 · PROPUESTA de migración 20261129030000 — huecos H1, H2, H3 y H7
+-- BAW-1 · PROPUESTA de migración 20261129030000 — huecos H1, H2, H3, H7 y H8
 -- =============================================================================
 -- ⚠️ NO es una migración todavía: vive en docs/audits/ a propósito, fuera de
 -- supabase/migrations/, para que la prueba tests/rls/ siga mostrando los
@@ -8,7 +8,7 @@
 -- Para adoptarla (PR dedicado, con OK de Fran — CLAUDE.md §1.4):
 --   1. Correr en prod la verificación de SOLO LECTURA de la sección PRE-FLIGHT.
 --   2. git mv este archivo a supabase/migrations/20261129030000_rls_aislamiento_baw1.sql
---   3. Quitar de tests/rls/expected-failures.sql las filas con gap_id H1, H2, H3, H7
+--   3. Quitar de tests/rls/expected-failures.sql las filas con gap_id H1, H2, H3, H7, H8
 --      (si no, la prueba marca XPASS y falla: así se detecta el cierre).
 --   4. Aplicar en prod y agregar su sha256 a supabase/ci/applied-migrations.sha256.
 --
@@ -17,9 +17,10 @@
 -- huecos queden PASS sin cambiar ningún resultado positivo (tests/rls/run.sh
 -- --with-proposal). Ver docs/audits/BAW-1-aislamiento-rls.md.
 --
--- rls-test-closes: H1 H2 H3 H7
+-- rls-test-closes: H1 H2 H3 H7 H8
+-- rls-test-accepts-change: CORE|anon|organizations|KIOSK_SLUG_LOOKUP (conserje) — H1 deja sin org al kiosco conserje sin sesión si prod hoy NO tiene RLS en organizations; decidir antes de adoptar (ver PRE-FLIGHT)
 -- Fuera de esta propuesta (no son pequeños): H4 miembros desactivados, H5
--- referencias a padres de otra org, H6 RPC user_org_ids(uid).
+-- referencias a padres de otra org, H6 RPC user_org_ids/user_is_org_admin.
 -- =============================================================================
 --
 -- PRE-FLIGHT (solo lectura, en prod, antes de adoptar):
@@ -166,5 +167,19 @@ DROP TRIGGER IF EXISTS property_owners_guard_org_move ON public.property_owners;
 CREATE TRIGGER property_owners_guard_org_move
   BEFORE UPDATE OF org_id ON public.property_owners
   FOR EACH ROW EXECUTE FUNCTION public.property_owners_guard_org_move();
+
+-- ---------------------------------------------------------------------------
+-- H8 · RPC SECURITY DEFINER internas ejecutables por authenticated
+--   20260503133055_v1_security_hardening.sql:18-26 quiso dejarlas "solo
+--   service_role" pero solo revocó a anon/public; authenticated conserva
+--   EXECUTE por los default privileges de Supabase. Escriben sin filtro de org:
+--   expire_pending_approvals() expira aprobaciones de TODAS las orgs,
+--   purge_expired_idempotency() borra llaves de todas, touch_agent_credential(id)
+--   toca cualquier credencial. Único caller: src/lib/agents/auth.ts:198,297 con
+--   createServiceClient() → service_role, no se afecta.
+-- ---------------------------------------------------------------------------
+REVOKE EXECUTE ON FUNCTION public.expire_pending_approvals() FROM authenticated;
+REVOKE EXECUTE ON FUNCTION public.purge_expired_idempotency() FROM authenticated;
+REVOKE EXECUTE ON FUNCTION public.touch_agent_credential(uuid) FROM authenticated;
 
 COMMIT;
