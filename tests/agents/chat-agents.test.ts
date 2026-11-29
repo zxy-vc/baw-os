@@ -61,7 +61,7 @@ beforeEach(() => {
     org_members: [
       { user_id: 'u-owner-a', org_id: ORG_A, role: 'pm_owner', created_at: '2026-01-01', is_active: true },
     ],
-    agents: ['alicia-ops', 'grok-bot', 'wild-bot', 'only-b', 'exp-bot', 'multi-bot'].map(agent),
+    agents: ['alicia-ops', 'grok-bot', 'wild-bot', 'only-b', 'exp-bot', 'multi-bot', 'stale-bot', 'dead-bot'].map(agent),
     agent_credentials: [
       // con scope → chateable
       { id: 'c1', org_id: ORG_A, agent_id: 'alicia-ops', status: 'active', scopes: ['units:read', 'interactions:read'], expires_at: null },
@@ -73,6 +73,11 @@ beforeEach(() => {
       { id: 'c4', org_id: ORG_A, agent_id: 'grok-bot', status: 'revoked', scopes: ['interactions:read'], expires_at: null },
       // el scope solo existe en una credencial vencida → no cuenta
       { id: 'c5', org_id: ORG_A, agent_id: 'exp-bot', status: 'active', scopes: ['interactions:read'], expires_at: '2020-01-01T00:00:00Z' },
+      // vencida (status 'expired') con el scope + activa sin él: se venció, no es «solo MCP»
+      { id: 'c10', org_id: ORG_A, agent_id: 'stale-bot', status: 'expired', scopes: ['interactions:read'], expires_at: '2020-01-01T00:00:00Z' },
+      { id: 'c11', org_id: ORG_A, agent_id: 'stale-bot', status: 'active', scopes: ['units:read'], expires_at: null },
+      // solo credencial 'expired' (ninguna activa): no se lista
+      { id: 'c12', org_id: ORG_A, agent_id: 'dead-bot', status: 'expired', scopes: ['interactions:read'], expires_at: '2020-01-01T00:00:00Z' },
       // varias credenciales: basta una con el scope
       { id: 'c6', org_id: ORG_A, agent_id: 'multi-bot', status: 'active', scopes: ['units:read'], expires_at: null },
       { id: 'c7', org_id: ORG_A, agent_id: 'multi-bot', status: 'active', scopes: ['interactions:read'], expires_at: null },
@@ -105,7 +110,7 @@ describe('connectedAgents (#179)', () => {
     }
     await connectedAgents(h.db as never, ORG_A)
     expect(asked).toHaveLength(1)
-    expect(asked[0].split(',').map((c) => c.trim())).toEqual(expect.arrayContaining(['agent_id', 'scopes', 'expires_at']))
+    expect(asked[0].split(',').map((c) => c.trim())).toEqual(expect.arrayContaining(['agent_id', 'status', 'scopes', 'expires_at']))
   })
 
   it('marca chateable solo al agente con credencial activa y vigente con interactions:read (o *)', async () => {
@@ -122,6 +127,9 @@ describe('connectedAgents (#179)', () => {
     // credencial vencida: no puede recoger mensajes
     expect(byId['exp-bot'].chateable).toBe(false)
     expect(byId['exp-bot'].chat_unavailable_reason).toBe(EXPIRED_CREDENTIAL_MESSAGE) // no «solo MCP»
+    expect(byId['stale-bot'].chateable).toBe(false)
+    expect(byId['stale-bot'].chat_unavailable_reason).toBe(EXPIRED_CREDENTIAL_MESSAGE)
+    expect(byId['dead-bot']).toBeUndefined()
   })
 
   it('un agente de otra org no aparece', async () => {

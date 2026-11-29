@@ -49,6 +49,7 @@ export interface AgentLite {
 
 interface CredentialRow {
   agent_id: string
+  status: string
   scopes: string[] | null
   expires_at: string | null
 }
@@ -75,16 +76,20 @@ type DB = ReturnType<typeof createServiceClient>
 export async function connectedAgents(db: DB, orgId: string): Promise<AgentLite[]> {
   const { data: creds } = await db
     .from('agent_credentials')
-    .select('agent_id, scopes, expires_at')
+    .select('agent_id, status, scopes, expires_at')
     .eq('org_id', orgId)
-    .eq('status', 'active')
-  const rows = (creds || []) as CredentialRow[]
+    .in('status', ['active', 'expired']) // 'expired' solo sirve para explicar el motivo; no lista ni habilita
+  const all = (creds || []) as CredentialRow[]
+  const rows = all.filter((c) => c.status === 'active')
   const ids = Array.from(new Set(rows.map((c) => c.agent_id)))
   if (ids.length === 0) return []
   const now = Date.now()
   const chateableIds = new Set(rows.filter((c) => hasChatScope(c) && !isExpired(c, now)).map((c) => c.agent_id))
-  // Tenía el scope pero solo en credenciales vencidas: no es «solo MCP», se venció.
-  const expiredIds = new Set(rows.filter((c) => hasChatScope(c) && isExpired(c, now)).map((c) => c.agent_id))
+  // Tenía el scope pero solo en credenciales vencidas (por fecha o ya marcadas
+  // 'expired'): no es «solo MCP», se venció.
+  const expiredIds = new Set(
+    all.filter((c) => hasChatScope(c) && (c.status === 'expired' || isExpired(c, now))).map((c) => c.agent_id)
+  )
   const { data: agents } = await db
     .from('agents')
     .select('id, display_name, full_name, role_label, domain')
