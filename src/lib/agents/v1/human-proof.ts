@@ -22,7 +22,11 @@
 //         (`<discord_id>:<baw_user_uuid>`), y la org es DISCORD_DEFAULT_ORG_ID.
 //         Sin mapeo, ninguna interacción de Discord sirve de prueba;
 //   - es de UN solo uso: claimHumanProof la reclama atómicamente para la
-//     primera escritura que baja a AUTO; las siguientes van a aprobación.
+//     primera escritura que baja a AUTO; las siguientes van a aprobación. La
+//     clave del reclamo es el origen firmado: el uuid de la fila en el chat, el
+//     id del evento de Discord (dos entregas del mismo evento = una prueba).
+//     Se guarda en idempotency_keys (solo service-role escribe; el prefijo
+//     `human-proof:` está reservado y un cliente no puede usarlo).
 //
 // Las credenciales no pueden crear ni reescribir esas columnas: las filas las
 // insertan solo el chat (sesión humana) y el endpoint de Discord (firma
@@ -48,8 +52,11 @@ const OPEN_STATUSES = ['received', 'processing', 'deferred']
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
+/** Prefijo reservado en idempotency_keys para los reclamos de prueba humana. */
+export const HUMAN_PROOF_CLAIM_PREFIX = 'human-proof:'
+
 export type HumanProof =
-  | { ok: true; interactionId: string; channel: 'app' | 'discord' }
+  | { ok: true; interactionId: string; channel: 'app' | 'discord'; claimKey: string }
   | { ok: false; reason: string }
 
 /**
@@ -97,6 +104,7 @@ interface InteractionRow {
   created_at: string
   created_by_user_id: string | null
   discord_user_id: string | null
+  interaction_id: string | null
 }
 
 /**
@@ -118,7 +126,7 @@ export async function verifyHumanTrigger(
     const { data, error } = await db
       .from('agent_interactions')
       .select(
-        'id, org_id, agent_id, channel, interaction_type, status, created_at, created_by_user_id, discord_user_id'
+        'id, org_id, agent_id, channel, interaction_type, status, created_at, created_by_user_id, discord_user_id, interaction_id'
       )
       .eq('id', interactionId)
       .eq('org_id', auth.orgId)
@@ -151,11 +159,11 @@ export async function verifyHumanTrigger(
       if (!(await userCanCommand(db, row.created_by_user_id, auth.orgId))) {
         return { ok: false, reason: 'author_cannot_command' }
       }
-      return { ok: true, interactionId, channel: 'app' }
+      return { ok: true, interactionId, channel: 'app', claimKey: `${HUMAN_PROOF_CLAIM_PREFIX}app:${interactionId}` }
     }
 
     if (row.channel === 'discord') {
-      if (row.interaction_type !== 'APPLICATION_COMMAND' || !row.discord_user_id) {
+      if (row.interaction_type !== 'APPLICATION_COMMAND' || !row.discord_user_id || !row.interaction_id) {
         return { ok: false, reason: 'not_a_human_command' }
       }
       const discordOrg = process.env.DISCORD_DEFAULT_ORG_ID || ''
@@ -166,7 +174,14 @@ export async function verifyHumanTrigger(
       if (!bawUserId || !(await userCanCommand(db, bawUserId, auth.orgId))) {
         return { ok: false, reason: 'author_cannot_command' }
       }
-      return { ok: true, interactionId, channel: 'discord' }
+      return {
+        ok: true,
+        interactionId,
+        channel: 'discord',
+        // id del evento firmado por Discord: una re-entrega crea otra fila
+        // (otro uuid) pero es la misma orden → mismo reclamo.
+        claimKey: `${HUMAN_PROOF_CLAIM_PREFIX}discord:${row.interaction_id}`,
+      }
     }
 
     return { ok: false, reason: 'not_a_human_command' }
@@ -176,34 +191,37 @@ export async function verifyHumanTrigger(
 }
 
 /**
- * Reclama la prueba humana para UNA escritura (#174). Crea el agent_run de la
- * llamada con idempotency_key `human-proof:<interaction>`; el índice único
- * idx_agent_runs_idempotency (20260523232305) garantiza que solo una llamada lo
- * logre, aunque lleguen en paralelo. Devuelve el id del run, o null si la
- * prueba ya se usó o no se pudo reclamar (falla cerrado → aprobación).
+ * Reclama la prueba humana para UNA escritura (#174): INSERT (no upsert) en
+ * idempotency_keys con la clave reservada del origen. El UNIQUE (org_id,
+ * agent_id, idempotency_key) garantiza que solo una llamada lo logre, aunque
+ * lleguen en paralelo, y la tabla solo la escribe service-role (sin policies
+ * de INSERT/UPDATE/DELETE para miembros). Devuelve false si ya se usó o si no
+ * se pudo reclamar por cualquier otra razón (falla cerrado → aprobación).
  */
 export async function claimHumanProof(
-  auth: { orgId: string; agentId: string },
-  interactionId: string,
-  input: Record<string, unknown>
-): Promise<string | null> {
+  ctx: { orgId: string; agentId: string; credentialId: string; endpoint: string; method: string },
+  proof: { interactionId: string; claimKey: string }
+): Promise<boolean> {
   try {
     const db = createServiceClient()
     const { data, error } = await db
-      .from('agent_runs')
+      .from('idempotency_keys')
       .insert({
-        org_id: auth.orgId,
-        agent_id: auth.agentId,
-        triggered_by: 'agent',
-        status: 'running',
-        idempotency_key: `human-proof:${interactionId}`,
-        input: input as object,
+        org_id: ctx.orgId,
+        agent_id: ctx.agentId,
+        credential_id: ctx.credentialId,
+        idempotency_key: proof.claimKey,
+        endpoint: ctx.endpoint,
+        method: ctx.method,
+        request_hash: 'human-proof',
+        response_status: 0,
+        response_body: { human_proof: proof.interactionId } as object,
+        expires_at: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
       })
       .select('id')
       .single()
-    if (error || !data) return null
-    return (data as { id: string }).id
+    return !error && !!data
   } catch {
-    return null
+    return false
   }
 }

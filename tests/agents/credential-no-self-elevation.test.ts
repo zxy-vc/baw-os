@@ -138,6 +138,7 @@ beforeEach(async () => {
         interaction_type: 'APPLICATION_COMMAND',
         created_by_user_id: null,
         discord_user_id: FRAN_DISCORD,
+        interaction_id: 'snowflake-cmd',
       }),
       interaction(INT.discordButton, {
         channel: 'discord',
@@ -159,9 +160,8 @@ beforeEach(async () => {
     agent_approvals: [],
     idempotency_keys: [],
   }
-  // Mismo índice único que prod (idx_agent_runs_idempotency): la prueba humana
-  // se reclama una sola vez.
-  h.db = makeFakeSupabase(tables, { unique: { agent_runs: ['idempotency_key'] } })
+  // Mismo UNIQUE que prod en idempotency_keys: la prueba humana se reclama una vez.
+  h.db = makeFakeSupabase(tables, { unique: { idempotency_keys: ['org_id', 'agent_id', 'idempotency_key'] } })
 })
 
 afterEach(() => {
@@ -198,15 +198,19 @@ async function expectPending(res: Response) {
   expect(tables.agent_approvals[0]).toMatchObject({ org_id: ORG_A, action_type: 'occupant.create' })
 }
 
-async function expectExecuted(res: Response, interactionId: string) {
+const claimsFor = (claimKey: string) => tables.idempotency_keys.filter((r) => r.idempotency_key === claimKey)
+
+async function expectExecuted(res: Response, interactionId: string, claimKey = `human-proof:app:${interactionId}`) {
   expect(res.status).toBe(200)
   expect(tables.agent_approvals).toHaveLength(0)
   expect(tables.occupants).toHaveLength(1)
   expect(tables.agent_runs[0]).toMatchObject({
-    idempotency_key: `human-proof:${interactionId}`,
     status: 'succeeded',
     input: expect.objectContaining({ trigger_source: 'human', human_interaction_id: interactionId }),
   })
+  expect(claimsFor(claimKey)).toEqual([
+    expect.objectContaining({ org_id: ORG_A, agent_id: AGENT, response_body: { human_proof: interactionId } }),
+  ])
 }
 
 // ── #174 · x-baw-trigger: human necesita prueba ─────────────────────────────
@@ -251,7 +255,7 @@ describe('#174 · con interacción válida → AUTO', () => {
   })
 
   it('comando de Discord de un id mapeado a un owner de BaW → AUTO', async () => {
-    await expectExecuted(await createOccupant(human(INT.discordCommand)), INT.discordCommand)
+    await expectExecuted(await createOccupant(human(INT.discordCommand)), INT.discordCommand, 'human-proof:discord:snowflake-cmd')
   })
 })
 
@@ -343,6 +347,7 @@ describe('#174 · interacción que no prueba nada → aprobación', () => {
       ok: true,
       interactionId: INT.appOwner,
       channel: 'app',
+      claimKey: `human-proof:app:${INT.appOwner}`,
     })
   })
 })
@@ -375,7 +380,7 @@ describe('#174 · la prueba es de un solo uso', () => {
     tables.agent_policies[0].per_action = { 'occupant.create': 'AUTO' }
     const res = await createOccupant(human(INT.appOwner))
     expect(res.status).toBe(200)
-    expect(tables.agent_runs.some((r) => r.idempotency_key)).toBe(false)
+    expect(claimsFor(`human-proof:app:${INT.appOwner}`)).toHaveLength(0)
     // De vuelta a REQUIRE_APPROVAL: la prueba sigue sin usar y sí baja a AUTO.
     tables.agent_policies[0].per_action = {}
     const second = await post(
@@ -387,7 +392,72 @@ describe('#174 · la prueba es de un solo uso', () => {
     expect(second.status).toBe(200)
     expect(tables.occupants).toHaveLength(2)
     expect(tables.agent_approvals).toHaveLength(0)
-    expect(tables.agent_runs.filter((r) => r.idempotency_key === `human-proof:${INT.appOwner}`)).toHaveLength(1)
+    expect(claimsFor(`human-proof:app:${INT.appOwner}`)).toHaveLength(1)
+  })
+})
+
+describe('#174 · el reclamo no tiene huecos', () => {
+  // Envuelve el Supabase en memoria para inyectar fallas o carreras en una tabla.
+  function wrapDb(hook: (table: string, op: string, payload: Row) => { error?: unknown } | void) {
+    const base = h.db as ReturnType<typeof makeFakeSupabase>
+    const reads: string[] = []
+    h.db = {
+      ...base,
+      from: (table: string) => {
+        reads.push(table)
+        const b = base.from(table)
+        const insert = b.insert
+        return Object.assign(b, {
+          insert: (p: Row) => {
+            const r = hook(table, 'insert', p)
+            if (r?.error) {
+              const fail = { data: null, error: r.error }
+              const chain = { select: () => chain, single: () => chain, then: (res: (v: unknown) => unknown) => Promise.resolve(fail).then(res) }
+              return chain
+            }
+            return insert(p)
+          },
+        })
+      },
+    }
+    return reads
+  }
+
+  it('Discord re-entrega el mismo evento (otra fila, otro uuid): una sola escritura AUTO', async () => {
+    const dupId = '20000000-0000-4000-8000-0000000000d2'
+    tables.agent_interactions.push({
+      ...tables.agent_interactions.find((r) => r.id === INT.discordCommand)!,
+      id: dupId,
+    })
+    await expectExecuted(await createOccupant(human(INT.discordCommand)), INT.discordCommand, 'human-proof:discord:snowflake-cmd')
+    const second = await post(occupantsRoute, '/api/v1/occupants', { authorization: `Bearer ${KEYS.writer}`, ...human(dupId) }, { name: 'Y' })
+    expect(second.status).toBe(202)
+    expect(tables.occupants).toHaveLength(1)
+  })
+
+  it('si el reclamo falla por otra razón → aprobación, sin volver a consultar la política', async () => {
+    const reads = wrapDb((table) => (table === 'idempotency_keys' ? { error: { code: 'XX000', message: 'boom' } } : undefined))
+    await expectPending(await createOccupant(human(INT.appOwner)))
+    expect(reads.filter((t) => t === 'agent_policies')).toHaveLength(1)
+  })
+
+  it('la interacción se cierra entre la verificación y el reclamo → aprobación', async () => {
+    wrapDb((table) => {
+      if (table === 'idempotency_keys') tables.agent_interactions.find((r) => r.id === INT.appOwner)!.status = 'completed'
+    })
+    await expectPending(await createOccupant(human(INT.appOwner)))
+  })
+
+  it('un cliente no puede usar el prefijo reservado como Idempotency-Key', async () => {
+    for (const key of [`human-proof:app:${INT.appOwner}`, 'HUMAN-PROOF:x']) {
+      const res = await createOccupant({ ...human(INT.appOwner), 'idempotency-key': key })
+      expect(res.status).toBe(400)
+      expect((await res.json()).error.code).toBe('invalid_idempotency_key')
+    }
+    expect(tables.occupants).toHaveLength(0)
+    expect(tables.idempotency_keys).toHaveLength(0)
+    // …y la prueba sigue intacta para una escritura legítima.
+    await expectExecuted(await createOccupant(human(INT.appOwner)), INT.appOwner)
   })
 })
 
@@ -405,6 +475,7 @@ describe('#174 · Discord /process no reabre interacciones cerradas', () => {
     vi.stubEnv('INTERNAL_WEBHOOK_SECRET', 'internal-secret')
     vi.stubEnv('ALICIA_WEBHOOK_URL', '')
     tables.agent_interactions.find((r) => r.id === INT.discordCommand)!.interaction_id = 'snowflake-1'
+    tables.agent_interactions.find((r) => r.id === INT.discordCommand)!.status = 'deferred'
   })
 
   it('una interacción ya completada no vuelve a processing/deferred', async () => {
@@ -593,5 +664,6 @@ describe('#175 · credenciales con * o approvals:resolve', () => {
     expect(forbiddenAgentScopes(['units:read', 'approvals:read'])).toEqual([])
     expect(forbiddenAgentScopes([['*']])).toHaveLength(1)
     expect(forbiddenAgentScopes(null)).toHaveLength(1)
+    expect(forbiddenAgentScopes(['units:read', null])).toHaveLength(1)
   })
 })

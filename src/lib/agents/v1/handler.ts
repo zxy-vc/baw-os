@@ -171,6 +171,9 @@ export function v1Write<TBody = Record<string, unknown>>(opts: {
     // Idempotency check
     const idem = await checkIdempotency(req, idCtx, rawBody)
     if ('conflict' in idem) return idempotencyConflictResponse()
+    if ('reserved' in idem) {
+      return v1Error('invalid_idempotency_key', 'Idempotency-Key uses a reserved prefix', 400)
+    }
     if (idem.hit) {
       return NextResponse.json(idem.body, { status: idem.status })
     }
@@ -185,11 +188,13 @@ export function v1Write<TBody = Record<string, unknown>>(opts: {
     const triggerHeader = (req.headers.get('x-baw-trigger') || '').trim().toLowerCase()
     let triggerSource: TriggerSource = 'auto'
     let humanInteractionId: string | null = null
+    let humanProof: { interactionId: string; claimKey: string } | null = null
     if (triggerHeader === 'human') {
       const proof = await verifyHumanTrigger(auth, req)
       if (proof.ok) {
         triggerSource = 'human'
         humanInteractionId = proof.interactionId
+        humanProof = proof
       }
     }
 
@@ -210,22 +215,22 @@ export function v1Write<TBody = Record<string, unknown>>(opts: {
     )
 
     // La prueba humana es de UN solo uso (#174): si es lo que baja la acción a
-    // AUTO, se reclama atómicamente creando el agent_run de esta llamada con
-    // idempotency_key único `human-proof:<interaction>`. Si ya se usó (o no se
-    // pudo reclamar), `human` se ignora y la acción va a aprobación. Así un
-    // mensaje humano autoriza a lo más una escritura sin aprobación.
-    let claimedRunId: string | null = null
-    if (classification.source === 'human_initiated' && humanInteractionId) {
-      claimedRunId = await claimHumanProof(auth, humanInteractionId, runInput())
-      if (!claimedRunId) {
+    // AUTO, se reclama atómicamente (claimHumanProof) y, ya con el reclamo, se
+    // revalida (la interacción pudo cerrarse o el autor perder el rol entre la
+    // verificación y el reclamo). Si algo falla, la acción vuelve a lo que era
+    // antes de la excepción humana —REQUIRE_APPROVAL, la única clasificación
+    // que esa excepción baja— sin volver a consultar la política.
+    if (classification.source === 'human_initiated' && humanProof) {
+      const claimed = await claimHumanProof(idCtx, humanProof)
+      const recheck = claimed ? await verifyHumanTrigger(auth, req) : null
+      if (!claimed || !recheck?.ok || recheck.claimKey !== humanProof.claimKey) {
         triggerSource = 'auto'
         humanInteractionId = null
-        classification = await resolveActionClassification(
-          auth.orgId,
-          auth.agentId,
-          opts.actionType,
-          'auto'
-        )
+        classification = {
+          classification: 'REQUIRE_APPROVAL',
+          source: 'default',
+          autonomyLevel: classification.autonomyLevel,
+        }
       }
     }
 
@@ -272,7 +277,7 @@ export function v1Write<TBody = Record<string, unknown>>(opts: {
     // Crear un agent_run sintético para esta llamada API directa (lazy: solo
     // si la acción se va a ejecutar). Permite cumplir FK NOT NULL en
     // agent_actions.run_id y mantiene auditoría unificada con runs programados.
-    let runIdCache: string | null = claimedRunId
+    let runIdCache: string | null = null
     const ensureRun = async (): Promise<string | null> => {
       if (runIdCache) return runIdCache
       const { data: run, error: runErr } = await supabase

@@ -11,12 +11,13 @@
 --      a. scopes multidimensionales (solo posibles si se escribieron a mano;
 --         array_remove no los acepta): se vacían. No se aplanan, para no
 --         convertir un valor raro en permisos.
---      b. quita '*' y 'approvals:resolve'. El resto de sus scopes queda igual.
+--      b. quita '*', 'approvals:resolve' y los elementos NULL (la app rechaza
+--         una lista con NULL). El resto de sus scopes queda igual.
 --      Antes de correrla, revisa la auditoría de solo lectura
 --      docs/audits/175-agent-credentials-forbidden-scopes.sql para saber qué
 --      credenciales activas cambian (y decidir si conviene revocarlas).
---   2. RESTRINGE: CHECK agent_credentials_scopes_not_forbidden — lista plana
---      y sin esos dos scopes. Ningún INSERT ni UPDATE (service-role incluido)
+--   2. RESTRINGE: CHECK agent_credentials_scopes_not_forbidden — lista plana,
+--      sin NULL y sin esos dos scopes (igual que forbiddenAgentScopes en la app). Ningún INSERT ni UPDATE (service-role incluido)
 --      puede volver a guardarlos.
 --
 -- Orden dentro de la transacción: primero (1) y luego (2), así el CHECK se
@@ -37,10 +38,11 @@ UPDATE public.agent_credentials
    SET scopes = '{}'::text[]
  WHERE array_ndims(scopes) > 1;
 
--- 1b) Quitar los scopes prohibidos.
+-- 1b) Quitar los scopes prohibidos y los NULL (tras 1a ya todo es plano).
 UPDATE public.agent_credentials
-   SET scopes = array_remove(array_remove(scopes, '*'), 'approvals:resolve')
- WHERE scopes && ARRAY['*', 'approvals:resolve']::text[];
+   SET scopes = array_remove(array_remove(array_remove(scopes, '*'), 'approvals:resolve'), NULL)
+ WHERE scopes && ARRAY['*', 'approvals:resolve']::text[]
+    OR array_position(scopes, NULL) IS NOT NULL;
 
 -- 2) Restringir.
 ALTER TABLE public.agent_credentials
@@ -48,9 +50,13 @@ ALTER TABLE public.agent_credentials
 
 ALTER TABLE public.agent_credentials
   ADD CONSTRAINT agent_credentials_scopes_not_forbidden
+  -- CASE fija el orden: array_position no acepta arreglos multidimensionales.
   CHECK (
-    coalesce(array_ndims(scopes), 1) = 1
-    AND NOT (scopes && ARRAY['*', 'approvals:resolve']::text[])
+    CASE
+      WHEN coalesce(array_ndims(scopes), 1) <> 1 THEN false
+      ELSE array_position(scopes, NULL) IS NULL
+           AND NOT (scopes && ARRAY['*', 'approvals:resolve']::text[])
+    END
   );
 
 COMMENT ON CONSTRAINT agent_credentials_scopes_not_forbidden ON public.agent_credentials IS
