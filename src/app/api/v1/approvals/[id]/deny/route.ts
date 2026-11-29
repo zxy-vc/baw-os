@@ -5,6 +5,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { v1Ok, v1Error } from '@/lib/agents/v1/responses'
 import { createServiceClient } from '@/lib/supabase'
 import { authenticateAgentRequest, agentAuthErrorResponse } from '@/lib/agents/auth'
+import { denyPendingApproval } from '@/lib/agents/v1/approval-execution'
 
 function extractId(req: NextRequest): string | null {
   const m = req.nextUrl.pathname.match(/\/v1\/approvals\/([^/]+)\/deny/)
@@ -40,14 +41,13 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     return v1Error('invalid_state', `approval is '${approval.status}', cannot deny`, 409)
   }
 
-  await supabase
-    .from('agent_approvals')
-    .update({
-      status: 'denied',
-      resolved_at: new Date().toISOString(),
-      resolution_note: bodyJson.resolution_note ?? null,
-    })
-    .eq('id', id)
+  // Solo si sigue pendiente (#182): no pisa un grant concurrente que ya la reclamó.
+  const denied = await denyPendingApproval({
+    approvalId: id,
+    orgId: auth.orgId,
+    resolutionNote: bodyJson.resolution_note ?? null,
+  })
+  if (!denied) return v1Error('invalid_state', 'approval is no longer pending, cannot deny', 409)
 
   return v1Ok({
     approval_id: id,

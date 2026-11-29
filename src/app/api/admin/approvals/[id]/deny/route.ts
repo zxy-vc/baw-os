@@ -3,6 +3,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createServiceClient } from '@/lib/supabase'
 import { requireAdminCaller } from '@/lib/admin-auth'
+import { denyPendingApproval } from '@/lib/agents/v1/approval-execution'
 
 interface RouteContext {
   params: Promise<{ id: string }>
@@ -63,15 +64,19 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
     )
   }
 
-  await supabase
-    .from('agent_approvals')
-    .update({
-      status: 'denied',
-      resolved_at: new Date().toISOString(),
-      resolved_by: auth.userId,
-      resolution_note: body.resolution_note ?? null,
-    })
-    .eq('id', id)
+  // Solo si sigue pendiente (#182): no pisa un grant concurrente que ya la reclamó.
+  const denied = await denyPendingApproval({
+    approvalId: id,
+    orgId: auth.orgId,
+    resolvedBy: auth.userId,
+    resolutionNote: body.resolution_note ?? null,
+  })
+  if (!denied) {
+    return NextResponse.json(
+      { success: false, error: { code: 'invalid_state', message: 'approval is no longer pending, cannot deny' } },
+      { status: 409 }
+    )
+  }
 
   return NextResponse.json({
     success: true,
