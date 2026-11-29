@@ -1,13 +1,21 @@
 // BaW OS — Contacts CRM API
+//
+// BAW-2 (#72): GET, POST y PATCH son de integración. API key + org explícita
+// validada por request (antes: `getOrgId()`, la org cacheada en el proceso). El
+// PATCH usa lista blanca de campos (antes `update({ ...updates })`: aceptaba
+// archived_at o cualquier columna).
 import { NextRequest } from 'next/server'
-import { createServiceClient, validateApiKey, unauthorized, apiError, apiOk, getOrgId } from '@/lib/api-auth'
+import { createServiceClient, apiError, apiOk } from '@/lib/api-auth'
 import { requireAdminCaller } from '@/lib/admin-auth'
+import { requireIntegrationCaller, pickAllowedFields } from '@/lib/integration-auth'
+import { OCCUPANT_FIELDS } from '@/lib/legacy-fields'
 
 export async function GET(request: NextRequest) {
-  if (!validateApiKey(request)) return unauthorized()
+  const caller = await requireIntegrationCaller(request)
+  if (!caller.ok) return caller.response
+  const { orgId } = caller
 
   const supabase = createServiceClient()
-  const orgId = getOrgId()
   const { searchParams } = new URL(request.url)
 
   let query = supabase
@@ -72,15 +80,14 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
-  if (!validateApiKey(request)) return unauthorized()
-
-  const supabase = createServiceClient()
-  const orgId = getOrgId()
-  const body = await request.json()
+  const caller = await requireIntegrationCaller(request, { withBody: true })
+  if (!caller.ok) return caller.response
+  const { orgId, body } = caller
 
   const { name } = body
   if (!name) return apiError('name is required')
 
+  const supabase = createServiceClient()
   const { data, error } = await supabase
     .from('occupants')
     .insert({
@@ -99,26 +106,28 @@ export async function POST(request: NextRequest) {
 }
 
 export async function PATCH(request: NextRequest) {
-  if (!validateApiKey(request)) return unauthorized()
+  const caller = await requireIntegrationCaller(request, { withBody: true })
+  if (!caller.ok) return caller.response
+  const { orgId } = caller
+
+  const { id, ...updates } = caller.body
+  if (typeof id !== 'string' || !id) return apiError('id is required')
+
+  const picked = pickAllowedFields(updates, OCCUPANT_FIELDS)
+  if (!picked.ok) return picked.response
+  if (Object.keys(picked.values).length === 0) return apiError('No valid fields to update')
 
   const supabase = createServiceClient()
-  const orgId = getOrgId()
-  const body = await request.json()
-
-  const { id, ...updates } = body
-  if (!id) return apiError('id is required')
-
-  delete updates.org_id
-
   const { data, error } = await supabase
     .from('occupants')
-    .update({ ...updates, updated_at: new Date().toISOString() })
+    .update({ ...picked.values, updated_at: new Date().toISOString() })
     .eq('id', id)
     .eq('org_id', orgId)
     .select()
-    .single()
+    .maybeSingle()
 
   if (error) return apiError(error.message, 500)
+  if (!data) return apiError('Contact not found', 404)
   return apiOk(data)
 }
 
