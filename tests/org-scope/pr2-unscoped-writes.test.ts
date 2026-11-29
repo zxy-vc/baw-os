@@ -70,7 +70,6 @@ vi.mock('@/lib/agents/v1/handler', () => ({
   v1Write: (opts: unknown) => opts,
 }))
 
-import { setActiveOrgId } from '@/lib/api-auth'
 import * as contractsRoute from '@/app/api/contracts/route'
 import * as contactsRoute from '@/app/api/contacts/route'
 import * as incidentsRoute from '@/app/api/incidents/route'
@@ -290,7 +289,7 @@ describe('DELETE → logEvent en la org de la sesión (no en la caché global)',
   it.each([
     ['incidents', incidentsRoute, 'inc-b', 'incident.deleted'],
   ] as const)('%s: sesión B con caché A → evento solo en B', async (path, route, id, eventType) => {
-    setActiveOrgId(ORG_A) // el shim getOrgId() devolvería A
+    // (Antes aquí se envenenaba el cache global con A; BAW-2 #72 lo eliminó.)
     loginAs('u-multi', ORG_B)
     const res = await route.DELETE(req(`/api/${path}?id=${id}`, { method: 'DELETE' }))
     expect(res.status).toBe(200)

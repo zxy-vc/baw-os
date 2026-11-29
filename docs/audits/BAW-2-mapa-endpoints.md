@@ -2,6 +2,8 @@
 
 **Fecha:** 2026-11-29 · **Base:** `origin/main` en `dbdd2d4` · **PR:** «BAW-2: endpoints legacy resuelven la org por request (#72)»
 
+**Estado:** los 9 grupos están migrados en este PR y el cache global se eliminó. No queda ningún uso de `getOrgId()`, `getOrgIdAsync()` ni `setActiveOrgId()` en `src/` (lo comprueba `tests/org-scope/legacy/integration-auth.test.ts`).
+
 Este mapa responde una pregunta por endpoint: **quién lo llama de verdad**. De eso sale qué resolver de org le toca. La cifra del issue (26 endpoints con `validateApiKey()` + `getOrgId()`) es una lista de inspección, no 26 vulnerabilidades demostradas.
 
 ## 1. Qué estaba mal
@@ -27,7 +29,7 @@ Resultado:
 | Quién llama | Resolver | Dónde |
 |---|---|---|
 | UI con sesión | La org activa del usuario según su membresía **activa**: `resolveOrgId()`, o `requireMemberCaller()` / `requireAdminCaller()` cuando además importa el rol. | `src/lib/org-context.ts`, `src/lib/admin-auth.ts` |
-| Integración sin sesión | `x-api-key` válida **y** org explícita en el request, validada contra `organizations`. Si falta → 400. | `requireIntegrationCaller()` en `src/lib/integration-auth.ts` |
+| Integración sin sesión | `x-api-key` válida **y** org explícita en el request, validada contra `organizations` y contra la lista de orgs habilitadas para la llave (`BAWOS_API_KEY_ORG_IDS`). Si falta → 400. Si no está habilitada → 403. | `requireIntegrationCaller()` en `src/lib/integration-auth.ts` |
 | Ambos | Llave válida → camino de integración; sin llave → sesión. | `requireSessionOrIntegrationCaller()`, `resolveOrgForRead()` |
 
 Selectores de org para integración. Todos los que vengan deben apuntar a la misma org; uno inválido nunca se ignora en silencio:
@@ -136,7 +138,7 @@ Leyenda de «Resolver»: **INT** = solo integración (llave + org explícita). *
 | Punto | Quién lo llama | Resolver | Notas |
 |---|---|---|---|
 | `POST /api/onboarding` | **UI** (`WizardFirstRun.tsx:333`, `onboarding/bulk/page.tsx:141`). | SES (ya lo era) | Se quita `setActiveOrgId()`: ya no hay cache que calentar. |
-| `getOrgId()`, `getOrgIdAsync()`, `setActiveOrgId()`, cache y `BAW_FALLBACK_ORG_ID` | — | — | Se eliminan de `src/lib/api-auth.ts` cuando no queda ningún uso. |
+| `getOrgId()`, `getOrgIdAsync()`, `setActiveOrgId()`, cache y `BAW_FALLBACK_ORG_ID` | — | — | Eliminados de `src/lib/api-auth.ts`. La variable `BAW_FALLBACK_ORG_ID` ya no se lee: se puede borrar del entorno. |
 
 `src/components/WorkspaceSwitcher.tsx` aparece en el `grep` de `setActiveOrgId(`, pero es otra función: la del hook `useActiveContext` del navegador. No se toca.
 
@@ -150,9 +152,18 @@ Verificado en las migraciones: la columna real es **`organization_id`**.
 
 Las rutas de reservas y el conteo de `GET /api/contacts` ya usaban `organization_id`; se conserva.
 
-## 6. Lo que este mapa NO cubre
+## 6. Qué cambia para quien integra con la API key
 
-- **La llave global sigue siendo una credencial de plataforma.** Quien la tenga elige la org. Este PR quita la ambigüedad (la org ya no depende del estado del proceso); no convierte la llave en una credencial por tenant. `BAWOS_API_KEY_ORG_IDS` (opcional) la restringe a una lista de orgs. El paso final del plan de BAW-2 sigue siendo retirarla y dejar solo `/api/v1`.
+1. **Org explícita obligatoria.** Sin `x-baw-org-id` (o equivalente) la respuesta es 400. Antes el request caía en la org cacheada.
+   La org además debe estar en `BAWOS_API_KEY_ORG_IDS`; si la variable no está definida, la respuesta es 403.
+2. **Campos fuera de la lista blanca → 400** que nombra el campo, en los POST de `units`, `contracts`, `incidents`, `gastos`, `ancillary-assets` y `ancillary-charges`, y en los PATCH de `units/[id]`, `contacts` y `reservations`. Las listas están en `src/lib/legacy-fields.ts`. Quedan fuera, entre otros: `id`, `org_id`, timestamps, `archived_at`, atribución de agente, estado de firma y la ficha pública de la unidad con sus precios.
+3. **Referencias de otra org → 404.** Un `unit_id`, `occupant_id`, `contract_id`, `building_id` o `asset_id` que no sea de la org se rechaza antes de escribir.
+4. **Hijos de otra org → `null`.** Donde antes venía un embed (`unit`, `occupant`, `contract`, `building`, `asset`), si el hijo no es de la org llega `null`.
+5. **Id inexistente o de otra org → 404** en los PATCH y en los DELETE de `gastos` y `ancillary-charges`. Antes era 500 en los PATCH, y un «deleted» falso en esos DELETE.
+
+## 7. Lo que este mapa NO cubre
+
+- **La llave global sigue siendo una credencial de plataforma**, no una por tenant. Este PR le quita la ambigüedad (la org ya no depende del estado del proceso) y la ata a una lista: `BAWOS_API_KEY_ORG_IDS`. Está cerrada por defecto: sin esa variable la llave no actúa sobre ninguna org. Así nombrar una org no le da a una llave filtrada alcance sobre todos los tenants; en `main` la llave nunca pudo elegir org. El paso final del plan de BAW-2 sigue siendo retirarla y dejar solo `/api/v1`.
 - **`/api/mora`** tiene su propio camino legacy (`validateLegacyApiKey` + `?org_id=` obligatorio, `src/app/api/mora/route.ts:22-41`). No usa el cache global y no está en este PR.
 - **Borrado físico de `ancillary_charges`** (`DELETE /api/ancillary-charges`): `payments.ancillary_charge_id` lo referencia con `ON DELETE SET NULL`. Es la misma clase de problema que #169 y necesita la misma solución de fondo (migración). Aquí solo queda acotado a la org del caller.
 - **`/api-docs`** describe campos que no existen en el esquema (`base_rent`, `rent`, `deposit`, `concept`, `vendor`). Este PR solo corrige la sección de autenticación.

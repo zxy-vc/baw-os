@@ -3,6 +3,8 @@
 // Integración: API key + org explícita validada. Sesión: membresía activa.
 // Nunca estado global del proceso.
 import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { readFileSync, readdirSync, statSync } from 'node:fs'
+import path from 'node:path'
 import { makeFakeSupabase } from '../../helpers/fake-supabase'
 import {
   ORG_A,
@@ -293,4 +295,53 @@ describe('pickAllowedFields', () => {
       expect((await response.json()).error).toContain(field)
     },
   )
+})
+
+describe('el cache global de org ya no existe (#72)', () => {
+  const SRC = path.resolve(__dirname, '../../../src')
+  const files: string[] = []
+  const walk = (dir: string) => {
+    for (const name of readdirSync(dir)) {
+      const full = path.join(dir, name)
+      if (statSync(full).isDirectory()) walk(full)
+      else if (/\.(ts|tsx)$/.test(name)) files.push(full)
+    }
+  }
+  walk(SRC)
+  // Código sin comentarios: los comentarios sí pueden nombrar los shims.
+  const code = (file: string) =>
+    readFileSync(file, 'utf8')
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/(^|[^:])\/\/.*$/gm, '$1')
+  const rel = (file: string) => path.relative(SRC, file)
+
+  it('api-auth no exporta getOrgId / getOrgIdAsync / setActiveOrgId', async () => {
+    const real = await vi.importActual<Record<string, unknown>>('@/lib/api-auth')
+    const exported = Object.keys(real)
+    for (const name of ['getOrgId', 'getOrgIdAsync', 'setActiveOrgId']) {
+      expect(exported).not.toContain(name)
+    }
+    expect(exported).toContain('validateApiKey')
+  })
+
+  it('api-auth no guarda estado mutable a nivel de módulo ni lee BAW_FALLBACK_ORG_ID', () => {
+    const src = code(path.join(SRC, 'lib/api-auth.ts'))
+    expect(src).not.toMatch(/^let\s/m)
+    expect(src).not.toMatch(/BAW_FALLBACK_ORG_ID|cachedOrgId/)
+  })
+
+  it('ningún archivo de src/ llama a getOrgId() ni a getOrgIdAsync()', () => {
+    const hits = files.filter((f) => /\bgetOrgId(Async)?\s*\(/.test(code(f))).map(rel)
+    expect(hits).toEqual([])
+  })
+
+  it('setActiveOrgId solo existe como setter del hook de navegador (useActiveContext)', () => {
+    const hits = files.filter((f) => /\bsetActiveOrgId\b/.test(code(f))).map(rel).sort()
+    expect(hits).toEqual(['components/WorkspaceSwitcher.tsx', 'lib/useActiveContext.ts'])
+  })
+
+  it('ninguna ruta valida la API key por su cuenta: todas pasan por integration-auth', () => {
+    const hits = files.filter((f) => /\bvalidateApiKey\s*\(/.test(code(f))).map(rel).sort()
+    expect(hits).toEqual(['lib/api-auth.ts', 'lib/integration-auth.ts'])
+  })
 })
