@@ -13,6 +13,7 @@ import { dispatchResourceAction } from './resource-write'
 import { cancelReservation, createReservation } from './reservation-writes'
 import { assignIncident, resolveIncident, updateIncidentStatus } from './incident-writes'
 import { assignTask, completeTask, updateTask } from './task-writes'
+import { updateUnitMetadata, updateUnitPricing, updateUnitStatus } from './unit-writes'
 
 export interface DispatchContext {
   approvalId: string
@@ -53,6 +54,13 @@ export async function dispatchApprovedAction(ctx: DispatchContext): Promise<Disp
       return dispatchResourceAction(supabase, ctx, assignTask)
     case 'task.complete':
       return dispatchResourceAction(supabase, ctx, completeTask)
+
+    case 'unit.update_metadata':
+      return dispatchResourceAction(supabase, ctx, updateUnitMetadata)
+    case 'unit.update_status':
+      return dispatchResourceAction(supabase, ctx, updateUnitStatus)
+    case 'unit.update_pricing':
+      return dispatchResourceAction(supabase, ctx, updateUnitPricing)
 
     case 'incident.create': {
       const p = ctx.payload as {

@@ -3,9 +3,9 @@ import { v1Read, v1Write } from '@/lib/agents/v1/handler'
 import { v1Ok, v1Error } from '@/lib/agents/v1/responses'
 import { parsePagination, makeCursor } from '@/lib/agents/v1/pagination'
 import { createServiceClient } from '@/lib/supabase'
+import { UNIT_STATUSES } from '@/lib/agents/v1/unit-writes'
 
 const UNIT_TYPES = ['STR', 'MTR', 'LTR', 'RETAIL', 'OFFICE', 'COMMON']
-const UNIT_STATUSES = ['available', 'occupied', 'maintenance', 'reserved', 'inactive']
 
 export const GET = v1Read({
   scopes: ['units:read'],
@@ -66,7 +66,7 @@ export const POST = v1Write<UnitCreateBody>({
     if (b.type !== undefined && !UNIT_TYPES.includes(b.type as string)) {
       throw new Error(`type must be one of: ${UNIT_TYPES.join(', ')}`)
     }
-    if (b.status !== undefined && !UNIT_STATUSES.includes(b.status as string)) {
+    if (b.status !== undefined && !(UNIT_STATUSES as readonly string[]).includes(b.status as string)) {
       throw new Error(`status must be one of: ${UNIT_STATUSES.join(', ')}`)
     }
     return {

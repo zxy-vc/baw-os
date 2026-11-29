@@ -7,6 +7,7 @@ import { POST as createReservation } from '@/app/api/v1/reservations/route'
 import { PATCH as cancelReservation } from '@/app/api/v1/reservations/[id]/route'
 import { PATCH as patchIncident } from '@/app/api/v1/incidents/[id]/route'
 import { PATCH as patchTask } from '@/app/api/v1/tasks/[id]/route'
+import { PATCH as patchUnit } from '@/app/api/v1/units/[id]/route'
 
 const fixture = vi.hoisted(() => ({ db: null as ReturnType<typeof makeFakeSupabase> | null }))
 vi.mock('@/lib/supabase', () => ({ createServiceClient: () => fixture.db }))
@@ -282,6 +283,61 @@ describe('PATCH /v1/tasks/:id', () => {
     expect(approval).toMatchObject({ org_id: 'org-a', action_type: body.action, payload: { id: A } })
     expect((await executeApproval(approval, { ...body, id: B })).ok).toBe(false)
     expect((await executeApproval(approval, { ...body, id: A, org_id: 'org-b' })).ok).toBe(false)
+    expect((await executeApproval(approval)).ok).toBe(true)
+  })
+})
+
+describe('PATCH /v1/units/:id', () => {
+  const metadata = { action: 'unit.update_metadata', notes: 'Pasillo interior', amenities: ['Wifi'] }
+  const status = { action: 'unit.update_status', status: 'maintenance' }
+  const pricing = { action: 'unit.update_pricing', base_rate_mxn: 1400, cleaning_fee_mxn: 0 }
+  const patch = (body: unknown, id = A, options?: Parameters<typeof request>[2]) =>
+    patchUnit(request(`units/${id}`, body, options))
+
+  it('exige credencial y scope y audita metadata AUTO solo una vez', async () => {
+    expect((await patch(metadata, A, { token: null })).status).toBe(401)
+    tables.agent_credentials[0].scopes = ['units:read']
+    expect((await patch(metadata)).status).toBe(403)
+    tables.agent_credentials[0].scopes = ['units:write']
+    expect((await patch(metadata, B, { key: 'other-org' })).status).toBe(404)
+    expect((await patch({ ...metadata, base_rate_mxn: 1400 }, A, { key: 'price-field' })).status).toBe(400)
+    expect((await patch({ ...metadata, status: 'maintenance' }, A, { key: 'status-field' })).status).toBe(400)
+    const ok = await patch(metadata)
+    expect(ok.status).toBe(200)
+    expect(await (await patch(metadata)).json()).toEqual(await ok.json())
+    expectAudit(metadata.action)
+    expect(tables.agent_actions).toHaveLength(1)
+    expect(tables.units[0]).toMatchObject({ notes: metadata.notes, amenities: metadata.amenities })
+    expect(tables.units[1]).toEqual({ id: B, org_id: 'org-b', archived_at: null })
+  })
+
+  it.each([status, pricing])('requiere aprobación de $action aun con L4 y trigger humano', async (body) => {
+    Object.assign(tables.agent_policies[0], { autonomy_level: 4, per_action: { [body.action]: 'AUTO' } })
+    expect((await patch(body, B, { key: 'other-org', trigger: 'human' })).status).toBe(404)
+    expect((await patch(body, A, { trigger: 'human' })).status).toBe(202)
+    expect((await patch(body)).status).toBe(202)
+    expect(tables.agent_actions).toHaveLength(0)
+    expect(tables.units[0]).not.toHaveProperty('updated_at')
+    expect(tables.agent_approvals).toHaveLength(1)
+    const approval = tables.agent_approvals[0]
+    expect(approval).toMatchObject({ org_id: 'org-a', action_type: body.action, payload: { id: A } })
+    expect((await executeApproval(approval, { ...body, id: B })).ok).toBe(false)
+    expect((await executeApproval(approval, { ...body, id: A, action: metadata.action })).ok).toBe(false)
+    expect((await executeApproval(approval)).ok).toBe(true)
+    const { action, ...changes } = body
+    expect(tables.units[0]).toMatchObject(changes)
+    expect(tables.units[1]).toEqual({ id: B, org_id: 'org-b', archived_at: null })
+  })
+
+  it('respeta DISABLED y permite encolar metadata con la política de la org', async () => {
+    tables.agent_policies[0].autonomy_level = 0
+    expect((await patch(status)).status).toBe(403)
+    expect(tables.agent_approvals).toHaveLength(0)
+    tables.agent_policies[0].autonomy_level = 1
+    expect((await patch(metadata, A, { key: 'metadata' })).status).toBe(202)
+    const approval = tables.agent_approvals[0]
+    expect((await executeApproval(approval, { id: A, status: 'occupied' })).ok).toBe(false)
+    expect((await executeApproval(approval, { ...metadata, id: B })).ok).toBe(false)
     expect((await executeApproval(approval)).ok).toBe(true)
   })
 })
