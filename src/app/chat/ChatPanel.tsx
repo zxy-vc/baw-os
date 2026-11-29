@@ -58,12 +58,23 @@ export default function ChatPanel({ dark = false, onClose }: { dark?: boolean; o
   const [picking, setPicking] = useState(false)
   const scrollRef = useRef<HTMLDivElement>(null)
 
+  const selectedIdRef = useRef<string | null>(null)
+  selectedIdRef.current = selectedId
+
   const loadConversations = useCallback(async () => {
     try {
       const res = await fetch('/api/chat/conversations')
       const json = await res.json()
       if (json.success) {
-        setConversations(json.data.conversations)
+        // La API devuelve solo los 100 hilos más recientes: si el hilo abierto
+        // sale de esa ventana, conservamos su último estado conocido (si no, su
+        // ausencia se leería como «disponible» y reaparecería el composer).
+        setConversations((prev) => {
+          const open = selectedIdRef.current
+          const next: Conversation[] = json.data.conversations
+          const kept = open && !next.some((cv) => cv.id === open) ? prev.find((cv) => cv.id === open) : undefined
+          return kept ? [...next, kept] : next
+        })
         setAgents(json.data.agents)
         setCanSend(json.data.can_send !== false)
       }

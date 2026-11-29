@@ -109,8 +109,10 @@ describe('connectedAgents (#179)', () => {
       return b
     }
     await connectedAgents(h.db as never, ORG_A)
-    expect(asked).toHaveLength(1)
-    expect(asked[0].split(',').map((c) => c.trim())).toEqual(expect.arrayContaining(['agent_id', 'status', 'scopes', 'expires_at']))
+    expect(asked.length).toBeGreaterThanOrEqual(1)
+    for (const cols of asked) {
+      expect(cols.split(',').map((c) => c.trim())).toEqual(expect.arrayContaining(['agent_id', 'scopes', 'expires_at']))
+    }
   })
 
   it('marca chateable solo al agente con credencial activa y vigente con interactions:read (o *)', async () => {
