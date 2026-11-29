@@ -7,13 +7,17 @@
 // idempotency_key) de la tabla. Dos reintentos simultáneos con la misma clave:
 // uno gana la reserva y ejecuta; el otro recibe 409 idempotency_in_progress (o,
 // si el primero ya terminó, la respuesta guardada). Al terminar, el ganador
-// guarda la respuesta en su reserva; si fue un 5xx o una excepción, la libera
-// para que un reintento pueda ejecutar.
+// guarda la respuesta en su reserva. La reserva solo se LIBERA si está probado
+// que no empezó ningún efecto (p.ej. DISABLED, o una excepción antes de
+// ejecutar); el handler decide eso (handler.ts, effectStarted).
 //
-// Semántica «a lo más una vez»: una reserva en curso no caduca sola antes de
-// 24h. Si la función muere a media ejecución (timeout), no se sabe si el efecto
-// ocurrió, así que la misma clave responde 409 en vez de re-ejecutar; el agente
-// puede reintentar con otra clave si de verdad quiere repetir.
+// Semántica «a lo más una vez»: una reserva en curso nunca se retoma sola, ni
+// al vencer. Si la llamada terminó en 5xx después de intentar el efecto, o la
+// función murió a media ejecución, no se sabe si el efecto ocurrió: la misma
+// clave responde 409 en vez de re-ejecutar; el agente revisa y, si de verdad
+// quiere repetir, usa otra clave. Una clave TERMINADA y vencida (24h) sí se
+// puede reutilizar: se borra con compare-and-swap y se reserva en una fila
+// nueva (id nuevo), así un dueño anterior tardío no puede escribir en ella.
 
 import { NextRequest, NextResponse } from 'next/server'
 import { createServiceClient } from '@/lib/supabase'
@@ -109,7 +113,7 @@ export async function checkIdempotency(
     // 2. La clave ya existe: decidir con la fila guardada.
     const { data: existing, error: readErr } = await supabase
       .from('idempotency_keys')
-      .select('id, request_hash, response_status, response_body, expires_at')
+      .select('id, endpoint, method, request_hash, response_status, response_body, expires_at')
       .eq('org_id', ctx.orgId)
       .eq('agent_id', ctx.agentId)
       .eq('idempotency_key', key)
@@ -119,27 +123,32 @@ export async function checkIdempotency(
 
     const row = existing as {
       id: string
+      endpoint: string
+      method: string
       request_hash: string
       response_status: number
       response_body: unknown
       expires_at: string
     }
 
-    // 3. Expirada: tomarla con compare-and-swap sobre expires_at (solo un
-    //    reintento concurrente gana; los demás vuelven a evaluar).
+    // 3. Vencida. Una reserva EN CURSO no se retoma nunca (su efecto es
+    //    incierto). Una terminada se borra con compare-and-swap (misma fila,
+    //    mismo vencimiento, mismo estado) y se vuelve a reservar con INSERT:
+    //    fila nueva, id nuevo, y el UNIQUE decide entre reintentos concurrentes.
     if (new Date(row.expires_at).getTime() < Date.now()) {
-      const { data: taken } = await supabase
+      if (row.response_status === IDEMPOTENCY_IN_PROGRESS) return { inProgress: true }
+      await supabase
         .from('idempotency_keys')
-        .update(placeholder(ctx, key, bodyHash))
+        .delete()
         .eq('id', row.id)
         .eq('expires_at', row.expires_at)
-        .select('id')
-        .maybeSingle()
-      if (taken) return { hit: false, key, bodyHash, reservationId: row.id }
+        .eq('response_status', row.response_status)
       continue
     }
 
-    // Mismo key + body distinto = conflict
+    // Misma clave en otro endpoint/método, o con otro body = conflict (no se
+    // devuelve la respuesta de otra operación).
+    if (row.endpoint !== ctx.endpoint || row.method !== ctx.method) return { conflict: true }
     if (row.request_hash !== bodyHash) return { conflict: true }
     // Otra llamada con esta clave sigue en curso.
     if (row.response_status === IDEMPOTENCY_IN_PROGRESS) return { inProgress: true }
@@ -163,8 +172,8 @@ function reservationFilter<T extends { eq: (k: string, v: unknown) => T }>(
 }
 
 /**
- * Guarda la respuesta en la reserva de esta llamada. Un 5xx no se cachea: se
- * libera la reserva para que un reintento pueda ejecutar.
+ * Guarda la respuesta (< 500) en la reserva de esta llamada. Lanza si no pudo:
+ * el llamador deja entonces la reserva en curso (no la libera).
  */
 export async function persistIdempotency(
   ctx: IdempotencyContext,
@@ -173,10 +182,10 @@ export async function persistIdempotency(
   responseBody: unknown
 ): Promise<void> {
   if (!miss.reservationId || !miss.key) return
-  if (responseStatus >= 500) return releaseIdempotency(ctx, miss)
+  if (responseStatus >= 500) throw new Error('5xx responses are not cached')
 
   const supabase = createServiceClient()
-  await reservationFilter(
+  const { error } = await reservationFilter(
     supabase.from('idempotency_keys').update({
       response_status: responseStatus,
       response_body: responseBody as object,
@@ -185,9 +194,13 @@ export async function persistIdempotency(
     ctx,
     miss
   )
+  if (error) throw error
 }
 
-/** Libera la reserva (sin respuesta que guardar). Solo borra el marcador en curso. */
+/**
+ * Libera la reserva. SOLO cuando está probado que no empezó ningún efecto.
+ * Solo borra el marcador en curso de ESTA reserva (por id).
+ */
 export async function releaseIdempotency(ctx: IdempotencyContext, miss: IdempotencyMiss): Promise<void> {
   if (!miss.reservationId || !miss.key) return
   const supabase = createServiceClient()

@@ -71,11 +71,15 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
     resolvedBy: auth.userId,
     resolutionNote: body.resolution_note ?? null,
   })
-  if (!denied) {
-    return NextResponse.json(
-      { success: false, error: { code: 'invalid_state', message: 'approval is no longer pending, cannot deny' } },
-      { status: 409 }
-    )
+  if (denied !== 'denied') {
+    const map = {
+      not_found: [404, 'not_found', 'approval not found'],
+      not_pending: [409, 'invalid_state', 'approval is no longer pending, cannot deny'],
+      expired: [410, 'expired', 'approval expired'],
+      error: [500, 'query_error', 'could not deny the approval; it may still be pending'],
+    } as const
+    const [status, code, message] = map[denied]
+    return NextResponse.json({ success: false, error: { code, message } }, { status })
   }
 
   return NextResponse.json({

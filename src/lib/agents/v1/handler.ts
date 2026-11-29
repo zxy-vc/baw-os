@@ -186,20 +186,25 @@ export function v1Write<TBody = Record<string, unknown>>(opts: {
     }
     const miss: IdempotencyMiss = idem
 
-    // Toda salida desde aquí pasa por finish(): guarda la respuesta en la
-    // reserva, o la libera si no hay nada que guardar (5xx, DISABLED). Si
-    // guardar falla después del efecto, la reserva queda «en curso» y la misma
-    // clave responde 409 en vez de re-ejecutar (a lo más una vez).
+    // Toda salida desde aquí pasa por finish(). Reglas (a lo más una vez):
+    //  - antes de intentar el efecto (effectStarted=false), si no hay nada que
+    //    guardar (DISABLED, excepción): se LIBERA la reserva;
+    //  - después de intentarlo, un 5xx es incierto (p.ej. el INSERT se confirmó
+    //    y se perdió la respuesta): la reserva queda «en curso» y la misma clave
+    //    responde 409, nunca re-ejecuta;
+    //  - una respuesta < 500 se guarda; si guardarla falla, queda «en curso».
+    let effectStarted = false
     const finish = async (response: NextResponse, cache = true): Promise<NextResponse> => {
       if (!miss.reservationId) return response
-      if (!cache || response.status >= 500) {
+      if (!effectStarted && (!cache || response.status >= 500)) {
         await releaseIdempotency(idCtx, miss)
         return response
       }
+      if (response.status >= 500) return response
       try {
         await persistIdempotency(idCtx, miss, response.status, await response.clone().json())
       } catch {
-        // ver arriba: la reserva queda en curso
+        // la reserva queda en curso
       }
       return response
     }
@@ -268,6 +273,7 @@ export function v1Write<TBody = Record<string, unknown>>(opts: {
       // REQUIRE_APPROVAL → encolar y devolver 202
       if (classification.classification === 'REQUIRE_APPROVAL') {
         const supabase = createServiceClient()
+        effectStarted = true
         const { data: approval, error: insertErr } = await supabase
           .from('agent_approvals')
           .insert({
@@ -332,6 +338,7 @@ export function v1Write<TBody = Record<string, unknown>>(opts: {
       }
 
       let response: NextResponse
+      effectStarted = true
       try {
         response = await opts.handler({
           auth,
@@ -363,8 +370,8 @@ export function v1Write<TBody = Record<string, unknown>>(opts: {
 
       return finish(response)
     } catch (e) {
-      // Excepción inesperada (p.ej. la BD del clasificador): liberar y propagar.
-      await releaseIdempotency(idCtx, miss)
+      // Excepción inesperada: liberar solo si no empezó ningún efecto.
+      if (!effectStarted) await releaseIdempotency(idCtx, miss)
       throw e
     }
   })

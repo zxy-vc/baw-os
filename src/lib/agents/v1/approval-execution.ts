@@ -10,10 +10,14 @@
 //      bloquea la fila: solo un UPDATE concurrente la encuentra en 'pending';
 //      los demás no actualizan nada y responden «ya resuelta».
 //   2. Solo quien la reclamó ejecuta el dispatcher.
-//   3. Éxito: guarda el resultado. Falla limpia del dispatcher (ok:false, que
-//      no produjo efecto): la devuelve a 'pending' para reintentar, igual que
-//      antes. Excepción inesperada: NO la devuelve (no se sabe si hubo efecto):
-//      queda 'granted' con result.execution = 'unknown' para revisión humana.
+//   3. Éxito: guarda el resultado. Falla CONFIRMADA sin efecto (noEffect del
+//      dispatcher: validación previa o SQLSTATE de rechazo): la devuelve a
+//      'pending' para reintentar. Resultado INCIERTO (excepción, o error sin
+//      SQLSTATE: p.ej. se perdió la respuesta de un INSERT que pudo
+//      confirmarse): NO la devuelve; queda 'granted' con
+//      result.execution = 'unknown' para revisión humana.
+//   Si el UPDATE del reclamo se confirma pero se pierde su respuesta, releer la
+//   fila y encontrar NUESTRO claim basta para seguir (no queda huérfana).
 //   4. Auditoría (agent_runs + agent_actions) una sola vez, del que la reclamó.
 //
 // Semántica «a lo más una vez»: si guardar el resultado falla después del
@@ -38,9 +42,11 @@ export type ApprovalGrantOutcome =
   | { kind: 'not_found' }
   | { kind: 'not_pending'; status: string }
   | { kind: 'expired' }
-  | { kind: 'dispatch_failed'; approval: ApprovalRow; error: string }
+  /** Falla confirmada sin efecto. requeued=false: no se pudo devolver a 'pending' (queda bloqueada). */
+  | { kind: 'dispatch_failed'; approval: ApprovalRow; error: string; requeued: boolean }
+  /** Resultado incierto: queda 'granted' con result.execution='unknown' para revisión humana. */
   | { kind: 'dispatch_unknown'; approval: ApprovalRow; error: string }
-  | { kind: 'granted'; approval: ApprovalRow; dispatch: DispatchResult }
+  | { kind: 'granted'; approval: ApprovalRow; dispatch: DispatchResult; resultSaved: boolean; audited: boolean }
 
 export interface ApprovalGrantInput {
   approvalId: string
@@ -56,45 +62,85 @@ export interface ApprovalGrantInput {
   }
 }
 
-/** Resuelve (deniega) una aprobación solo si sigue en 'pending'. */
+type DB = ReturnType<typeof createServiceClient>
+
+async function readApproval(db: DB, approvalId: string, orgId: string | null) {
+  let read = db
+    .from('agent_approvals')
+    .select('id, org_id, agent_id, action_type, payload, status, expires_at')
+    .eq('id', approvalId)
+  if (orgId) read = read.eq('org_id', orgId)
+  const { data, error } = await read.maybeSingle()
+  if (error) throw error
+  return (data as ApprovalRow | null) ?? null
+}
+
+export type DenyOutcome = 'denied' | 'not_found' | 'not_pending' | 'expired' | 'error'
+
+/**
+ * Deniega una aprobación solo si sigue 'pending' y vigente (#182). Distingue
+ * no encontrada, ya resuelta, vencida y error de BD (que NO es «ya resuelta»).
+ */
 export async function denyPendingApproval(input: {
   approvalId: string
   orgId: string | null
   resolvedBy?: string | null
   resolvedByDiscordUser?: string | null
   resolutionNote?: string | null
-}): Promise<boolean> {
+}): Promise<DenyOutcome> {
   const db = createServiceClient()
-  let q = db
+  let approval: ApprovalRow | null
+  try {
+    approval = await readApproval(db, input.approvalId, input.orgId)
+  } catch {
+    return 'error'
+  }
+  if (!approval) return 'not_found'
+  if (approval.status !== 'pending') return 'not_pending'
+  const nowIso = new Date().toISOString()
+  if (new Date(approval.expires_at).getTime() < Date.now()) {
+    await db
+      .from('agent_approvals')
+      .update({ status: 'expired', resolved_at: nowIso })
+      .eq('id', approval.id)
+      .eq('status', 'pending')
+    return 'expired'
+  }
+  const { data } = await db
     .from('agent_approvals')
     .update({
       status: 'denied',
-      resolved_at: new Date().toISOString(),
+      resolved_at: nowIso,
       ...(input.resolvedBy !== undefined ? { resolved_by: input.resolvedBy } : {}),
       ...(input.resolvedByDiscordUser !== undefined
         ? { resolved_by_discord_user: input.resolvedByDiscordUser }
         : {}),
       ...(input.resolutionNote !== undefined ? { resolution_note: input.resolutionNote } : {}),
     })
-    .eq('id', input.approvalId)
+    .eq('id', approval.id)
+    .eq('org_id', approval.org_id)
     .eq('status', 'pending')
-  if (input.orgId) q = q.eq('org_id', input.orgId)
-  const { data } = await q.select('id').maybeSingle()
-  return !!data
+    .gt('expires_at', nowIso)
+    .select('id')
+    .maybeSingle()
+  if (data) return 'denied'
+  // Sin fila: ¿la ganó otra resolución, o falló la escritura? Releer decide.
+  try {
+    const now = await readApproval(db, approval.id, approval.org_id)
+    // Denegada (por esta llamada con respuesta perdida, o por otra): el resultado es el mismo.
+    if (now && now.status === 'denied') return 'denied'
+    if (now && now.status !== 'pending') return 'not_pending'
+  } catch {
+    return 'error'
+  }
+  return 'error'
 }
 
 export async function executeApprovalGrant(input: ApprovalGrantInput): Promise<ApprovalGrantOutcome> {
   const db = createServiceClient()
 
-  let read = db
-    .from('agent_approvals')
-    .select('id, org_id, agent_id, action_type, payload, status, expires_at')
-    .eq('id', input.approvalId)
-  if (input.orgId) read = read.eq('org_id', input.orgId)
-  const { data: found, error: readErr } = await read.maybeSingle()
-  if (readErr) throw readErr
-  if (!found) return { kind: 'not_found' }
-  const approval = found as ApprovalRow
+  const approval = await readApproval(db, input.approvalId, input.orgId)
+  if (!approval) return { kind: 'not_found' }
   if (approval.status !== 'pending') return { kind: 'not_pending', status: approval.status }
 
   const nowIso = new Date().toISOString()
@@ -127,15 +173,18 @@ export async function executeApprovalGrant(input: ApprovalGrantInput): Promise<A
     .gt('expires_at', nowIso)
     .select('id')
     .maybeSingle()
-  if (claimErr) throw claimErr
-  if (!claimed) {
-    // Otra resolución la tomó entre la lectura y el reclamo.
-    const { data: now } = await db
+  if (claimErr || !claimed) {
+    // Sin fila o con error: el UPDATE pudo confirmarse y perderse la respuesta.
+    // Releer decide: si la fila trae NUESTRO claim, somos dueños y seguimos.
+    const { data: now, error: rereadErr } = await db
       .from('agent_approvals')
-      .select('status')
+      .select('status, result')
       .eq('id', approval.id)
       .maybeSingle()
-    return { kind: 'not_pending', status: ((now as { status?: string } | null)?.status as string) ?? 'unknown' }
+    if (rereadErr) throw rereadErr
+    const row = now as { status?: string; result?: { claim?: string } | null } | null
+    const owned = row?.status === 'granted' && row.result?.claim === claim
+    if (!owned) return { kind: 'not_pending', status: row?.status ?? 'unknown' }
   }
 
   // 2. Solo el que reclamó ejecuta.
@@ -150,25 +199,25 @@ export async function executeApprovalGrant(input: ApprovalGrantInput): Promise<A
       resolvedBy: input.resolvedBy ?? null,
     })
   } catch (e) {
-    const error = e instanceof Error ? e.message : 'dispatch threw'
-    await db
+    dispatch = { ok: false, error: e instanceof Error ? e.message : 'dispatch threw' }
+  }
+
+  // 3a. Incierto (excepción, o ok:false sin noEffect): no se reintenta solo.
+  if (!dispatch.ok && !dispatch.noEffect) {
+    const error = dispatch.error || 'execution failed'
+    const { error: markErr } = await db
       .from('agent_approvals')
       .update({ result: { execution: 'unknown', claim, error } as object })
       .eq('id', approval.id)
       .eq('status', 'granted')
+    if (markErr) console.error('approval unknown-mark failed:', approval.id, markErr)
     await audit(db, input, approval, { ok: false, error })
     return { kind: 'dispatch_unknown', approval, error }
   }
 
-  // 3. Guardar resultado o devolver a 'pending' si el dispatcher falló limpio.
-  if (dispatch.ok) {
-    await db
-      .from('agent_approvals')
-      .update({ result: (dispatch.result || {}) as object })
-      .eq('id', approval.id)
-      .eq('status', 'granted')
-  } else {
-    await db
+  // 3b. Falla confirmada sin efecto: vuelve a 'pending' (solo si sigue siendo nuestra).
+  if (!dispatch.ok) {
+    const { data: requeued, error: requeueErr } = await db
       .from('agent_approvals')
       .update({
         status: 'pending',
@@ -179,25 +228,35 @@ export async function executeApprovalGrant(input: ApprovalGrantInput): Promise<A
       })
       .eq('id', approval.id)
       .eq('status', 'granted')
+      .select('id')
+      .maybeSingle()
+    if (requeueErr) console.error('approval requeue failed:', approval.id, requeueErr)
+    await audit(db, input, approval, dispatch)
+    return {
+      kind: 'dispatch_failed',
+      approval,
+      error: dispatch.error || 'execution failed',
+      requeued: !requeueErr && !!requeued,
+    }
   }
+
+  // 3c. Éxito: guardar resultado. Si falla, el efecto ya ocurrió y la fila no
+  //     está en 'pending': nadie la re-ejecuta; queda el marcador «en curso».
+  const { error: saveErr } = await db
+    .from('agent_approvals')
+    .update({ result: (dispatch.result || {}) as object })
+    .eq('id', approval.id)
+    .eq('status', 'granted')
+  if (saveErr) console.error('approval result save failed:', approval.id, saveErr)
 
   // 4. Auditoría, una vez.
-  await audit(db, input, approval, dispatch)
-
-  if (!dispatch.ok) {
-    return { kind: 'dispatch_failed', approval, error: dispatch.error || 'execution failed' }
-  }
-  return { kind: 'granted', approval, dispatch }
+  const audited = await audit(db, input, approval, dispatch)
+  return { kind: 'granted', approval, dispatch, resultSaved: !saveErr, audited }
 }
 
-async function audit(
-  db: ReturnType<typeof createServiceClient>,
-  input: ApprovalGrantInput,
-  approval: ApprovalRow,
-  dispatch: DispatchResult
-): Promise<void> {
+async function audit(db: DB, input: ApprovalGrantInput, approval: ApprovalRow, dispatch: DispatchResult): Promise<boolean> {
   const nowIso = new Date().toISOString()
-  const { data: run } = await db
+  const { data: run, error: runErr } = await db
     .from('agent_runs')
     .insert({
       org_id: approval.org_id,
@@ -216,19 +275,22 @@ async function audit(
     })
     .select('id')
     .single()
-
-  if (run) {
-    await db.from('agent_actions').insert({
-      run_id: (run as { id: string }).id,
-      org_id: approval.org_id,
-      agent_id: approval.agent_id,
-      action_type: approval.action_type,
-      entity_type: dispatch.entityType ?? null,
-      entity_id: dispatch.entityId ?? null,
-      status: dispatch.ok ? 'ok' : 'failed',
-      payload: (approval.payload || {}) as object,
-      result: (dispatch.result || {}) as object,
-      error: dispatch.error ?? null,
-    })
+  if (runErr || !run) {
+    console.error('approval audit (agent_runs) failed:', approval.id, runErr)
+    return false
   }
+  const { error: actionErr } = await db.from('agent_actions').insert({
+    run_id: (run as { id: string }).id,
+    org_id: approval.org_id,
+    agent_id: approval.agent_id,
+    action_type: approval.action_type,
+    entity_type: dispatch.entityType ?? null,
+    entity_id: dispatch.entityId ?? null,
+    status: dispatch.ok ? 'ok' : 'failed',
+    payload: (approval.payload || {}) as object,
+    result: (dispatch.result || {}) as object,
+    error: dispatch.error ?? null,
+  })
+  if (actionErr) console.error('approval audit (agent_actions) failed:', approval.id, actionErr)
+  return !actionErr
 }

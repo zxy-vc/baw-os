@@ -47,7 +47,10 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     orgId: auth.orgId,
     resolutionNote: bodyJson.resolution_note ?? null,
   })
-  if (!denied) return v1Error('invalid_state', 'approval is no longer pending, cannot deny', 409)
+  if (denied === 'not_found') return v1Error('not_found', `approval ${id} not found`, 404)
+  if (denied === 'not_pending') return v1Error('invalid_state', 'approval is no longer pending, cannot deny', 409)
+  if (denied === 'expired') return v1Error('expired', 'approval expired', 410)
+  if (denied === 'error') return v1Error('query_error', 'could not deny the approval; it may still be pending', 500)
 
   return v1Ok({
     approval_id: id,

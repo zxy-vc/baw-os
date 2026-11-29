@@ -52,7 +52,7 @@ import * as adminDenyRoute from '@/app/api/admin/approvals/[id]/deny/route'
 import * as discordRoute from '@/app/api/agents/discord-interactions/route'
 import { hashApiKey } from '@/lib/agents/auth'
 import { executeApprovalGrant } from '@/lib/agents/v1/approval-execution'
-import { IDEMPOTENCY_IN_PROGRESS } from '@/lib/agents/v1/idempotency'
+import { IDEMPOTENCY_IN_PROGRESS, checkIdempotency, persistIdempotency } from '@/lib/agents/v1/idempotency'
 
 const ORG_A = '00000000-0000-4000-8000-00000000000a'
 const AGENT = 'alicia-ops'
@@ -104,7 +104,15 @@ afterEach(() => {
   vi.unstubAllEnvs()
 })
 
-type Hook = (table: string, op: 'insert' | 'update', payload: Row) => 'fail' | 'throw' | 'delay' | void
+// fail: la BD no aplica y responde error sin SQLSTATE (incierto para el que llama).
+// reject: la BD rechaza con SQLSTATE 23514 (confirmado sin efecto).
+// commit: la escritura SÍ se aplica pero la respuesta se pierde (error sin SQLSTATE).
+// throw: excepción. delay: aplica normal pero tarde (para forzar solapamiento).
+type Hook = (
+  table: string,
+  op: 'insert' | 'update',
+  payload: Row
+) => 'fail' | 'reject' | 'commit' | 'throw' | 'delay' | void
 
 /** Inyecta fallas en inserts/updates de una tabla, sobre el Supabase en memoria. */
 function injectFaults(hook: Hook) {
@@ -115,13 +123,28 @@ function injectFaults(hook: Hook) {
       const wrap = (op: 'insert' | 'update', orig: (p: Row) => unknown) => (p: Row) => {
         const r = hook(table, op, p)
         if (!r) return orig(p)
+        if (r === 'commit') {
+          const inner = orig(p) as Record<string, (...a: unknown[]) => unknown>
+          const proxy: Record<string, unknown> = {}
+          for (const m of ['select', 'single', 'maybeSingle', 'eq', 'in', 'gt', 'lt']) {
+            proxy[m] = (...a: unknown[]) => {
+              if (typeof inner[m] === 'function') inner[m](...a)
+              return proxy
+            }
+          }
+          proxy.then = (res: (v: unknown) => unknown, rej: (e: unknown) => unknown) =>
+            (inner as unknown as PromiseLike<unknown>)
+              .then(() => ({ data: null, error: { message: 'respuesta perdida' } }))
+              .then(res, rej)
+          return proxy
+        }
         if (r === 'delay') {
           // Retrasa el efecto para que las llamadas concurrentes se solapen de verdad.
           const inner = orig(p) as Record<string, (...a: unknown[]) => unknown>
           const proxy: Record<string, unknown> = {}
-          for (const m of ['select', 'single', 'maybeSingle', 'eq', 'in']) {
+          for (const m of ['select', 'single', 'maybeSingle', 'eq', 'in', 'gt', 'lt']) {
             proxy[m] = (...a: unknown[]) => {
-              inner[m](...a)
+              if (typeof inner[m] === 'function') inner[m](...a)
               return proxy
             }
           }
@@ -132,7 +155,10 @@ function injectFaults(hook: Hook) {
         const outcome =
           r === 'throw'
             ? Promise.reject(new Error(`boom en ${table}.${op}`))
-            : Promise.resolve({ data: null, error: { code: 'XX000', message: `falla en ${table}.${op}` } })
+            : Promise.resolve({
+                data: null,
+                error: r === 'reject' ? { code: '23514', message: `rechazo en ${table}.${op}` } : { message: `falla en ${table}.${op}` },
+              })
         const chain: Record<string, unknown> = {}
         for (const m of ['select', 'single', 'maybeSingle', 'eq', 'in', 'gt', 'lt']) chain[m] = () => chain
         chain.then = (res: (v: unknown) => unknown, rej: (e: unknown) => unknown) => outcome.then(res, rej)
@@ -206,20 +232,36 @@ describe('#190 · dos reintentos simultáneos ejecutan una sola vez', () => {
     expect(tables.agent_approvals).toHaveLength(1)
   })
 
-  it('un 5xx libera la reserva: el reintento con la misma clave sí ejecuta', async () => {
-    let failOnce = true
+  it('INSERT confirmado con respuesta perdida (5xx) → la clave queda en curso; el reintento NO duplica', async () => {
+    let once = true
     injectFaults((table, op) => {
-      if (table === 'occupants' && op === 'insert' && failOnce) {
-        failOnce = false
-        return 'fail'
+      if (table === 'occupants' && op === 'insert' && once) {
+        once = false
+        return 'commit'
       }
     })
     const first = await createOccupant({ 'idempotency-key': 'k-5' })
     expect(first.status).toBe(500)
-    expect(tables.idempotency_keys).toHaveLength(0)
+    expect(tables.occupants).toHaveLength(1) // el efecto sí ocurrió
+    expect(tables.idempotency_keys[0]).toMatchObject({ response_status: IDEMPOTENCY_IN_PROGRESS })
     const retry = await createOccupant({ 'idempotency-key': 'k-5' })
-    expect(retry.status).toBe(200)
+    expect(retry.status).toBe(409)
+    expect((await retry.json()).error.code).toBe('idempotency_in_progress')
     expect(tables.occupants).toHaveLength(1)
+  })
+
+  it('encolar la aprobación con respuesta perdida tampoco libera la clave', async () => {
+    tables.agent_policies[0].per_action = {}
+    let once = true
+    injectFaults((table, op) => {
+      if (table === 'agent_approvals' && op === 'insert' && once) {
+        once = false
+        return 'commit'
+      }
+    })
+    expect((await createOccupant({ 'idempotency-key': 'k-5b' })).status).toBe(500)
+    expect((await createOccupant({ 'idempotency-key': 'k-5b' })).status).toBe(409)
+    expect(tables.agent_approvals).toHaveLength(1)
   })
 
   it('DISABLED no deja la clave ocupada', async () => {
@@ -257,6 +299,8 @@ describe('#190 · dos reintentos simultáneos ejecutan una sola vez', () => {
       org_id: ORG_A,
       agent_id: AGENT,
       idempotency_key: 'k-9',
+      endpoint: '/v1/occupants',
+      method: 'POST',
       request_hash: 'viejo',
       response_status: 200,
       response_body: { old: true },
@@ -274,7 +318,80 @@ describe('#190 · dos reintentos simultáneos ejecutan una sola vez', () => {
     expect(results.map((r) => r.status).sort()).toEqual([200, 409])
     expect(tables.occupants).toHaveLength(1)
     expect(tables.idempotency_keys).toHaveLength(1)
-    expect(tables.idempotency_keys[0]).toMatchObject({ id: 'idem-old', response_status: 200 })
+    // Fila nueva (id nuevo): el dueño anterior ya no puede tocarla.
+    expect(tables.idempotency_keys[0]).toMatchObject({ response_status: 200 })
+    expect(tables.idempotency_keys[0].id).not.toBe('idem-old')
+  })
+
+  it('un dueño anterior tardío no puede escribir ni borrar la reserva nueva', async () => {
+    tables.idempotency_keys.push({
+      id: 'idem-old',
+      org_id: ORG_A,
+      agent_id: AGENT,
+      idempotency_key: 'k-10',
+      endpoint: '/v1/occupants',
+      method: 'POST',
+      request_hash: 'viejo',
+      response_status: 200,
+      response_body: { old: true },
+      expires_at: new Date(Date.now() - 60_000).toISOString(),
+    })
+    const ctx = { orgId: ORG_A, agentId: AGENT, credentialId: 'cred-wrtr', endpoint: '/v1/occupants', method: 'POST' as const }
+    const req = new NextRequest('https://baw-os.test/x', { headers: { 'idempotency-key': 'k-10' } })
+    const fresh = await checkIdempotency(req, ctx, '{"name":"x"}')
+    expect(fresh).toMatchObject({ hit: false, reservationId: 'new-idempotency_keys' })
+    // El dueño de la generación anterior termina tarde: su id ya no existe.
+    await persistIdempotency(ctx, { hit: false, key: 'k-10', bodyHash: 'viejo', reservationId: 'idem-old' }, 200, { stale: true }).catch(() => {})
+    expect(tables.idempotency_keys).toHaveLength(1)
+    expect(tables.idempotency_keys[0]).toMatchObject({ id: 'new-idempotency_keys', response_status: IDEMPOTENCY_IN_PROGRESS })
+  })
+
+  it('una reserva en curso vencida (efecto incierto) nunca se retoma', async () => {
+    tables.idempotency_keys.push({
+      id: 'idem-stuck',
+      org_id: ORG_A,
+      agent_id: AGENT,
+      idempotency_key: 'k-11',
+      endpoint: '/v1/occupants',
+      method: 'POST',
+      request_hash: 'x',
+      response_status: IDEMPOTENCY_IN_PROGRESS,
+      response_body: { state: 'in_progress' },
+      expires_at: new Date(Date.now() - 60_000).toISOString(),
+    })
+    const res = await createOccupant({ 'idempotency-key': 'k-11' })
+    expect(res.status).toBe(409)
+    expect(tables.occupants).toHaveLength(0)
+  })
+
+  it('la misma clave en otro endpoint → 409 conflict (no devuelve la respuesta de otra operación)', async () => {
+    const ctx = { orgId: ORG_A, agentId: AGENT, credentialId: 'c', endpoint: '/v1/tasks', method: 'POST' as const }
+    expect((await createOccupant({ 'idempotency-key': 'k-12' }, 'Mismo')).status).toBe(200)
+    const req = new NextRequest('https://baw-os.test/x', { headers: { 'idempotency-key': 'k-12' } })
+    expect(await checkIdempotency(req, ctx, JSON.stringify({ name: 'Mismo' }))).toEqual({ conflict: true })
+  })
+
+  it('misma clave + misma prueba humana en paralelo → un AUTO, el otro 409, ninguna aprobación', async () => {
+    const INTERACTION = '10000000-0000-4000-8000-0000000000aa'
+    tables.agent_policies[0].per_action = {}
+    tables.agent_interactions.push({
+      id: INTERACTION,
+      agent_id: AGENT,
+      org_id: ORG_A,
+      channel: 'app',
+      interaction_type: 'chat_message',
+      status: 'deferred',
+      created_at: new Date(Date.now() - 60_000).toISOString(),
+      created_by_user_id: 'u-owner-a',
+      discord_user_id: null,
+      interaction_id: null,
+    })
+    injectFaults((table, op) => (table === 'occupants' && op === 'insert' ? 'delay' : undefined))
+    const headers = { 'idempotency-key': 'k-13', 'x-baw-trigger': 'human', 'x-baw-interaction-id': INTERACTION }
+    const results = await Promise.all([createOccupant(headers), createOccupant(headers)])
+    expect(results.map((r) => r.status).sort()).toEqual([200, 409])
+    expect(tables.occupants).toHaveLength(1)
+    expect(tables.agent_approvals).toHaveLength(0)
   })
 
   it('sin Idempotency-Key el comportamiento no cambia', async () => {
@@ -326,6 +443,8 @@ const approval = () => tables.agent_approvals.find((a) => a.id === APPROVAL)!
 describe('#182 · una sola ejecución por aprobación', () => {
   it('dos grants simultáneos desde la app → un efecto, una auditoría', async () => {
     seedApproval()
+    // Retrasar el reclamo hace que ambos lean 'pending' antes de que uno reclame.
+    injectFaults((table, op) => (table === 'agent_approvals' && op === 'update' ? 'delay' : undefined))
     const results = await Promise.all([adminGrant(), adminGrant()])
     expect(results.map((r) => r.status).sort()).toEqual([200, 409])
     expect(tables.occupants).toHaveLength(1)
@@ -334,13 +453,19 @@ describe('#182 · una sola ejecución por aprobación', () => {
     expect(approval()).toMatchObject({ status: 'granted', resolved_by: 'u-owner-a', result: { id: 'new-occupants' } })
   })
 
-  it('app + Discord + executeApprovalGrant a la vez → un solo efecto', async () => {
+  it('app + Discord + executeApprovalGrant a la vez → exactamente un éxito y un efecto', async () => {
     seedApproval()
-    await Promise.all([
+    injectFaults((table, op) => (table === 'agent_approvals' && op === 'update' ? 'delay' : undefined))
+    const [app, discord, direct] = await Promise.all([
       adminGrant(),
       discordClick('grant'),
       executeApprovalGrant({ approvalId: APPROVAL, orgId: ORG_A, audit: { triggeredBy: 'agent', resolvedVia: 'api' } }),
     ])
+    const discordText = (await discord.json()).data.content as string
+    const wins = [app.status === 200, /aprobada\*\* y ejecutada/.test(discordText), direct.kind === 'granted']
+    expect(wins.filter(Boolean)).toHaveLength(1)
+    if (app.status !== 200) expect(app.status).toBe(409)
+    if (direct.kind !== 'granted') expect(direct.kind).toBe('not_pending')
     expect(tables.occupants).toHaveLength(1)
     expect(tables.agent_actions).toHaveLength(1)
     expect(approval().status).toBe('granted')
@@ -400,6 +525,72 @@ describe('#182 · una sola ejecución por aprobación', () => {
     h.db = baseDb
     expect((await adminGrant()).status).toBe(409)
     expect(tables.occupants).toHaveLength(0)
+  })
+
+  it('INSERT del dispatcher confirmado con respuesta perdida → incierto: NO vuelve a pending ni se re-ejecuta', async () => {
+    seedApproval()
+    let once = true
+    injectFaults((table, op) => {
+      if (table === 'occupants' && op === 'insert' && once) {
+        once = false
+        return 'commit'
+      }
+    })
+    const first = await adminGrant()
+    expect(first.status).toBe(500)
+    expect((await first.json()).error.code).toBe('dispatch_unknown')
+    expect(approval()).toMatchObject({ status: 'granted', result: expect.objectContaining({ execution: 'unknown' }) })
+    expect((await adminGrant()).status).toBe(409)
+    expect((await adminDeny()).status).toBe(409)
+    expect(tables.occupants).toHaveLength(1)
+  })
+
+  it('rechazo confirmado de la BD (SQLSTATE 23xxx) → vuelve a pending; el reintento ejecuta una vez', async () => {
+    seedApproval()
+    let once = true
+    injectFaults((table, op) => {
+      if (table === 'occupants' && op === 'insert' && once) {
+        once = false
+        return 'reject'
+      }
+    })
+    expect((await adminGrant()).status).toBe(500)
+    expect(approval().status).toBe('pending')
+    expect((await adminGrant()).status).toBe(200)
+    expect(tables.occupants).toHaveLength(1)
+  })
+
+  it('reclamo confirmado con respuesta perdida → se recupera por claim y ejecuta una sola vez', async () => {
+    seedApproval()
+    let once = true
+    injectFaults((table, op, p) => {
+      if (table === 'agent_approvals' && op === 'update' && p.status === 'granted' && once) {
+        once = false
+        return 'commit'
+      }
+    })
+    expect((await adminGrant()).status).toBe(200)
+    expect(approval()).toMatchObject({ status: 'granted', result: { id: 'new-occupants' } })
+    expect((await adminGrant()).status).toBe(409)
+    expect(tables.occupants).toHaveLength(1)
+    expect(tables.agent_actions).toHaveLength(1)
+  })
+
+  it('Discord: denegar una aprobación vencida → «expiró» y queda expired', async () => {
+    seedApproval({ expires_at: new Date(Date.now() - 1000).toISOString() })
+    const body = await (await discordClick('deny')).json()
+    expect(body.data.content).toMatch(/expiró/)
+    expect(approval().status).toBe('expired')
+  })
+
+  it('deny con error de BD → 500 y la aprobación sigue pendiente (no dice «ya resuelta»)', async () => {
+    seedApproval()
+    injectFaults((table, op, p) => (table === 'agent_approvals' && op === 'update' && p.status === 'denied' ? 'fail' : undefined))
+    const res = await adminDeny()
+    expect(res.status).toBe(500)
+    const discord = await (await discordClick('deny')).json()
+    expect(discord.data.content).toMatch(/puede seguir pendiente/)
+    expect(approval().status).toBe('pending')
   })
 
   it('si guardar el resultado falla después del efecto, no se re-ejecuta (marcador en curso)', async () => {

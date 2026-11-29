@@ -287,8 +287,11 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
             orgId: null,
             resolvedByDiscordUser: discordUserId,
           })
-          if (!denied) {
-            return ephemeralMessage('⚠️ Esta solicitud ya no está pendiente (no existe, expiró o ya se resolvió).')
+          if (denied === 'not_found') return ephemeralMessage('⚠️ Aprobación no encontrada.')
+          if (denied === 'not_pending') return ephemeralMessage('⚠️ Esta solicitud ya no está pendiente (ya se resolvió).')
+          if (denied === 'expired') return ephemeralMessage('⚠️ La solicitud expiró antes de resolverse.')
+          if (denied === 'error') {
+            return ephemeralMessage('⚠️ No se pudo denegar por un error. La solicitud puede seguir pendiente: intenta de nuevo.')
           }
           return NextResponse.json({
             type: InteractionResponseType.UPDATE_MESSAGE,
@@ -317,7 +320,9 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
             return ephemeralMessage('⚠️ La solicitud expiró antes de resolverse.')
           case 'dispatch_failed':
             return ephemeralMessage(
-              `⚠️ Aprobación recibida pero la ejecución falló: ${outcome.error}. La solicitud sigue pendiente.`
+              outcome.requeued
+                ? `⚠️ Aprobación recibida pero la ejecución falló: ${outcome.error}. No se ejecutó nada; la solicitud sigue pendiente.`
+                : `⚠️ La ejecución falló (${outcome.error}) y no se pudo devolver a pendiente. No se ejecutó nada; revisa la solicitud en BaW OS.`
             )
           case 'dispatch_unknown':
             return ephemeralMessage(
