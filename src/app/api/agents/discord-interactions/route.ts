@@ -255,17 +255,9 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
 
   // ── 4. MESSAGE_COMPONENT (botones Aprobar/Denegar) ────────
   if (interaction.type === InteractionType.MESSAGE_COMPONENT) {
-    const agentId = resolveAgentId(interaction)
     const customId = interaction.data?.custom_id ?? ''
 
-    await logInteraction(
-      interaction,
-      agentId,
-      'MESSAGE_COMPONENT',
-      JSON.parse(rawBody) as Record<string, unknown>
-    )
-
-    // Procesamos aprobaciones inline (mismo contrato que /v1/approvals/:id/grant|deny)
+    // Las aprobaciones se resuelven aquí y quedan fuera de la cola del agente.
     const isApprovalComponent =
       customId.startsWith('baw:approval:') || customId.split(':')[2] === 'approval'
     if (isApprovalComponent) {
@@ -274,12 +266,16 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         return ephemeralMessage('⚠️ ID de aprobación inválido.')
       }
       const { action, approvalId } = parsed
+      const discordUserId = interaction.guild_id
+        ? interaction.member?.user?.id
+        : interaction.user?.id
+      const unauthorized = 'No estás autorizado para aprobar'
+      if (typeof discordUserId !== 'string' || !/^[1-9][0-9]{0,19}$/.test(discordUserId)) {
+        return ephemeralMessage(unauthorized)
+      }
 
       try {
         const supabase = createServiceClient()
-        const discordUserId =
-          interaction.member?.user?.id ?? interaction.user?.id ?? 'unknown'
-        const nowIso = new Date().toISOString()
 
         const { data: approval, error: loadError } = await supabase
           .from('agent_approvals')
@@ -288,9 +284,23 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
           .maybeSingle()
 
         if (loadError) throw loadError
-        if (!approval) {
-          return ephemeralMessage('⚠️ Aprobación no encontrada.')
+        if (!approval) return ephemeralMessage(unauthorized)
+
+        const orgId = approval.org_id as string
+        const { data: approver, error: approverError } = await supabase
+          .from('discord_approvers')
+          .select('discord_user_id')
+          .eq('org_id', orgId)
+          .eq('discord_user_id', discordUserId)
+          .maybeSingle()
+
+        if (approverError) {
+          console.error('Discord approval authorization failed:', approverError)
+          return ephemeralMessage(unauthorized)
         }
+        if (!approver) return ephemeralMessage(unauthorized)
+
+        const nowIso = new Date().toISOString()
         if (approval.status !== 'pending') {
           return ephemeralMessage(
             `⚠️ Esta solicitud ya fue resuelta (estado: ${approval.status}).`
@@ -301,6 +311,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
             .from('agent_approvals')
             .update({ status: 'expired', resolved_at: nowIso })
             .eq('id', approvalId)
+            .eq('org_id', orgId)
             .eq('status', 'pending')
           return ephemeralMessage('⚠️ La solicitud expiró antes de resolverse.')
         }
@@ -314,6 +325,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
               resolved_by_discord_user: discordUserId,
             })
             .eq('id', approvalId)
+            .eq('org_id', orgId)
             .eq('status', 'pending') // Solo pendientes — previene doble-click
           if (error) throw error
 
@@ -329,7 +341,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         // grant: ejecutar la acción aprobada vía dispatcher
         const dispatch = await dispatchApprovedAction({
           approvalId,
-          orgId: approval.org_id as string,
+          orgId,
           agentId: approval.agent_id as string,
           actionType: approval.action_type as string,
           payload: (approval.payload as Record<string, unknown>) || {},
@@ -337,7 +349,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         })
 
         // Persistir resolución (si dispatch falla, mantenemos pending para retry)
-        await supabase
+        const { error: resolveError } = await supabase
           .from('agent_approvals')
           .update({
             status: dispatch.ok ? 'granted' : 'pending',
@@ -348,7 +360,9 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
               : ({ error: dispatch.error } as object),
           })
           .eq('id', approvalId)
+          .eq('org_id', orgId)
           .eq('status', 'pending')
+        if (resolveError) throw resolveError
 
         // Audit como agent_run + agent_action (mismo patrón que /v1 grant)
         const { data: run } = await supabase
@@ -407,6 +421,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     }
 
     // Otros componentes: deferred
+    const agentId = resolveAgentId(interaction)
+    await logInteraction(interaction, agentId, 'MESSAGE_COMPONENT', JSON.parse(rawBody))
     void dispatchAsync(interaction, agentId, rawBody)
     return NextResponse.json({
       type: InteractionResponseType.DEFERRED_UPDATE_MESSAGE,
