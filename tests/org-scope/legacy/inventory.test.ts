@@ -2,7 +2,6 @@
 // /api/units/[id]. Solo integración: API key + org explícita. Org A no lee ni
 // escribe lo de org B.
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { makeFakeSupabase } from '../../helpers/fake-supabase'
 import {
   ORG_A,
   ORG_B,
@@ -13,9 +12,12 @@ import {
   asOrg,
   snapshot,
   integrationGuards,
+  readFailureGuards,
   jsonWithoutB,
   type CallInit,
+  trackedDb,
   type Tables,
+  type Tracked,
 } from './fixtures'
 
 const h = vi.hoisted(() => ({
@@ -47,6 +49,7 @@ import * as unitsRoute from '@/app/api/units/route'
 import * as unitRoute from '@/app/api/units/[id]/route'
 
 let tables: Tables
+let tracked: Tracked
 
 function loginAs(id: string | null, activeOrg?: string) {
   h.user = id ? { id } : null
@@ -59,10 +62,11 @@ beforeEach(() => {
   process.env.BAWOS_API_KEY_ORG_IDS = KEY_ORGS
   loginAs(null)
   tables = seedTables()
-  h.db = makeFakeSupabase(tables)
+  tracked = trackedDb(tables)
+  h.db = tracked.db
 })
 
-const guardCtx = (call: (init: CallInit) => Promise<Response>) => ({ call, tables: () => tables, loginAs })
+const guardCtx = (call: (init: CallInit) => Promise<Response>) => ({ call, tables: () => tables, db: () => tracked, loginAs })
 const unitById = (id: string) => tables.units.find((u) => u.id === id)
 
 describe('GET /api/health', () => {
@@ -105,6 +109,18 @@ describe('POST /api/units', () => {
   const call = (init: CallInit) =>
     unitsRoute.POST(buildRequest('POST', '/api/units', { body: valid, ...init }))
   integrationGuards(guardCtx(call))
+  readFailureGuards(guardCtx(call), ['buildings'])
+
+  it('acepta TODOS los campos de la lista blanca', async () => {
+    const all = {
+      number: 'A-200', floor: 2, type: 'LTR', status: 'available', area_m2: 60, bedrooms: 2, bathrooms: 1,
+      amenities: ['wifi'], notes: 'n', title: 't', description_short: 'ds', description_long: 'dl',
+      building_id: 'bld-a', parking_included: 1,
+    }
+    const res = await call({ ...asOrg(ORG_A), body: all })
+    expect(res.status).toBe(200)
+    expect(tables.units.at(-1)).toEqual({ id: 'new-units', ...all, org_id: ORG_A })
+  })
 
   it('crea la unidad en la org pedida, con los campos de la lista blanca', async () => {
     const res = await call(asOrg(ORG_A))
@@ -172,6 +188,18 @@ describe('PATCH /api/units/[id]', () => {
   const callId = (id: string, body: unknown = { status: 'maintenance' }) => (init: CallInit) =>
     unitRoute.PATCH(buildRequest('PATCH', `/api/units/${id}`, { body, ...init }), { params: { id } })
   integrationGuards(guardCtx(callId('unit-a')))
+  readFailureGuards(guardCtx(callId('unit-a', { building_id: 'bld-a' })), ['buildings'])
+
+  it('acepta TODOS los campos de la lista blanca', async () => {
+    const all = {
+      number: 'A-200', floor: 2, type: 'STR', status: 'available', area_m2: 60, bedrooms: 2, bathrooms: 1,
+      amenities: ['wifi'], notes: 'n', title: 't', description_short: 'ds', description_long: 'dl',
+      building_id: 'bld-a', parking_included: 1,
+    }
+    const res = await callId('unit-a', all)(asOrg(ORG_A))
+    expect(res.status).toBe(200)
+    expect(unitById('unit-a')).toEqual({ id: 'unit-a', org_id: ORG_A, ...all })
+  })
 
   it('unidad propia → se actualiza', async () => {
     const res = await callId('unit-a')(asOrg(ORG_A))

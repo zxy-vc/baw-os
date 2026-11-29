@@ -7,9 +7,8 @@
 // ajeno.
 import { NextRequest } from 'next/server'
 import { createServiceClient, apiError, apiOk } from '@/lib/api-auth'
-import { requireIntegrationCaller } from '@/lib/integration-auth'
-import { attachInOrg, CONTRACT_CHAIN_EMBED } from '@/lib/org-scoped-embed'
-import { findForeignRef } from '@/lib/agents/v1/org-refs'
+import { requireIntegrationCaller, rejectForeignRefs, readError } from '@/lib/integration-auth'
+import { attachInOrg, prepareEmbeds, CONTRACT_CHAIN_EMBED } from '@/lib/org-scoped-embed'
 import { logEvent } from '@/lib/webhooks'
 
 export async function GET(request: NextRequest) {
@@ -51,10 +50,21 @@ export async function POST(request: NextRequest) {
   }
 
   const supabase = createServiceClient()
-  const foreign = await findForeignRef(supabase, orgId, [
+  const rejected = await rejectForeignRefs(supabase, orgId, [
     { table: 'contracts', id: contract_id as string, field: 'contract_id' },
   ])
-  if (foreign) return apiError('Contract not found', 404)
+  if (rejected) return rejected
+
+  // El contrato (con su unidad y su ocupante) se lee ANTES de insertar. Si esa
+  // lectura falla no se registra ningún pago; una vez insertado ya no queda
+  // ninguna lectura que pueda responder 500 (el caller reintentaría y el pago
+  // quedaría duplicado).
+  let withChildren: Awaited<ReturnType<typeof prepareEmbeds>>
+  try {
+    withChildren = await prepareEmbeds(supabase, orgId, { contract_id }, [CONTRACT_CHAIN_EMBED])
+  } catch (e) {
+    return readError(e)
+  }
 
   const { data, error } = await supabase
     .from('payments')
@@ -86,10 +96,5 @@ export async function POST(request: NextRequest) {
     orgId,
   )
 
-  try {
-    const [payment] = await attachInOrg(supabase, orgId, [data], [CONTRACT_CHAIN_EMBED])
-    return apiOk(payment)
-  } catch (e) {
-    return apiError(e instanceof Error ? e.message : 'Error', 500)
-  }
+  return apiOk(withChildren(data))
 }

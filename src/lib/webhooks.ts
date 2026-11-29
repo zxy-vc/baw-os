@@ -28,17 +28,21 @@ export async function logEvent(
     console.error('[webhook] Event without org, not logged:', eventType)
     return
   }
-  const supabase = createServiceClient()
-
-  const { error } = await supabase.from('webhook_events').insert({
-    org_id: orgId,
-    event_type: eventType,
-    payload,
-    source: source || 'api',
-    read: false,
-  })
-
-  if (error) {
-    console.error('[webhook] Failed to log event:', eventType, error.message)
+  // Se llama DESPUÉS de una escritura confirmada: nunca debe convertir un éxito
+  // en 500 (el caller reintentaría la escritura).
+  try {
+    const supabase = createServiceClient()
+    const { error } = await supabase.from('webhook_events').insert({
+      org_id: orgId,
+      event_type: eventType,
+      payload,
+      source: source || 'api',
+      read: false,
+    })
+    if (error) {
+      console.error('[webhook] Failed to log event:', eventType, error.message)
+    }
+  } catch (e) {
+    console.error('[webhook] Failed to log event:', eventType, e instanceof Error ? e.message : e)
   }
 }

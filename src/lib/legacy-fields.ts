@@ -12,9 +12,17 @@
 //  - archived_at: el archivado va por /api/lifecycle (owner/admin);
 //  - atribución y estado que escribe el sistema: created_by_agent_id,
 //    signature_status, mifiel_document_id, stripe_*, guest_token, hold_*…;
-//  - la ficha pública y sus precios (units: slug, public_*, hero_url, *_rate_mxn,
-//    cleaning_fee_mxn, max_guests, min_nights, is_publicly_bookable): alimentan
-//    el motor de reservas público y se editan desde su propia UI.
+//  - de la ficha pública de la unidad: la bandera de publicación, las tarifas y
+//    los textos e imagen públicos (slug, public_*, hero_url, *_rate_mxn,
+//    cleaning_fee_mxn, max_guests, min_nights, is_publicly_bookable). Se editan
+//    desde su propia UI.
+//    OJO: `type`, `amenities` y `building_id` SÍ se aceptan (son inventario),
+//    y la ficha pública también los muestra o deriva de ellos. Quien edita una
+//    unidad publicada por esta API cambia esos datos en la ficha.
+//  - vínculos que estas rutas no validan y por eso no aceptan:
+//    expenses.provider_id, incidents.provider_id, reservations.occupant_id
+//    (en el PATCH) y contracts.engagement_id. Existen en el esquema; si una
+//    integración los necesita hay que agregarlos CON su validación de org.
 // Las FKs que sí se aceptan se validan contra la org en cada ruta.
 
 export const UNIT_FIELDS = [

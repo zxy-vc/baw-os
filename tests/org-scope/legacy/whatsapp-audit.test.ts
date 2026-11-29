@@ -4,7 +4,6 @@
 //
 // `fetch` está simulado: ningún mensaje sale a Meta ni a un webhook real.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { makeFakeSupabase } from '../../helpers/fake-supabase'
 import {
   ORG_A,
   ORG_B,
@@ -17,7 +16,9 @@ import {
   integrationGuards,
   jsonWithoutB,
   type CallInit,
+  trackedDb,
   type Tables,
+  type Tracked,
 } from './fixtures'
 
 const h = vi.hoisted(() => ({
@@ -50,6 +51,7 @@ import * as waNotificationsRoute from '@/app/api/notifications/whatsapp/route'
 import * as auditRoute from '@/app/api/audit/log/route'
 
 let tables: Tables
+let tracked: Tracked
 
 function loginAs(id: string | null, activeOrg?: string) {
   h.user = id ? { id } : null
@@ -62,7 +64,8 @@ beforeEach(() => {
   process.env.BAWOS_API_KEY_ORG_IDS = KEY_ORGS
   loginAs(null)
   tables = seedTables()
-  h.db = makeFakeSupabase(tables)
+  tracked = trackedDb(tables)
+  h.db = tracked.db
 })
 
 const fetchMock = vi.fn()
@@ -87,6 +90,7 @@ afterEach(() => {
 const guardCtx = (call: (init: CallInit) => Promise<Response>, acceptsSession = false) => ({
   call,
   tables: () => tables,
+  db: () => tracked,
   loginAs,
   acceptsSession,
 })
@@ -221,6 +225,10 @@ describe('POST /api/notifications/whatsapp', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1)
     expect(JSON.parse(fetchMock.mock.calls[0][1].body as string).phone).toBe('5215550000001')
     expect(tables.whatsapp_notifications[0]).toMatchObject({ org_id: ORG_A, status: 'sent' })
+    // El update del estado va por id Y por org (defensa en profundidad).
+    const update = tracked.queries.find((q) => q.table === 'whatsapp_notifications' && q.op === 'update')!
+    expect(update.eq).toContainEqual(['id', 'new-whatsapp_notifications'])
+    expect(update.eq).toContainEqual(['org_id', ORG_A])
   })
 })
 

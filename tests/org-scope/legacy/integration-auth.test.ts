@@ -5,7 +5,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { readFileSync, readdirSync, statSync } from 'node:fs'
 import path from 'node:path'
-import { makeFakeSupabase } from '../../helpers/fake-supabase'
 import {
   ORG_A,
   ORG_B,
@@ -16,7 +15,9 @@ import {
   KEY_ORGS,
   seedTables,
   buildRequest,
+  trackedDb,
   type Tables,
+  type Tracked,
 } from './fixtures'
 
 const h = vi.hoisted(() => ({
@@ -52,6 +53,7 @@ import {
 } from '@/lib/integration-auth'
 
 let tables: Tables
+let tracked: Tracked
 
 function loginAs(id: string | null, activeOrg?: string) {
   h.user = id ? { id } : null
@@ -64,7 +66,8 @@ beforeEach(() => {
   process.env.BAWOS_API_KEY_ORG_IDS = KEY_ORGS
   loginAs(null)
   tables = seedTables()
-  h.db = makeFakeSupabase(tables)
+  tracked = trackedDb(tables)
+  h.db = tracked.db
 })
 
 const get = (init: Parameters<typeof buildRequest>[2]) => buildRequest('GET', '/api/x', init)
@@ -110,23 +113,79 @@ describe('resolveExplicitOrgId', () => {
   })
 
   it.each([
-    ['UUID inexistente', { headers: { 'x-baw-org-id': ORG_MISSING } }, undefined],
-    ['slug inexistente', { headers: { 'x-baw-org-slug': 'nope' } }, undefined],
     ['id mal formado', { headers: { 'x-baw-org-id': 'baw' } }, undefined],
     ['id legacy "baw" en query', { query: 'org_id=baw' }, undefined],
     ['body org_id no string', {}, { org_id: 42 }],
     ['body org_id null', {}, { org_id: null }],
     ['body org_slug vacío', {}, { org_slug: '  ' }],
-  ])('selector inválido (%s) → 400', async (_name, init, body) => {
+    ['header válido + body org_id null', { headers: { 'x-baw-org-id': ORG_A } }, { org_id: null }],
+    ['header válido + body org_slug null', { headers: { 'x-baw-org-id': ORG_A } }, { org_slug: null }],
+    ['header válido + query org_id mal formado', { headers: { 'x-baw-org-id': ORG_A }, query: 'org_id=x' }, undefined],
+  ])('selector con sintaxis inválida (%s) → 400, aunque otro sea válido', async (_name, init, body) => {
     expect(await resolveExplicitOrgId(get(init), body as Record<string, unknown>)).toMatchObject({
       ok: false,
       status: 400,
     })
   })
 
-  it('un selector inválido NO se ignora aunque otro sea válido', async () => {
-    const res = await resolveExplicitOrgId(get({ headers: { 'x-baw-org-id': ORG_MISSING }, query: `org=${SLUG_A}` }))
+  it.each([
+    ['UUID inexistente', { headers: { 'x-baw-org-id': ORG_MISSING } }],
+    ['slug inexistente', { headers: { 'x-baw-org-slug': 'nope' } }],
+    ['UUID inexistente + slug válido', { headers: { 'x-baw-org-id': ORG_MISSING }, query: `org=${SLUG_A}` }],
+    ['id válido + slug inexistente', { headers: { 'x-baw-org-id': ORG_A, 'x-baw-org-slug': 'nope' } }],
+  ])('selector bien formado que no resuelve (%s) → 403: no se ignora ni revela si existe', async (_name, init) => {
+    expect(await resolveExplicitOrgId(get(init))).toMatchObject({ ok: false, status: 403 })
+  })
+
+  it.each([
+    ['?org_id repetido', `org_id=${ORG_A}&org_id=${ORG_B}`],
+    ['?org repetido', `org=${SLUG_A}&org=${SLUG_B}`],
+    ['?org_id + ?org de orgs distintas', `org_id=${ORG_A}&org=${SLUG_B}`],
+  ])('query con selectores contradictorios (%s) → 400: no gana el primero', async (_name, query) => {
+    const res = await resolveExplicitOrgId(get({ query }))
     expect(res).toMatchObject({ ok: false, status: 400 })
+    expect((res as { message: string }).message).toMatch(/organizaciones distintas/)
+  })
+
+  it('selector repetido que coincide → org A', async () => {
+    expect(
+      await resolveExplicitOrgId(get({ query: `org_id=${ORG_A}&org_id=${ORG_A.toUpperCase()}&org=${SLUG_A}` })),
+    ).toEqual({ ok: true, orgId: ORG_A })
+  })
+
+  it('una org fuera de la lista nunca se consulta: existente e inexistente responden igual', async () => {
+    process.env.BAWOS_API_KEY_ORG_IDS = ORG_A
+    const results = []
+    const inits: Parameters<typeof buildRequest>[2][] = [
+      { headers: { 'x-baw-org-id': ORG_B } },
+      { headers: { 'x-baw-org-id': ORG_MISSING } },
+      { headers: { 'x-baw-org-slug': SLUG_B } },
+      { headers: { 'x-baw-org-slug': 'nope' } },
+    ]
+    for (const init of inits) {
+      tracked.queries.length = 0
+      results.push(await resolveExplicitOrgId(get(init)))
+      for (const q of tracked.queries) {
+        expect(q.table).toBe('organizations')
+        expect(q.eq.some(([k]) => k === 'id')).toBe(false)
+        expect(q.in).toEqual([['id', [ORG_A]]])
+      }
+    }
+    expect(new Set(results.map((r) => JSON.stringify(r))).size).toBe(1)
+    expect(results[0]).toMatchObject({ ok: false, status: 403 })
+  })
+
+  it('con la lista vacía responde 403 sin consultar la base', async () => {
+    delete process.env.BAWOS_API_KEY_ORG_IDS
+    tracked.queries.length = 0
+    expect(
+      await resolveExplicitOrgId(get({ headers: { 'x-baw-org-id': ORG_A, 'x-baw-org-slug': SLUG_A } })),
+    ).toMatchObject({ ok: false, status: 403 })
+    expect(await resolveExplicitOrgId(get({ headers: { 'x-baw-org-slug': SLUG_A } }))).toMatchObject({
+      ok: false,
+      status: 403,
+    })
+    expect(tracked.queries).toEqual([])
   })
 
   it('BAWOS_API_KEY_ORG_IDS: la llave solo actúa sobre las orgs de la lista', async () => {
@@ -199,6 +258,20 @@ describe('requireIntegrationCaller', () => {
       { withBody: true },
     )
     expect((res as { response: Response }).response.status).toBe(400)
+  })
+
+  it('escritura sin withBody: el body, si viene, también aporta selectores de org', async () => {
+    const hdr = { 'x-baw-org-id': ORG_A }
+    const conflict = await requireIntegrationCaller(post({ key: LEGACY_KEY, headers: hdr, body: { org_id: ORG_B } }))
+    expect((conflict as { response: Response }).response.status).toBe(400)
+    const nullSel = await requireIntegrationCaller(post({ key: LEGACY_KEY, headers: hdr, body: { org_id: null } }))
+    expect((nullSel as { response: Response }).response.status).toBe(400)
+    const bodyOnly = await requireIntegrationCaller(post({ key: LEGACY_KEY, body: { org_id: ORG_A, x: 1 } }))
+    expect(bodyOnly).toEqual({ ok: true, via: 'integration', orgId: ORG_A, body: {} })
+    const noBody = await requireIntegrationCaller(post({ key: LEGACY_KEY, headers: hdr }))
+    expect(noBody).toMatchObject({ ok: true, orgId: ORG_A })
+    const garbage = await requireIntegrationCaller(post({ key: LEGACY_KEY, headers: hdr, body: '{nope' }))
+    expect((garbage as { response: Response }).response.status).toBe(400)
   })
 
   it('dos requests seguidos en el mismo proceso: cada uno recibe SU org (no hay estado pegajoso)', async () => {

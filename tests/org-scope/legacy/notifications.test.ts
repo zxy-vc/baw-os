@@ -3,7 +3,6 @@
 // integración), /api/notifications/unread-count (UI con sesión + integración)
 // y logEvent. Org A no lee ni escribe lo de org B.
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { makeFakeSupabase } from '../../helpers/fake-supabase'
 import {
   ORG_A,
   ORG_B,
@@ -16,7 +15,9 @@ import {
   integrationGuards,
   jsonWithoutB,
   type CallInit,
+  trackedDb,
   type Tables,
+  type Tracked,
 } from './fixtures'
 
 const h = vi.hoisted(() => ({
@@ -50,6 +51,7 @@ import * as unreadRoute from '@/app/api/notifications/unread-count/route'
 import { logEvent } from '@/lib/webhooks'
 
 let tables: Tables
+let tracked: Tracked
 
 function loginAs(id: string | null, activeOrg?: string) {
   h.user = id ? { id } : null
@@ -62,12 +64,14 @@ beforeEach(() => {
   process.env.BAWOS_API_KEY_ORG_IDS = KEY_ORGS
   loginAs(null)
   tables = seedTables()
-  h.db = makeFakeSupabase(tables)
+  tracked = trackedDb(tables)
+  h.db = tracked.db
 })
 
 const guardCtx = (call: (init: CallInit) => Promise<Response>, acceptsSession = false) => ({
   call,
   tables: () => tables,
+  db: () => tracked,
   loginAs,
   acceptsSession,
 })

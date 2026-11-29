@@ -2,7 +2,6 @@
 // y GET/POST /api/incidents. Solo integración: API key + org explícita. Org A no
 // lee ni escribe lo de org B.
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { makeFakeSupabase } from '../../helpers/fake-supabase'
 import {
   ORG_A,
   ORG_B,
@@ -13,9 +12,12 @@ import {
   asOrg,
   snapshot,
   integrationGuards,
+  readFailureGuards,
   jsonWithoutB,
   type CallInit,
+  trackedDb,
   type Tables,
+  type Tracked,
 } from './fixtures'
 
 const h = vi.hoisted(() => ({
@@ -47,6 +49,7 @@ import * as taskRoute from '@/app/api/tasks/[id]/route'
 import * as incidentsRoute from '@/app/api/incidents/route'
 
 let tables: Tables
+let tracked: Tracked
 
 function loginAs(id: string | null, activeOrg?: string) {
   h.user = id ? { id } : null
@@ -59,10 +62,11 @@ beforeEach(() => {
   process.env.BAWOS_API_KEY_ORG_IDS = KEY_ORGS
   loginAs(null)
   tables = seedTables()
-  h.db = makeFakeSupabase(tables)
+  tracked = trackedDb(tables)
+  h.db = tracked.db
 })
 
-const guardCtx = (call: (init: CallInit) => Promise<Response>) => ({ call, tables: () => tables, loginAs })
+const guardCtx = (call: (init: CallInit) => Promise<Response>) => ({ call, tables: () => tables, db: () => tracked, loginAs })
 const byId = (table: string, id: string) => tables[table].find((r) => r.id === id)!
 const ids = (rows: { id: string }[]) => rows.map((r) => r.id).sort()
 
@@ -80,6 +84,7 @@ describe('POST /api/tasks', () => {
   const valid = { title: 'Revisar', entity_type: 'unit', entity_id: 'unit-a' }
   const call = (init: CallInit) => tasksRoute.POST(buildRequest('POST', '/api/tasks', { body: valid, ...init }))
   integrationGuards(guardCtx(call))
+  readFailureGuards(guardCtx(call), ['units'])
 
   it('crea la tarea en la org pedida', async () => {
     const res = await call(asOrg(ORG_A))
@@ -160,6 +165,14 @@ describe('GET /api/incidents', () => {
     expect(json.data.find((i: { id: string }) => i.id === 'inc-a').unit).toEqual({ number: 'A-101', type: 'LTR' })
   })
 
+  it('la lectura de la unidad siempre pide su id (sin él no se podría emparejar) y filtra por org', async () => {
+    tracked.queries.length = 0
+    await call(asOrg(ORG_A))
+    const unitsQuery = tracked.queries.find((q) => q.table === 'units')!
+    expect(unitsQuery.columns!.split(',').map((c) => c.trim())).toEqual(['id', 'number', 'type'])
+    expect(unitsQuery.eq).toContainEqual(['org_id', ORG_A])
+  })
+
   it('incidencia propia sobre una unidad de otra org: la unidad llega en null', async () => {
     const json = await jsonWithoutB(await call(asOrg(ORG_A)))
     expect(json.data.find((i: { id: string }) => i.id === 'inc-a-xunit').unit).toBeNull()
@@ -175,6 +188,17 @@ describe('POST /api/incidents', () => {
   const call = (init: CallInit) =>
     incidentsRoute.POST(buildRequest('POST', '/api/incidents', { body: valid, ...init }))
   integrationGuards(guardCtx(call))
+  readFailureGuards(guardCtx(call), ['units', 'occupants'])
+
+  it('acepta TODOS los campos de la lista blanca', async () => {
+    const all = {
+      unit_id: 'unit-a', reported_by: 'occ-a', title: 'T', description: 'd', status: 'open', priority: 'low',
+      assigned_to: 'Luis', assigned_phone: '1', estimated_cost: 10, actual_cost: 12, resolved_at: '2026-11-20', notes: 'n',
+    }
+    const res = await call({ ...asOrg(ORG_A), body: all })
+    expect(res.status).toBe(200)
+    expect(tables.incidents.at(-1)).toEqual({ id: 'new-incidents', ...all, org_id: ORG_A })
+  })
 
   it('crea la incidencia en la org pedida y el evento en ESA org', async () => {
     const res = await call(asOrg(ORG_A))

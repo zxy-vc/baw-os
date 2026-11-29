@@ -7,9 +7,8 @@
 // embed) y `unit_id` debe ser de la org. El PATCH usa lista blanca de campos.
 import { NextRequest } from 'next/server'
 import { createServiceClient, apiError, apiOk } from '@/lib/api-auth'
-import { requireIntegrationCaller } from '@/lib/integration-auth'
-import { attachInOrg } from '@/lib/org-scoped-embed'
-import { findForeignRef } from '@/lib/agents/v1/org-refs'
+import { requireIntegrationCaller, rejectForeignRefs, readError } from '@/lib/integration-auth'
+import { attachInOrg, prepareEmbeds } from '@/lib/org-scoped-embed'
 import { RESERVATION_UNIT_EMBED as UNIT_EMBED, updateReservationInOrg } from '@/lib/legacy-reservations'
 
 export async function GET(request: NextRequest) {
@@ -59,8 +58,16 @@ export async function POST(request: NextRequest) {
   }
 
   const supabase = createServiceClient()
-  const foreign = await findForeignRef(supabase, orgId, [{ table: 'units', id: unit_id as string, field: 'unit_id' }])
-  if (foreign) return apiError('Unit not found', 404)
+  const rejected = await rejectForeignRefs(supabase, orgId, [{ table: 'units', id: unit_id as string, field: 'unit_id' }])
+  if (rejected) return rejected
+
+  // La unidad se lee ANTES de insertar (ver prepareEmbeds).
+  let withChildren: Awaited<ReturnType<typeof prepareEmbeds>>
+  try {
+    withChildren = await prepareEmbeds(supabase, orgId, { unit_id }, UNIT_EMBED)
+  } catch (e) {
+    return readError(e)
+  }
 
   const { data, error } = await supabase
     .from('reservations')
@@ -87,12 +94,7 @@ export async function POST(request: NextRequest) {
     .single()
 
   if (error) return apiError(error.message, 500)
-  try {
-    const [reservation] = await attachInOrg(supabase, orgId, [data], UNIT_EMBED)
-    return apiOk(reservation)
-  } catch (e) {
-    return apiError(e instanceof Error ? e.message : 'Error', 500)
-  }
+  return apiOk(withChildren(data))
 }
 
 export async function PATCH(request: NextRequest) {

@@ -20,7 +20,8 @@ Consecuencia: la org de un request dependía de qué había pasado antes en ese 
 
 Resultado:
 
-- **La UI casi no usa estos endpoints.** Lee y escribe con el cliente de Supabase del navegador (RLS). Con sesión solo llama a 6 rutas de la lista (sección 4).
+- **La UI casi no usa estos endpoints.** Lee y escribe con el cliente de Supabase del navegador (RLS). De los métodos que este PR migra, la UI con sesión solo llama a 5 (`unread-count`, los `DELETE` de `gastos` y `ancillary-charges`, `whatsapp/notify` y el sondeo a `whatsapp/send`), más `onboarding`, que ya era de sesión.
+- **Otros métodos de estas mismas rutas ya eran de sesión** antes de este PR y la UI sí los usa: los `DELETE` de `incidents` y `ancillary-assets` (#166) y `applications` (ver «Ya migrados» en la sección 4).
 - **Ningún cron los llama.** Los 4 crons de `vercel.json` son `/api/cron/*` con `CRON_SECRET`.
 - **El resto es integración pura**: la «Tier 2 Agent Interface» documentada en `/api-docs`, con `x-api-key`. En el repo no hay ningún caller. Si existe alguno, vive fuera (scripts o agentes antiguos). Los agentes actuales (Alicia, Hugo, Grok Bot) usan `/api/v1` y `/api/mcp`.
 
@@ -84,7 +85,7 @@ Leyenda de «Resolver»: **INT** = solo integración (llave + org explícita). *
 |---|---|---|---|
 | `GET /api/reservations` | Integración. La UI usa Supabase. | INT | Columna de org: `organization_id` (ver sección 5). |
 | `POST /api/reservations` | Integración. | INT | `unit_id` debe ser de la org. |
-| `PATCH /api/reservations` | Integración. | INT | Lista blanca (antes `update({ ...updates })`). |
+| `PATCH /api/reservations` | Integración. | INT | Lista blanca (antes `update({ ...updates })`). La unidad efectiva (la del body o la que ya tenía la reserva) debe ser de la org; si la reserva apunta a una unidad ajena responde 409 hasta que se corrija `unit_id`. |
 | `PATCH /api/reservations/[id]` | Integración. | INT | Igual. |
 
 ### Grupo 5 · Operación (tareas e incidencias)
@@ -133,6 +134,17 @@ Leyenda de «Resolver»: **INT** = solo integración (llave + org explícita). *
 | `POST /api/notifications/whatsapp` | Integración. | INT | El ocupante ya se buscaba dentro de la org. |
 | `POST /api/audit/log` | Integración. | INT | |
 
+### Ya migrados antes de este PR (no se tocan)
+
+Rutas de la lista del issue #72 que ya resolvían la org por sesión cuando empezó este PR.
+
+| Endpoint | Quién lo llama | Resolver | Notas |
+|---|---|---|---|
+| `GET/POST /api/applications` | **UI** (`src/app/applications/page.tsx:55,84`). | SES (`requireMemberCaller`, desde `e0d1d7b`) | Pendiente aparte: `unit_id` del POST no se valida contra la org, y las lecturas traen la unidad por embed (`unit:units(...)`), sin filtro de org en el hijo. |
+| `GET/PATCH /api/applications/[id]` | **UI** (`src/app/applications/[id]/page.tsx:48,71,95`). | SES | Mismo pendiente. |
+| `DELETE /api/contracts`, `/api/contacts`, `/api/incidents`, `/api/ancillary-assets` | **UI** (`maintenance/page.tsx:108`, `ancillary-assets/page.tsx:167`). | SES owner/admin (#166) | |
+| `POST /api/ledger` | — | SES con `finance.record_receipt` (#166) | |
+
 ### Grupo 9 · Onboarding y retiro del cache global
 
 | Punto | Quién lo llama | Resolver | Notas |
@@ -156,14 +168,21 @@ Las rutas de reservas y el conteo de `GET /api/contacts` ya usaban `organization
 
 1. **Org explícita obligatoria.** Sin `x-baw-org-id` (o equivalente) la respuesta es 400. Antes el request caía en la org cacheada.
    La org además debe estar en `BAWOS_API_KEY_ORG_IDS`; si la variable no está definida, la respuesta es 403.
-2. **Campos fuera de la lista blanca → 400** que nombra el campo, en los POST de `units`, `contracts`, `incidents`, `gastos`, `ancillary-assets` y `ancillary-charges`, y en los PATCH de `units/[id]`, `contacts` y `reservations`. Las listas están en `src/lib/legacy-fields.ts`. Quedan fuera, entre otros: `id`, `org_id`, timestamps, `archived_at`, atribución de agente, estado de firma y la ficha pública de la unidad con sus precios.
+2. **Campos fuera de la lista blanca → 400** que nombra el campo, en los POST de `units`, `contracts`, `incidents`, `gastos`, `ancillary-assets` y `ancillary-charges`, y en los PATCH de `units/[id]`, `contacts` y `reservations`. Las listas están en `src/lib/legacy-fields.ts`. Quedan fuera:
+   - `id`, `org_id` / `organization_id`, timestamps y `archived_at`;
+   - atribución de agente, estado de firma, `stripe_*`, `guest_token`, `hold_*`;
+   - de la ficha pública de la unidad: bandera de publicación, tarifas, textos e imagen. **Sí se aceptan `type`, `amenities` y `building_id`**, que son inventario y que la ficha pública también muestra;
+   - cuatro vínculos que estas rutas no validan: `provider_id` en gastos e incidencias, `occupant_id` en el PATCH de reservas y `engagement_id` en contratos. Si una integración los necesita, hay que agregarlos con su validación de org.
 3. **Referencias de otra org → 404.** Un `unit_id`, `occupant_id`, `contract_id`, `building_id` o `asset_id` que no sea de la org se rechaza antes de escribir.
 4. **Hijos de otra org → `null`.** Donde antes venía un embed (`unit`, `occupant`, `contract`, `building`, `asset`), si el hijo no es de la org llega `null`.
 5. **Id inexistente o de otra org → 404** en los PATCH y en los DELETE de `gastos` y `ancillary-charges`. Antes era 500 en los PATCH, y un «deleted» falso en esos DELETE.
+6. **Lecturas antes de escribir.** Cada POST y PATCH valida y lee todo lo que necesita antes de escribir. Si una lectura falla responde 500 y no guarda nada; nunca un 404 de «referencia no encontrada». Después de una escritura confirmada no queda ninguna lectura que pueda devolver 500, así que reintentar un 500 no duplica (por ejemplo, un pago).
 
 ## 7. Lo que este mapa NO cubre
 
-- **La llave global sigue siendo una credencial de plataforma**, no una por tenant. Este PR le quita la ambigüedad (la org ya no depende del estado del proceso) y la ata a una lista: `BAWOS_API_KEY_ORG_IDS`. Está cerrada por defecto: sin esa variable la llave no actúa sobre ninguna org. Así nombrar una org no le da a una llave filtrada alcance sobre todos los tenants; en `main` la llave nunca pudo elegir org. El paso final del plan de BAW-2 sigue siendo retirarla y dejar solo `/api/v1`.
-- **`/api/mora`** tiene su propio camino legacy (`validateLegacyApiKey` + `?org_id=` obligatorio, `src/app/api/mora/route.ts:22-41`). No usa el cache global y no está en este PR.
+- **La llave global sigue siendo una credencial de plataforma**, no una por tenant. Este PR le quita la ambigüedad (la org ya no depende del estado del proceso) y la ata a una lista: `BAWOS_API_KEY_ORG_IDS`. Está cerrada por defecto: sin esa variable, los endpoints de este mapa responden 403 a la llave. Dos límites: con varias orgs en la lista, quien tenga la llave elige cualquiera de ellas en cada request; y `/api/mora` no consulta la lista (siguiente punto). El paso final del plan de BAW-2 sigue siendo retirar la llave y dejar solo `/api/v1`.
+- **`/api/mora`** tiene su propio camino legacy (`validateLegacyApiKey` + `?org_id=` obligatorio, `src/app/api/mora/route.ts:22-41`). No usa el cache global y no está en este PR. Con la misma llave lee la mora de la org que se le indique, sin pasar por `BAWOS_API_KEY_ORG_IDS`.
+- **Datos de pago de una reserva confirmada por Stripe.** `payment_status` y `amount_paid` se pueden editar por `PATCH /api/reservations` con la llave, igual que en `main`. No hay ninguna regla que distinga una reserva manual de una conciliada por checkout. Es una decisión de negocio pendiente.
+- **`applications`**: ver «Ya migrados» en la sección 4.
 - **Borrado físico de `ancillary_charges`** (`DELETE /api/ancillary-charges`): `payments.ancillary_charge_id` lo referencia con `ON DELETE SET NULL`. Es la misma clase de problema que #169 y necesita la misma solución de fondo (migración). Aquí solo queda acotado a la org del caller.
 - **`/api-docs`** describe campos que no existen en el esquema (`base_rent`, `rent`, `deposit`, `concept`, `vendor`). Este PR solo corrige la sección de autenticación.

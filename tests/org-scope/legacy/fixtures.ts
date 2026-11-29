@@ -9,7 +9,7 @@
 // solo hay datos y funciones puras.
 import { expect, it } from 'vitest'
 import { NextRequest } from 'next/server'
-import type { Row } from '../../helpers/fake-supabase'
+import { makeFakeSupabase, type Row } from '../../helpers/fake-supabase'
 
 export const ORG_A = '00000000-0000-4000-8000-00000000000a'
 export const ORG_B = '00000000-0000-4000-8000-00000000000b'
@@ -127,29 +127,119 @@ export interface CallInit {
   /** Query string extra, sin `?` (p.ej. 'org=org-a'). */
   query?: string
   body?: unknown
+  /** Propiedades que se mezclan en el body JSON (p.ej. selectores de org). */
+  extraBody?: Record<string, unknown>
 }
 
 /** Headers de una integración válida actuando sobre `orgId`. */
 export const asOrg = (orgId: string): CallInit => ({ key: LEGACY_KEY, headers: { 'x-baw-org-id': orgId } })
 
+let lastMethod = ''
+/** Método del último request construido (un GET/HEAD no lleva body). */
+export const lastRequestMethod = () => lastMethod
+
 export function buildRequest(method: string, path: string, init: CallInit = {}): NextRequest {
+  lastMethod = method
   const sep = path.includes('?') ? '&' : '?'
   const url = `http://localhost${path}${init.query ? sep + init.query : ''}`
   const headers: Record<string, string> = { ...(init.headers ?? {}) }
   if (init.key !== undefined) headers['x-api-key'] = init.key
-  const hasBody = init.body !== undefined && method !== 'GET' && method !== 'HEAD'
+  let body = init.body
+  if (init.extraBody) {
+    body = { ...(typeof body === 'object' && body !== null ? (body as Record<string, unknown>) : {}), ...init.extraBody }
+  }
+  const hasBody = body !== undefined && method !== 'GET' && method !== 'HEAD'
   if (hasBody) headers['content-type'] = 'application/json'
   return new NextRequest(url, {
     method,
     headers,
-    ...(hasBody ? { body: typeof init.body === 'string' ? init.body : JSON.stringify(init.body) } : {}),
+    ...(hasBody ? { body: typeof body === 'string' ? body : JSON.stringify(body) } : {}),
   })
+}
+
+// ── Supabase en memoria con registro de queries ──────────────────────────────
+
+export interface TrackedQuery {
+  table: string
+  op: 'select' | 'insert' | 'update' | 'delete'
+  columns?: string
+  eq: [string, unknown][]
+  in: [string, unknown[]][]
+}
+
+export interface Tracked {
+  db: unknown
+  /** Cada query que se construyó, en orden. */
+  queries: TrackedQuery[]
+  /** Tablas cuyas LECTURAS (select) responden con error de PostgREST. */
+  failSelects: Set<string>
+}
+
+/**
+ * Envuelve el Supabase en memoria para (1) registrar tabla, operación, columnas
+ * y filtros de cada query, (2) inyectar errores de lectura por tabla y (3)
+ * respetar las proyecciones simples (`select('id, name')` devuelve solo esas
+ * columnas, como PostgREST).
+ */
+export function trackedDb(tables: Tables): Tracked {
+  const fake = makeFakeSupabase(tables)
+  const queries: TrackedQuery[] = []
+  const failSelects = new Set<string>()
+  const from = (table: string) => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const b = fake.from(table) as any
+    const q: TrackedQuery = { table, op: 'select', eq: [], in: [] }
+    queries.push(q)
+    let projection: string[] | null = null
+    for (const op of ['insert', 'update', 'delete', 'upsert'] as const) {
+      const orig = b[op]
+      b[op] = (...args: unknown[]) => {
+        q.op = op === 'upsert' ? 'insert' : op
+        return orig(...args)
+      }
+    }
+    const select = b.select
+    b.select = (cols?: string, opts?: unknown) => {
+      q.columns = cols
+      if (cols && !cols.includes('*') && !cols.includes('(')) projection = cols.split(',').map((c) => c.trim())
+      return select(cols, opts)
+    }
+    const eq = b.eq
+    b.eq = (k: string, v: unknown) => {
+      q.eq.push([k, v])
+      return eq(k, v)
+    }
+    const isIn = b.in
+    b.in = (k: string, vs: unknown[]) => {
+      q.in.push([k, vs])
+      return isIn(k, vs)
+    }
+    const then = b.then
+    b.then = (res: (v: unknown) => unknown, rej: (e: unknown) => unknown) =>
+      then((result: { data: unknown }) => {
+        if (q.op === 'select' && failSelects.has(table)) {
+          return res({ data: null, count: null, error: { message: `db down: ${table}` } })
+        }
+        if (projection && result?.data) {
+          const cols = projection
+          const pick = (r: Row) => Object.fromEntries(cols.map((c) => [c, r[c]]))
+          return res({
+            ...result,
+            data: Array.isArray(result.data) ? (result.data as Row[]).map(pick) : pick(result.data as Row),
+          })
+        }
+        return res(result)
+      }, rej)
+    return b
+  }
+  return { db: { ...fake, from }, queries, failSelects }
 }
 
 export interface GuardCtx {
   /** Llama al endpoint con un body/params válidos para la org A, salvo lo que diga `init`. */
   call: (init: CallInit) => Promise<Response>
   tables: () => Tables
+  db: () => Tracked
   loginAs: (userId: string | null, activeOrg?: string) => void
   /** true si el endpoint también acepta sesión (entonces no se prueba «sesión → 401»). */
   acceptsSession?: boolean
@@ -192,11 +282,6 @@ export function integrationGuards(ctx: GuardCtx) {
     await untouched({ key: LEGACY_KEY }, 400, /Org explícita requerida/)
   })
 
-  it('API key + org inexistente → 400', async () => {
-    ctx.loginAs(null)
-    await untouched({ key: LEGACY_KEY, headers: { 'x-baw-org-id': ORG_MISSING } }, 400, /no encontrada/)
-  })
-
   it('API key + org_id mal formado → 400', async () => {
     ctx.loginAs(null)
     await untouched({ key: LEGACY_KEY, headers: { 'x-baw-org-id': 'baw' } }, 400, /UUID/)
@@ -211,18 +296,104 @@ export function integrationGuards(ctx: GuardCtx) {
     )
   })
 
-  it('API key habilitada solo para otra org (BAWOS_API_KEY_ORG_IDS) → 403', async () => {
+  it('selector repetido en el query con orgs distintas → 400 (no gana el primero)', async () => {
     ctx.loginAs(null)
-    process.env.BAWOS_API_KEY_ORG_IDS = ORG_B
-    await untouched(asOrg(ORG_A), 403, /no está habilitada/)
+    await untouched({ key: LEGACY_KEY, query: `org_id=${ORG_A}&org_id=${ORG_B}` }, 400, /organizaciones distintas/)
+    await untouched({ key: LEGACY_KEY, query: `org=${SLUG_A}&org=${SLUG_B}` }, 400, /organizaciones distintas/)
   })
 
-  it('sin BAWOS_API_KEY_ORG_IDS la API key no actúa sobre ninguna org → 403 (cerrado por defecto)', async () => {
+  it('escritura: header de A + body que nombra a B → 400, aunque el handler no use body', async () => {
     ctx.loginAs(null)
-    delete process.env.BAWOS_API_KEY_ORG_IDS
-    await untouched(asOrg(ORG_A), 403, /no está habilitada/)
-    process.env.BAWOS_API_KEY_ORG_IDS = ''
-    await untouched(asOrg(ORG_A), 403, /no está habilitada/)
+    const before = snapshot(ctx.tables())
+    const res = await ctx.call({ ...asOrg(ORG_A), extraBody: { org_id: ORG_B } })
+    if (lastRequestMethod() === 'GET') return // un GET no lleva body
+    expect(res.status).toBe(400)
+    expect(await res.text()).toMatch(/organizaciones distintas/)
+    expect(ctx.tables()).toEqual(before)
+  })
+
+  it('escritura: header válido + org_id null u org_slug vacío en el body → 400 (no se ignora)', async () => {
+    ctx.loginAs(null)
+    for (const extraBody of [{ org_id: null }, { org_slug: '' }, { org_id: 7 }]) {
+      const before = snapshot(ctx.tables())
+      const res = await ctx.call({ ...asOrg(ORG_A), extraBody })
+      if (lastRequestMethod() === 'GET') return
+      expect(res.status).toBe(400)
+      expect(ctx.tables()).toEqual(before)
+    }
+  })
+
+  it('escritura: la org puede venir solo en el body', async () => {
+    ctx.loginAs(null)
+    const res = await ctx.call({ key: LEGACY_KEY, extraBody: { org_id: ORG_A } })
+    if (lastRequestMethod() === 'GET') return
+    expect(await res.text()).not.toMatch(/Org explícita requerida|no está habilitada/)
+    expect([400, 401, 403]).not.toContain(res.status)
+  })
+
+  it('org fuera de la lista de la llave → 403, exista o no (misma respuesta, sin consultarla)', async () => {
+    ctx.loginAs(null)
+    process.env.BAWOS_API_KEY_ORG_IDS = ORG_A
+    const texts: string[] = []
+    for (const init of [
+      asOrg(ORG_B), // existe, no habilitada
+      asOrg(ORG_MISSING), // no existe
+      { key: LEGACY_KEY, headers: { 'x-baw-org-slug': SLUG_B } }, // slug que existe, no habilitado
+      { key: LEGACY_KEY, headers: { 'x-baw-org-slug': 'no-existe' } }, // slug que no existe
+    ]) {
+      const before = snapshot(ctx.tables())
+      ctx.db().queries.length = 0
+      const res = await ctx.call(init)
+      expect(res.status).toBe(403)
+      texts.push(await res.text())
+      expect(ctx.tables()).toEqual(before)
+      // Nunca se pregunta por una org que no está en la lista: los ids ni se
+      // consultan y los slugs se buscan solo dentro de la lista.
+      for (const q of ctx.db().queries.filter((x) => x.table === 'organizations')) {
+        expect(q.eq.some(([k]) => k === 'id')).toBe(false)
+        expect(q.in).toEqual([['id', [ORG_A]]])
+      }
+    }
+    expect(new Set(texts).size).toBe(1)
+    expect(texts[0]).not.toMatch(B_DATA)
+  })
+
+  it('org habilitada en la lista pero inexistente → el mismo 403', async () => {
+    ctx.loginAs(null)
+    process.env.BAWOS_API_KEY_ORG_IDS = `${ORG_A},${ORG_MISSING}`
+    const missing = await ctx.call(asOrg(ORG_MISSING))
+    process.env.BAWOS_API_KEY_ORG_IDS = ORG_A
+    const notAllowed = await ctx.call(asOrg(ORG_B))
+    expect(missing.status).toBe(403)
+    expect(await missing.text()).toBe(await notAllowed.text())
+  })
+
+  it('sin BAWOS_API_KEY_ORG_IDS la API key no actúa sobre ninguna org → 403, sin consultar nada', async () => {
+    ctx.loginAs(null)
+    for (const value of [undefined, '', ' , ']) {
+      if (value === undefined) delete process.env.BAWOS_API_KEY_ORG_IDS
+      else process.env.BAWOS_API_KEY_ORG_IDS = value
+      ctx.db().queries.length = 0
+      await untouched(asOrg(ORG_A), 403, /no está habilitada/)
+      expect(ctx.db().queries).toEqual([])
+    }
+  })
+}
+
+/**
+ * Una lectura que falla ANTES de escribir responde 500 y no guarda nada; nunca
+ * se presenta como «referencia no encontrada» (404). `readTables` son las tablas
+ * que la ruta lee antes de escribir con el body válido de `ctx.call`.
+ */
+export function readFailureGuards(ctx: GuardCtx, readTables: string[]) {
+  it.each(readTables)('falla la lectura de %s → 500, nada guardado (no un 404 de referencia)', async (table) => {
+    ctx.loginAs(null)
+    const before = snapshot(ctx.tables())
+    ctx.db().failSelects.add(table)
+    const res = await ctx.call(asOrg(ORG_A))
+    expect(res.status).toBe(500)
+    expect(await res.text()).toMatch(/no se guardó nada/)
+    expect(ctx.tables()).toEqual(before)
   })
 }
 

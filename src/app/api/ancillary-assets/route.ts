@@ -8,9 +8,8 @@
 import { NextRequest } from 'next/server'
 import { createServiceClient, apiError, apiOk } from '@/lib/api-auth'
 import { requireAdminCaller } from '@/lib/admin-auth'
-import { requireIntegrationCaller, pickAllowedFields } from '@/lib/integration-auth'
-import { attachInOrg, type OrgEmbed } from '@/lib/org-scoped-embed'
-import { findForeignRef } from '@/lib/agents/v1/org-refs'
+import { requireIntegrationCaller, pickAllowedFields, rejectForeignRefs, readError } from '@/lib/integration-auth'
+import { attachInOrg, prepareEmbeds, type OrgEmbed } from '@/lib/org-scoped-embed'
 import { ANCILLARY_ASSET_FIELDS } from '@/lib/legacy-fields'
 import { logEvent } from '@/lib/webhooks'
 
@@ -55,10 +54,18 @@ export async function POST(request: NextRequest) {
   if (!values.label) return apiError('label is required')
 
   const supabase = createServiceClient()
-  const foreign = await findForeignRef(supabase, orgId, [
+  const rejected = await rejectForeignRefs(supabase, orgId, [
     { table: 'buildings', id: values.building_id as string | undefined, field: 'building_id' },
   ])
-  if (foreign) return apiError(`${foreign} not found in this organization`, 404)
+  if (rejected) return rejected
+
+  // El edificio se lee ANTES de insertar (ver prepareEmbeds).
+  let withChildren: Awaited<ReturnType<typeof prepareEmbeds>>
+  try {
+    withChildren = await prepareEmbeds(supabase, orgId, values, BUILDING_EMBED)
+  } catch (e) {
+    return readError(e)
+  }
 
   const { data, error } = await supabase
     .from('ancillary_assets')
@@ -79,12 +86,7 @@ export async function POST(request: NextRequest) {
     orgId,
   )
 
-  try {
-    const [asset] = await attachInOrg(supabase, orgId, [data], BUILDING_EMBED)
-    return apiOk(asset)
-  } catch (e) {
-    return apiError(e instanceof Error ? e.message : 'Error', 500)
-  }
+  return apiOk(withChildren(data))
 }
 
 // BAW-2: DELETE solo con sesión owner/admin de la org activa y acotado a esa

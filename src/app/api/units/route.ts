@@ -5,8 +5,7 @@
 // de campos y valida que `building_id` sea de la org.
 import { NextRequest } from 'next/server'
 import { createServiceClient, apiError, apiOk } from '@/lib/api-auth'
-import { requireIntegrationCaller, pickAllowedFields } from '@/lib/integration-auth'
-import { findForeignRef } from '@/lib/agents/v1/org-refs'
+import { requireIntegrationCaller, pickAllowedFields, rejectForeignRefs } from '@/lib/integration-auth'
 import { UNIT_FIELDS } from '@/lib/legacy-fields'
 
 export async function GET(request: NextRequest) {
@@ -38,10 +37,10 @@ export async function POST(request: NextRequest) {
   const values = picked.values
 
   const supabase = createServiceClient()
-  const foreign = await findForeignRef(supabase, orgId, [
+  const rejected = await rejectForeignRefs(supabase, orgId, [
     { table: 'buildings', id: values.building_id as string | undefined, field: 'building_id' },
   ])
-  if (foreign) return apiError(`${foreign} not found in this organization`, 404)
+  if (rejected) return rejected
 
   const { data, error } = await supabase
     .from('units')

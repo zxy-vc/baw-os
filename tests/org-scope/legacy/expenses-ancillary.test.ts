@@ -3,7 +3,6 @@
 // explícita). DELETE de gastos y de cargos: sesión de miembro (la UI) o
 // integración. Org A no lee ni escribe lo de org B.
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { makeFakeSupabase } from '../../helpers/fake-supabase'
 import {
   ORG_A,
   ORG_B,
@@ -14,9 +13,12 @@ import {
   asOrg,
   snapshot,
   integrationGuards,
+  readFailureGuards,
   jsonWithoutB,
   type CallInit,
+  trackedDb,
   type Tables,
+  type Tracked,
 } from './fixtures'
 
 const h = vi.hoisted(() => ({
@@ -48,6 +50,7 @@ import * as assetsRoute from '@/app/api/ancillary-assets/route'
 import * as chargesRoute from '@/app/api/ancillary-charges/route'
 
 let tables: Tables
+let tracked: Tracked
 
 function loginAs(id: string | null, activeOrg?: string) {
   h.user = id ? { id } : null
@@ -60,12 +63,14 @@ beforeEach(() => {
   process.env.BAWOS_API_KEY_ORG_IDS = KEY_ORGS
   loginAs(null)
   tables = seedTables()
-  h.db = makeFakeSupabase(tables)
+  tracked = trackedDb(tables)
+  h.db = tracked.db
 })
 
 const guardCtx = (call: (init: CallInit) => Promise<Response>, acceptsSession = false) => ({
   call,
   tables: () => tables,
+  db: () => tracked,
   loginAs,
   acceptsSession,
 })
@@ -86,6 +91,17 @@ describe('POST /api/gastos', () => {
   const valid = { category: 'luz', amount: 250, expense_date: '2026-11-10', unit_id: 'unit-a' }
   const call = (init: CallInit) => gastosRoute.POST(buildRequest('POST', '/api/gastos', { body: valid, ...init }))
   integrationGuards(guardCtx(call))
+  readFailureGuards(guardCtx(call), ['units'])
+
+  it('acepta TODOS los campos de la lista blanca', async () => {
+    const all = {
+      category: 'luz', scope: 'unit', unit_id: 'unit-a', amount: 250, expense_date: '2026-11-10',
+      provider: 'CFE', reference: 'F-1', notes: 'n',
+    }
+    const res = await call({ ...asOrg(ORG_A), body: all })
+    expect(res.status).toBe(200)
+    expect(tables.expenses.at(-1)).toEqual({ id: 'new-expenses', ...all, org_id: ORG_A })
+  })
 
   it('crea el gasto en la org pedida', async () => {
     expect((await call(asOrg(ORG_A))).status).toBe(200)
@@ -206,6 +222,14 @@ describe('POST /api/ancillary-assets', () => {
   const call = (init: CallInit) =>
     assetsRoute.POST(buildRequest('POST', '/api/ancillary-assets', { body: valid, ...init }))
   integrationGuards(guardCtx(call))
+  readFailureGuards(guardCtx(call), ['buildings'])
+
+  it('acepta TODOS los campos de la lista blanca', async () => {
+    const all = { building_id: 'bld-a', kind: 'antenna', label: 'Antena', ownership: 'own', status: 'active', notes: 'n' }
+    const res = await call({ ...asOrg(ORG_A), body: all })
+    expect(res.status).toBe(200)
+    expect(tables.ancillary_assets.at(-1)).toEqual({ id: 'new-ancillary_assets', ...all, org_id: ORG_A })
+  })
 
   it('crea el activo en la org pedida y el evento en ESA org', async () => {
     const res = await call(asOrg(ORG_A))
@@ -258,6 +282,25 @@ describe('POST /api/ancillary-charges', () => {
   const call = (init: CallInit) =>
     chargesRoute.POST(buildRequest('POST', '/api/ancillary-charges', { body: valid, ...init }))
   integrationGuards(guardCtx(call))
+  readFailureGuards(guardCtx(call), ['contracts', 'ancillary_assets', 'buildings', 'units', 'occupants'])
+
+  it('acepta TODOS los campos de la lista blanca', async () => {
+    const all = {
+      contract_id: 'ct-a', asset_id: 'asset-a', building_id: 'bld-a', unit_id: 'unit-a', kind: 'parking',
+      description: 'd', amount: 800, cadence: 'monthly', billing_day: 5, quantity: 1,
+      effective_from: '2026-12-01', effective_to: '2027-11-30', status: 'active', notes: 'n',
+    }
+    const res = await call({ ...asOrg(ORG_A), body: all })
+    expect(res.status).toBe(200)
+    expect(tables.ancillary_charges.at(-1)).toEqual({ id: 'new-ancillary_charges', ...all, org_id: ORG_A })
+  })
+
+  it('tras el insert no hay ninguna lectura', async () => {
+    tracked.queries.length = 0
+    expect((await call(asOrg(ORG_A))).status).toBe(200)
+    const insertAt = tracked.queries.findIndex((q) => q.table === 'ancillary_charges' && q.op === 'insert')
+    expect(tracked.queries.slice(insertAt + 1).filter((q) => q.op === 'select')).toEqual([])
+  })
 
   it('crea el cargo en la org pedida y el evento en ESA org', async () => {
     const res = await call(asOrg(ORG_A))

@@ -5,7 +5,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { readFileSync, readdirSync } from 'node:fs'
 import path from 'node:path'
-import { makeFakeSupabase } from '../../helpers/fake-supabase'
 import {
   ORG_A,
   ORG_B,
@@ -16,9 +15,12 @@ import {
   asOrg,
   snapshot,
   integrationGuards,
+  readFailureGuards,
   jsonWithoutB,
   type CallInit,
+  trackedDb,
   type Tables,
+  type Tracked,
 } from './fixtures'
 
 const h = vi.hoisted(() => ({
@@ -49,6 +51,7 @@ import * as reservationsRoute from '@/app/api/reservations/route'
 import * as reservationRoute from '@/app/api/reservations/[id]/route'
 
 let tables: Tables
+let tracked: Tracked
 
 function loginAs(id: string | null, activeOrg?: string) {
   h.user = id ? { id } : null
@@ -61,10 +64,11 @@ beforeEach(() => {
   process.env.BAWOS_API_KEY_ORG_IDS = KEY_ORGS
   loginAs(null)
   tables = seedTables()
-  h.db = makeFakeSupabase(tables)
+  tracked = trackedDb(tables)
+  h.db = tracked.db
 })
 
-const guardCtx = (call: (init: CallInit) => Promise<Response>) => ({ call, tables: () => tables, loginAs })
+const guardCtx = (call: (init: CallInit) => Promise<Response>) => ({ call, tables: () => tables, db: () => tracked, loginAs })
 const byId = (id: string) => tables.reservations.find((r) => r.id === id)!
 type ReservationOut = { id: string; unit: { id: string } | null }
 
@@ -128,6 +132,15 @@ describe('POST /api/reservations', () => {
   const call = (init: CallInit) =>
     reservationsRoute.POST(buildRequest('POST', '/api/reservations', { body: valid, ...init }))
   integrationGuards(guardCtx(call))
+  readFailureGuards(guardCtx(call), ['units'])
+
+  it('tras el insert no hay ninguna lectura', async () => {
+    tracked.queries.length = 0
+    expect((await call(asOrg(ORG_A))).status).toBe(200)
+    const insertAt = tracked.queries.findIndex((q) => q.table === 'reservations' && q.op === 'insert')
+    expect(insertAt).toBeGreaterThan(-1)
+    expect(tracked.queries.slice(insertAt + 1)).toEqual([])
+  })
 
   it('crea la reserva con organization_id de la org pedida', async () => {
     const res = await call(asOrg(ORG_A))
@@ -176,6 +189,7 @@ describe.each([
   ],
 ])('%s', (_name, patch) => {
   integrationGuards(guardCtx(patch('res-a', { status: 'cancelled' })))
+  readFailureGuards(guardCtx(patch('res-a', { status: 'cancelled' })), ['reservations', 'units'])
 
   it('reserva propia → se actualiza', async () => {
     const res = await patch('res-a', { status: 'cancelled' })(asOrg(ORG_A))
@@ -214,10 +228,42 @@ describe.each([
     expect(tables).toEqual(before)
   })
 
-  it('reserva propia sobre unidad ajena: se actualiza, la unidad llega en null', async () => {
-    const res = await patch('res-a-xunit', { notes: 'ok' })(asOrg(ORG_A))
+  it('reserva propia que apunta a una unidad AJENA: no se puede editar sin corregir la unidad → 409', async () => {
+    // Cambiar fechas o estado movería la disponibilidad de la unidad de B.
+    for (const updates of [{ status: 'cancelled' }, { check_in: '2027-02-01' }, { notes: 'ok' }]) {
+      const before = snapshot(tables)
+      const res = await patch('res-a-xunit', updates)(asOrg(ORG_A))
+      expect(res.status).toBe(409)
+      expect((await jsonWithoutB(res)).error).toMatch(/unit_id/)
+      expect(tables).toEqual(before)
+    }
+  })
+
+  it('…y se corrige mandando unit_id de una unidad propia', async () => {
+    const res = await patch('res-a-xunit', { unit_id: 'unit-a2', status: 'cancelled' })(asOrg(ORG_A))
     expect(res.status).toBe(200)
-    expect((await jsonWithoutB(res)).data.unit).toBeNull()
+    expect((await jsonWithoutB(res)).data.unit.id).toBe('unit-a2')
+    expect(byId('res-a-xunit')).toMatchObject({ unit_id: 'unit-a2', status: 'cancelled', organization_id: ORG_A })
+  })
+
+  it('acepta TODOS los campos de la lista blanca', async () => {
+    const all = {
+      unit_id: 'unit-a2', guest_name: 'G', guest_phone: '1', guest_email: 'g@a.test', check_in: '2027-03-01',
+      check_out: '2027-03-03', mode: 'full', rooms_count: 1, beds_count: 2, guests_count: 2, price_per_night: 900,
+      total_price: 1800, status: 'confirmed', payment_status: 'pending', amount_paid: 0, notes: 'n',
+      check_in_code: '1234', wifi_name: 'w', wifi_password: 'p', house_rules: 'r', check_in_instructions: 'i',
+    }
+    const res = await patch('res-a', all)(asOrg(ORG_A))
+    expect(res.status).toBe(200)
+    expect(byId('res-a')).toMatchObject({ id: 'res-a', organization_id: ORG_A, ...all })
+  })
+
+  it('tras el update no hay ninguna lectura', async () => {
+    tracked.queries.length = 0
+    expect((await patch('res-a', { notes: 'ok' })(asOrg(ORG_A))).status).toBe(200)
+    const updateAt = tracked.queries.findIndex((q) => q.table === 'reservations' && q.op === 'update')
+    expect(updateAt).toBeGreaterThan(-1)
+    expect(tracked.queries.slice(updateAt + 1)).toEqual([])
   })
 })
 

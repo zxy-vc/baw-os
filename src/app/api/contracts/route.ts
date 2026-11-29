@@ -7,9 +7,8 @@
 import { NextRequest } from 'next/server'
 import { createServiceClient, apiError, apiOk } from '@/lib/api-auth'
 import { requireAdminCaller } from '@/lib/admin-auth'
-import { requireIntegrationCaller, pickAllowedFields } from '@/lib/integration-auth'
-import { attachInOrg, CONTRACT_EMBEDS } from '@/lib/org-scoped-embed'
-import { findForeignRef } from '@/lib/agents/v1/org-refs'
+import { requireIntegrationCaller, pickAllowedFields, rejectForeignRefs, readError } from '@/lib/integration-auth'
+import { attachInOrg, prepareEmbeds, CONTRACT_EMBEDS } from '@/lib/org-scoped-embed'
 import { CONTRACT_FIELDS } from '@/lib/legacy-fields'
 import { logEvent } from '@/lib/webhooks'
 
@@ -59,12 +58,21 @@ export async function POST(request: NextRequest) {
   const values = picked.values
 
   const supabase = createServiceClient()
-  const foreign = await findForeignRef(supabase, orgId, [
+  const rejected = await rejectForeignRefs(supabase, orgId, [
     { table: 'units', id: values.unit_id as string | undefined, field: 'unit_id' },
     { table: 'occupants', id: values.occupant_id as string | undefined, field: 'occupant_id' },
     { table: 'occupants', id: values.payer_occupant_id as string | undefined, field: 'payer_occupant_id' },
   ])
-  if (foreign) return apiError(`${foreign} not found in this organization`, 404)
+  if (rejected) return rejected
+
+  // Unidad y ocupante se leen ANTES de insertar: tras el insert no queda
+  // ninguna lectura que pueda convertir un contrato ya creado en un 500.
+  let withChildren: Awaited<ReturnType<typeof prepareEmbeds>>
+  try {
+    withChildren = await prepareEmbeds(supabase, orgId, values, CONTRACT_EMBEDS)
+  } catch (e) {
+    return readError(e)
+  }
 
   const { data, error } = await supabase
     .from('contracts')
@@ -87,12 +95,7 @@ export async function POST(request: NextRequest) {
     orgId,
   )
 
-  try {
-    const [contract] = await attachInOrg(supabase, orgId, [data], CONTRACT_EMBEDS)
-    return apiOk(contract)
-  } catch (e) {
-    return apiError(e instanceof Error ? e.message : 'Error', 500)
-  }
+  return apiOk(withChildren(data))
 }
 
 // BAW-2: DELETE solo con sesión owner/admin de la org activa y acotado a esa

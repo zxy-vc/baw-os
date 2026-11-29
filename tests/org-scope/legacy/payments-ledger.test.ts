@@ -2,7 +2,6 @@
 // PATCH /api/payments/[id] y GET /api/ledger. Solo integración: API key + org
 // explícita. Org A no lee ni escribe lo de org B.
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { makeFakeSupabase } from '../../helpers/fake-supabase'
 import {
   ORG_A,
   ORG_B,
@@ -13,9 +12,12 @@ import {
   asOrg,
   snapshot,
   integrationGuards,
+  readFailureGuards,
   jsonWithoutB,
   type CallInit,
+  trackedDb,
   type Tables,
+  type Tracked,
 } from './fixtures'
 
 const h = vi.hoisted(() => ({
@@ -47,6 +49,7 @@ import * as paymentRoute from '@/app/api/payments/[id]/route'
 import * as ledgerRoute from '@/app/api/ledger/route'
 
 let tables: Tables
+let tracked: Tracked
 
 function loginAs(id: string | null, activeOrg?: string) {
   h.user = id ? { id } : null
@@ -59,10 +62,11 @@ beforeEach(() => {
   process.env.BAWOS_API_KEY_ORG_IDS = KEY_ORGS
   loginAs(null)
   tables = seedTables()
-  h.db = makeFakeSupabase(tables)
+  tracked = trackedDb(tables)
+  h.db = tracked.db
 })
 
-const guardCtx = (call: (init: CallInit) => Promise<Response>) => ({ call, tables: () => tables, loginAs })
+const guardCtx = (call: (init: CallInit) => Promise<Response>) => ({ call, tables: () => tables, db: () => tracked, loginAs })
 const byId = (table: string, id: string) => tables[table].find((r) => r.id === id)
 type PaymentOut = {
   id: string
@@ -104,6 +108,51 @@ describe('POST /api/payments', () => {
   const call = (init: CallInit) =>
     paymentsRoute.POST(buildRequest('POST', '/api/payments', { body: valid, ...init }))
   integrationGuards(guardCtx(call))
+  readFailureGuards(guardCtx(call), ['contracts', 'units', 'occupants'])
+
+  it('un fallo de lectura no deja un pago a medias: el reintento registra UN solo pago', async () => {
+    const paymentsBefore = tables.payments.length
+    const eventsBefore = tables.webhook_events.length
+    // Falla la lectura de la unidad del contrato (la que antes ocurría DESPUÉS
+    // del insert y devolvía 500 con el pago ya guardado).
+    tracked.failSelects.add('units')
+    const first = await call(asOrg(ORG_A))
+    expect(first.status).toBe(500)
+    expect(tables.payments).toHaveLength(paymentsBefore)
+    expect(tables.webhook_events).toHaveLength(eventsBefore)
+
+    tracked.failSelects.clear()
+    const retry = await call(asOrg(ORG_A))
+    expect(retry.status).toBe(200)
+    expect(tables.payments).toHaveLength(paymentsBefore + 1)
+    expect(tables.payments.filter((p) => p.reference === 'R-9')).toHaveLength(1)
+    expect(tables.webhook_events).toHaveLength(eventsBefore + 1)
+  })
+
+  it('tras el insert no hay ninguna lectura: nada puede convertir un pago guardado en 500', async () => {
+    tracked.queries.length = 0
+    const res = await call(asOrg(ORG_A))
+    expect(res.status).toBe(200)
+    const insertAt = tracked.queries.findIndex((q) => q.table === 'payments' && q.op === 'insert')
+    expect(insertAt).toBeGreaterThan(-1)
+    const after = tracked.queries.slice(insertAt + 1)
+    expect(after.filter((q) => q.op === 'select')).toEqual([])
+    expect(after.map((q) => q.table)).toEqual(['webhook_events'])
+  })
+
+  it('si falla el registro del evento, el pago guardado responde 200 (no 500)', async () => {
+    const paymentsBefore = tables.payments.length
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const real = (tracked.db as { from: (t: string) => unknown }).from
+    ;(tracked.db as { from: (t: string) => unknown }).from = (t: string) => {
+      if (t === 'webhook_events') throw new Error('network down')
+      return real(t)
+    }
+    const res = await call(asOrg(ORG_A))
+    expect(res.status).toBe(200)
+    expect(tables.payments).toHaveLength(paymentsBefore + 1)
+    spy.mockRestore()
+  })
 
   it('registra el pago en la org pedida y el evento en ESA org', async () => {
     const res = await call(asOrg(ORG_A))
@@ -149,6 +198,14 @@ describe('PATCH /api/payments/[id]', () => {
   const callId = (id: string, body: unknown = { notes: 'ok' }) => (init: CallInit) =>
     paymentRoute.PATCH(buildRequest('PATCH', `/api/payments/${id}`, { body, ...init }), { params: { id } })
   integrationGuards(guardCtx(callId('pay-a')))
+  readFailureGuards(guardCtx(callId('pay-a')), ['payments', 'contracts', 'units', 'occupants'])
+
+  it('tras el update no hay ninguna lectura', async () => {
+    tracked.queries.length = 0
+    expect((await callId('pay-a')(asOrg(ORG_A))).status).toBe(200)
+    const updateAt = tracked.queries.findIndex((q) => q.table === 'payments' && q.op === 'update')
+    expect(tracked.queries.slice(updateAt + 1).filter((q) => q.op === 'select')).toEqual([])
+  })
 
   it('pago propio → se actualiza y el evento cae en ESA org', async () => {
     const res = await callId('pay-a')(asOrg(ORG_A))

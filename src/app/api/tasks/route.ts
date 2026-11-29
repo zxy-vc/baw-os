@@ -5,7 +5,7 @@
 // tarea (entity_type / entity_id) debe ser de la org: mismo chequeo que /api/v1.
 import { NextRequest } from 'next/server'
 import { createServiceClient, apiError, apiOk } from '@/lib/api-auth'
-import { requireIntegrationCaller } from '@/lib/integration-auth'
+import { requireIntegrationCaller, readError } from '@/lib/integration-auth'
 import { checkTaskEntity } from '@/lib/agents/v1/org-refs'
 
 export async function GET(request: NextRequest) {
@@ -46,12 +46,18 @@ export async function POST(request: NextRequest) {
   if (!title) return apiError('title is required')
 
   const supabase = createServiceClient()
-  const entityError = await checkTaskEntity(
-    supabase,
-    orgId,
-    (body.entity_type as string | null | undefined) || null,
-    (body.entity_id as string | null | undefined) || null,
-  )
+  let entityError: string | null
+  try {
+    entityError = await checkTaskEntity(
+      supabase,
+      orgId,
+      (body.entity_type as string | null | undefined) || null,
+      (body.entity_id as string | null | undefined) || null,
+      { throwOnError: true },
+    )
+  } catch (e) {
+    return readError(e)
+  }
   if (entityError) return apiError(entityError, entityError.startsWith('entity_type') ? 400 : 404)
 
   const { data, error } = await supabase

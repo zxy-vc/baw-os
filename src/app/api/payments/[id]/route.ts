@@ -5,8 +5,8 @@
 // leen dentro de la org (sin embed).
 import { NextRequest } from 'next/server'
 import { createServiceClient, apiError, apiOk } from '@/lib/api-auth'
-import { requireIntegrationCaller } from '@/lib/integration-auth'
-import { attachInOrg, CONTRACT_CHAIN_EMBED } from '@/lib/org-scoped-embed'
+import { requireIntegrationCaller, readError } from '@/lib/integration-auth'
+import { prepareEmbeds, CONTRACT_CHAIN_EMBED } from '@/lib/org-scoped-embed'
 import { logEvent } from '@/lib/webhooks'
 
 // Columnas que el caller puede modificar. Antes era update(body) crudo → un
@@ -29,6 +29,24 @@ export async function PATCH(request: NextRequest, { params }: { params: { id: st
   if (Object.keys(updates).length === 0) return apiError('No hay campos válidos para actualizar', 400)
 
   const supabase = createServiceClient()
+
+  // Lecturas ANTES de escribir: el pago debe ser de la org (404 si no) y su
+  // contrato se lee ahora; tras el update no queda ninguna lectura que falle.
+  let withChildren: Awaited<ReturnType<typeof prepareEmbeds>>
+  try {
+    const { data: existing, error: readErr } = await supabase
+      .from('payments')
+      .select('id, contract_id')
+      .eq('id', params.id)
+      .eq('org_id', orgId)
+      .maybeSingle()
+    if (readErr) throw new Error(readErr.message)
+    if (!existing) return apiError('Payment not found', 404)
+    withChildren = await prepareEmbeds(supabase, orgId, existing, [CONTRACT_CHAIN_EMBED])
+  } catch (e) {
+    return readError(e)
+  }
+
   const { data, error } = await supabase
     .from('payments')
     .update(updates)
@@ -50,10 +68,5 @@ export async function PATCH(request: NextRequest, { params }: { params: { id: st
     orgId,
   )
 
-  try {
-    const [payment] = await attachInOrg(supabase, orgId, [data], [CONTRACT_CHAIN_EMBED])
-    return apiOk(payment)
-  } catch (e) {
-    return apiError(e instanceof Error ? e.message : 'Error', 500)
-  }
+  return apiOk(withChildren(data))
 }

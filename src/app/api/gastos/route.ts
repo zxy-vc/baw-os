@@ -10,8 +10,8 @@ import {
   requireIntegrationCaller,
   requireSessionOrIntegrationCaller,
   pickAllowedFields,
+  rejectForeignRefs,
 } from '@/lib/integration-auth'
-import { findForeignRef } from '@/lib/agents/v1/org-refs'
 import { EXPENSE_FIELDS } from '@/lib/legacy-fields'
 import { logEvent } from '@/lib/webhooks'
 
@@ -60,10 +60,10 @@ export async function POST(request: NextRequest) {
   const values = picked.values
 
   const supabase = createServiceClient()
-  const foreign = await findForeignRef(supabase, orgId, [
+  const rejected = await rejectForeignRefs(supabase, orgId, [
     { table: 'units', id: values.unit_id as string | undefined, field: 'unit_id' },
   ])
-  if (foreign) return apiError(`${foreign} not found in this organization`, 404)
+  if (rejected) return rejected
 
   const { data, error } = await supabase
     .from('expenses')

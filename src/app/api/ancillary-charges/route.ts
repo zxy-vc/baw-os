@@ -14,9 +14,10 @@ import {
   requireIntegrationCaller,
   requireSessionOrIntegrationCaller,
   pickAllowedFields,
+  rejectForeignRefs,
+  readError,
 } from '@/lib/integration-auth'
-import { attachInOrg, CONTRACT_CHAIN_EMBED, type OrgEmbed } from '@/lib/org-scoped-embed'
-import { findForeignRef } from '@/lib/agents/v1/org-refs'
+import { attachInOrg, prepareEmbeds, CONTRACT_CHAIN_EMBED, type OrgEmbed } from '@/lib/org-scoped-embed'
 import { ANCILLARY_CHARGE_FIELDS } from '@/lib/legacy-fields'
 import { logEvent } from '@/lib/webhooks'
 
@@ -67,13 +68,21 @@ export async function POST(request: NextRequest) {
   if (values.amount === undefined || values.amount === null) return apiError('amount is required')
 
   const supabase = createServiceClient()
-  const foreign = await findForeignRef(supabase, orgId, [
+  const rejected = await rejectForeignRefs(supabase, orgId, [
     { table: 'contracts', id: values.contract_id as string, field: 'contract_id' },
     { table: 'ancillary_assets', id: values.asset_id as string | undefined, field: 'asset_id' },
     { table: 'buildings', id: values.building_id as string | undefined, field: 'building_id' },
     { table: 'units', id: values.unit_id as string | undefined, field: 'unit_id' },
   ])
-  if (foreign) return apiError(`${foreign} not found in this organization`, 404)
+  if (rejected) return rejected
+
+  // Contrato y activo se leen ANTES de insertar (ver prepareEmbeds).
+  let withChildren: Awaited<ReturnType<typeof prepareEmbeds>>
+  try {
+    withChildren = await prepareEmbeds(supabase, orgId, values, CHARGE_EMBEDS)
+  } catch (e) {
+    return readError(e)
+  }
 
   const { data, error } = await supabase
     .from('ancillary_charges')
@@ -96,12 +105,7 @@ export async function POST(request: NextRequest) {
     orgId,
   )
 
-  try {
-    const [charge] = await attachInOrg(supabase, orgId, [data], CHARGE_EMBEDS)
-    return apiOk(charge)
-  } catch (e) {
-    return apiError(e instanceof Error ? e.message : 'Error', 500)
-  }
+  return apiOk(withChildren(data))
 }
 
 export async function DELETE(request: NextRequest) {

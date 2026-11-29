@@ -5,8 +5,7 @@
 // (antes `update(body)`: aceptaba archived_at, building_id de otra org, etc.).
 import { NextRequest } from 'next/server'
 import { createServiceClient, apiError, apiOk } from '@/lib/api-auth'
-import { requireIntegrationCaller, pickAllowedFields } from '@/lib/integration-auth'
-import { findForeignRef } from '@/lib/agents/v1/org-refs'
+import { requireIntegrationCaller, pickAllowedFields, rejectForeignRefs } from '@/lib/integration-auth'
 import { UNIT_FIELDS } from '@/lib/legacy-fields'
 
 export async function GET(
@@ -48,10 +47,10 @@ export async function PATCH(
   if (Object.keys(values).length === 0) return apiError('No valid fields to update')
 
   const supabase = createServiceClient()
-  const foreign = await findForeignRef(supabase, orgId, [
+  const rejected = await rejectForeignRefs(supabase, orgId, [
     { table: 'buildings', id: values.building_id as string | undefined, field: 'building_id' },
   ])
-  if (foreign) return apiError(`${foreign} not found in this organization`, 404)
+  if (rejected) return rejected
 
   const { data, error } = await supabase
     .from('units')

@@ -42,6 +42,14 @@ const TASK_ENTITY_TABLE: Record<string, OrgTable> = {
   payments: 'payments',
 }
 
+export interface OrgRefOptions {
+  /**
+   * Si es true, un error de la consulta LANZA en vez de tratarse como «no está
+   * en la org». Default false: el comportamiento original de /api/v1.
+   */
+  throwOnError?: boolean
+}
+
 /**
  * Valida la entidad ligada a una task. null = OK (sin entidad o de la org);
  * string = motivo del rechazo.
@@ -50,7 +58,8 @@ export async function checkTaskEntity(
   db: DB,
   orgId: string,
   entityType: string | null | undefined,
-  entityId: string | null | undefined
+  entityId: string | null | undefined,
+  opts: OrgRefOptions = {}
 ): Promise<string | null> {
   if (!entityId) return null
   // hasOwn: 'constructor', '__proto__'… no son tipos de entidad.
@@ -59,16 +68,22 @@ export async function checkTaskEntity(
       ? TASK_ENTITY_TABLE[entityType]
       : undefined
   if (!table) return `entity_type no soportado para entity_id: ${entityType ?? '(vacío)'}`
-  return (await findForeignRef(db, orgId, [{ table, id: entityId, field: 'entity_id' }]))
+  return (await findForeignRef(db, orgId, [{ table, id: entityId, field: 'entity_id' }], opts))
     ? 'entity_id not found in this organization'
     : null
 }
 
 /** Devuelve el primer campo cuyo id no existe en la org, o null si todo es de la org. */
-export async function findForeignRef(db: DB, orgId: string, refs: OrgRef[]): Promise<string | null> {
+export async function findForeignRef(
+  db: DB,
+  orgId: string,
+  refs: OrgRef[],
+  opts: OrgRefOptions = {}
+): Promise<string | null> {
   for (const ref of refs) {
     if (!ref.id) continue
-    const { data } = await db.from(ref.table).select('id').eq('id', ref.id).eq('org_id', orgId).maybeSingle()
+    const { data, error } = await db.from(ref.table).select('id').eq('id', ref.id).eq('org_id', orgId).maybeSingle()
+    if (error && opts.throwOnError) throw new Error(error.message)
     if (!data) return ref.field
   }
   return null

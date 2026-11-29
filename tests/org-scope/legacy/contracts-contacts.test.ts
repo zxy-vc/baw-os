@@ -2,7 +2,6 @@
 // GET /api/contracts/overdue y GET/POST/PATCH /api/contacts. Solo integración:
 // API key + org explícita. Org A no lee ni escribe lo de org B.
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { makeFakeSupabase } from '../../helpers/fake-supabase'
 import {
   ORG_A,
   ORG_B,
@@ -13,9 +12,12 @@ import {
   asOrg,
   snapshot,
   integrationGuards,
+  readFailureGuards,
   jsonWithoutB,
   type CallInit,
+  trackedDb,
   type Tables,
+  type Tracked,
 } from './fixtures'
 
 const h = vi.hoisted(() => ({
@@ -47,6 +49,7 @@ import * as overdueRoute from '@/app/api/contracts/overdue/route'
 import * as contactsRoute from '@/app/api/contacts/route'
 
 let tables: Tables
+let tracked: Tracked
 
 function loginAs(id: string | null, activeOrg?: string) {
   h.user = id ? { id } : null
@@ -59,10 +62,11 @@ beforeEach(() => {
   process.env.BAWOS_API_KEY_ORG_IDS = KEY_ORGS
   loginAs(null)
   tables = seedTables()
-  h.db = makeFakeSupabase(tables)
+  tracked = trackedDb(tables)
+  h.db = tracked.db
 })
 
-const guardCtx = (call: (init: CallInit) => Promise<Response>) => ({ call, tables: () => tables, loginAs })
+const guardCtx = (call: (init: CallInit) => Promise<Response>) => ({ call, tables: () => tables, db: () => tracked, loginAs })
 const byId = (table: string, id: string) => tables[table].find((r) => r.id === id)
 type ContractOut = { id: string; unit: { id: string } | null; occupant: { id: string } | null }
 
@@ -149,6 +153,29 @@ describe('POST /api/contracts', () => {
   const call = (init: CallInit) =>
     contractsRoute.POST(buildRequest('POST', '/api/contracts', { body: valid, ...init }))
   integrationGuards(guardCtx(call))
+  readFailureGuards(guardCtx(call), ['units', 'occupants'])
+
+  it('acepta TODOS los campos de la lista blanca', async () => {
+    const all = {
+      unit_id: 'unit-a2', occupant_id: 'occ-a', payer_occupant_id: 'occ-a', start_date: '2026-12-01',
+      end_date: '2027-11-30', monthly_amount: 9000, deposit_amount: 9000, deposit_paid: false, payment_day: 5,
+      status: 'active', contract_url: 'https://x.test/c.pdf', notes: 'n', aval: 'a', curp_arrendatario: 'c',
+      domicilio_arrendatario: 'd', drive_folder_url: 'https://x.test/f', rent_type: 'LTR', billing_start_date: '2026-12-01',
+    }
+    const res = await call({ ...asOrg(ORG_A), body: all })
+    expect(res.status).toBe(200)
+    expect(tables.contracts.at(-1)).toEqual({ id: 'new-contracts', ...all, org_id: ORG_A })
+  })
+
+  it('la respuesta trae unidad y ocupante sin leer nada DESPUÉS del insert', async () => {
+    tracked.queries.length = 0
+    const res = await call(asOrg(ORG_A))
+    expect(res.status).toBe(200)
+    const insertAt = tracked.queries.findIndex((q) => q.table === 'contracts' && q.op === 'insert')
+    const after = tracked.queries.slice(insertAt + 1)
+    expect(after.filter((q) => q.op === 'select')).toEqual([])
+    expect(after.map((q) => q.table)).toEqual(['webhook_events'])
+  })
 
   it('crea el contrato en la org pedida y registra el evento en ESA org', async () => {
     const res = await call(asOrg(ORG_A))
@@ -218,7 +245,8 @@ describe('GET /api/contacts', () => {
 
   it('org sin contactos → lista vacía', async () => {
     tables.occupants = tables.occupants.filter((o) => o.org_id !== ORG_A)
-    h.db = makeFakeSupabase(tables)
+    tracked = trackedDb(tables)
+  h.db = tracked.db
     const json = await jsonWithoutB(await call(asOrg(ORG_A)))
     expect(json.data).toEqual([])
   })
@@ -248,6 +276,17 @@ describe('PATCH /api/contacts', () => {
   const callWith = (body: unknown) => (init: CallInit) =>
     contactsRoute.PATCH(buildRequest('PATCH', '/api/contacts', { body, ...init }))
   integrationGuards(guardCtx(callWith({ id: 'occ-a', phone: '999' })))
+
+  it('acepta TODOS los campos de la lista blanca', async () => {
+    const all = {
+      name: 'Ana B', phone: '1', email: 'a@b.test', type: 'both', kind: 'person', notes: 'n', id_type: 'INE',
+      id_number: '123', rfc: 'XAXX010101000', razon_social: 'rs', regimen_fiscal: '605', cp_fiscal: '01000',
+      email_factura: 'f@b.test', requiere_factura: true,
+    }
+    const res = await callWith({ id: 'occ-a', ...all })(asOrg(ORG_A))
+    expect(res.status).toBe(200)
+    expect(byId('occupants', 'occ-a')).toMatchObject({ id: 'occ-a', org_id: ORG_A, ...all })
+  })
 
   it('contacto propio → se actualiza', async () => {
     const res = await callWith({ id: 'occ-a', phone: '999' })(asOrg(ORG_A))

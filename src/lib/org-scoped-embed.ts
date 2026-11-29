@@ -6,6 +6,9 @@
 // query con el filtro de org. Un hijo que no está en la org se entrega como
 // `null`; nunca se devuelven datos ajenos. Para una sola fila con rechazo de la
 // cadena completa ver `loadContractInOrg` (src/lib/org-scoped-contract.ts).
+//
+// En las escrituras los hijos se leen ANTES de escribir (`prepareEmbeds`): tras
+// un insert/update confirmado no queda ninguna lectura que pueda fallar.
 import type { SupabaseClient } from '@supabase/supabase-js'
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -52,7 +55,7 @@ export async function attachInOrg<T extends Row>(
     for (let i = 0; i < ids.length; i += IN_CHUNK) {
       const { data, error } = await db
         .from(embed.table)
-        .select(embed.columns ?? '*')
+        .select(columnsWithId(embed.columns))
         .in('id', ids.slice(i, i + IN_CHUNK))
         .eq(embed.orgColumn ?? 'org_id', orgId)
       if (error) throw new Error(error.message)
@@ -66,6 +69,32 @@ export async function attachInOrg<T extends Row>(
     })
   }
   return out as T[]
+}
+
+// El hijo se empareja por `id`: la proyección siempre lo incluye.
+function columnsWithId(columns?: string): string {
+  if (!columns) return '*'
+  const list = columns.split(',').map((c) => c.trim())
+  return list.includes('*') || list.includes('id') ? columns : `id, ${columns}`
+}
+
+/**
+ * Lee los hijos ANTES de escribir y devuelve una función que los cuelga en la
+ * fila ya escrita, sin más queries. Así una escritura confirmada nunca termina
+ * en 500 por una lectura posterior (el caller reintentaría y duplicaría, p.ej.
+ * un pago). `source` son los valores que se van a guardar (o la fila existente
+ * más los cambios): de ahí salen los ids de los hijos.
+ */
+export async function prepareEmbeds(
+  db: DB,
+  orgId: string,
+  source: Row,
+  embeds: OrgEmbed[],
+): Promise<<T extends Row>(row: T) => T> {
+  const [hydrated] = await attachInOrg(db, orgId, [source], embeds)
+  const children: Row = {}
+  for (const embed of embeds) children[embed.as] = hydrated[embed.as] ?? null
+  return (row) => ({ ...row, ...children })
 }
 
 /** contrato → unidad + ocupante (la forma que devolvían los embeds legacy). */

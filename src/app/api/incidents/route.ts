@@ -7,9 +7,8 @@
 import { NextRequest } from 'next/server'
 import { createServiceClient, apiError, apiOk } from '@/lib/api-auth'
 import { requireAdminCaller } from '@/lib/admin-auth'
-import { requireIntegrationCaller, pickAllowedFields } from '@/lib/integration-auth'
+import { requireIntegrationCaller, pickAllowedFields, rejectForeignRefs } from '@/lib/integration-auth'
 import { attachInOrg } from '@/lib/org-scoped-embed'
-import { findForeignRef } from '@/lib/agents/v1/org-refs'
 import { INCIDENT_FIELDS } from '@/lib/legacy-fields'
 import { logEvent } from '@/lib/webhooks'
 
@@ -37,7 +36,7 @@ export async function GET(request: NextRequest) {
 
   try {
     const rows = await attachInOrg(supabase, orgId, data || [], [
-      { as: 'unit', fk: 'unit_id', table: 'units', columns: 'id, number, type' },
+      { as: 'unit', fk: 'unit_id', table: 'units', columns: 'number, type' },
     ])
     // Misma forma que el embed legacy `unit:units(number, type)`.
     return apiOk(
@@ -58,11 +57,11 @@ export async function POST(request: NextRequest) {
   const values = picked.values
 
   const supabase = createServiceClient()
-  const foreign = await findForeignRef(supabase, orgId, [
+  const rejected = await rejectForeignRefs(supabase, orgId, [
     { table: 'units', id: values.unit_id as string | undefined, field: 'unit_id' },
     { table: 'occupants', id: values.reported_by as string | undefined, field: 'reported_by' },
   ])
-  if (foreign) return apiError(`${foreign} not found in this organization`, 404)
+  if (rejected) return rejected
 
   const { data, error } = await supabase
     .from('incidents')
