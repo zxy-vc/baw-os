@@ -1,26 +1,17 @@
 'use client'
 
-// BaW OS — Acciones de ciclo de vida reusables (Archivar / Restaurar / Eliminar).
+// BaW OS — Acciones de ciclo de vida reusables (Archivar / Restaurar).
 // Uniforme para edificios, unidades, contratos e inquilinos. Habla con /api/lifecycle.
+//
+// BAW-2 (#169): el borrado físico está deshabilitado en el servidor, así que
+// aquí ya no se ofrece "Eliminar": la acción para sacar algo de la operación
+// es archivar (reversible, conserva historial).
 
 import { useState, useRef, useEffect } from 'react'
-import { MoreHorizontal, Archive, ArchiveRestore, Trash2, AlertTriangle, Loader2 } from 'lucide-react'
+import { MoreHorizontal, Archive, ArchiveRestore, Loader2 } from 'lucide-react'
 import { useToast } from '@/components/Toast'
 
 type Entity = 'building' | 'unit' | 'contract' | 'occupant'
-
-interface Blocker {
-  key: string
-  label: string
-  count: number
-  hardFloor: boolean
-}
-
-interface Preflight {
-  canDelete: boolean
-  canForce: boolean
-  blockers: Blocker[]
-}
 
 export default function LifecycleActions({
   entity,
@@ -37,10 +28,8 @@ export default function LifecycleActions({
 }) {
   const toast = useToast()
   const [menuOpen, setMenuOpen] = useState(false)
-  const [dialog, setDialog] = useState<null | 'archive' | 'restore' | 'delete'>(null)
-  const [preflight, setPreflight] = useState<Preflight | null>(null)
+  const [dialog, setDialog] = useState<null | 'archive' | 'restore'>(null)
   const [loading, setLoading] = useState(false)
-  const [confirmText, setConfirmText] = useState('')
   const menuRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
@@ -52,7 +41,7 @@ export default function LifecycleActions({
     return () => document.removeEventListener('mousedown', onClick)
   }, [menuOpen])
 
-  async function post(action: 'archive' | 'restore' | 'delete' | 'force_delete') {
+  async function post(action: 'archive' | 'restore') {
     setLoading(true)
     try {
       const res = await fetch('/api/lifecycle', {
@@ -62,22 +51,10 @@ export default function LifecycleActions({
       })
       const json = await res.json()
       if (!res.ok || !json.success) {
-        if (res.status === 409 && Array.isArray(json.blockers)) {
-          // Borrado bloqueado: mostramos el detalle en el diálogo.
-          setPreflight({
-            canDelete: false,
-            canForce: json.blockers.length > 0 && !json.blockers.some((b: Blocker) => b.hardFloor),
-            blockers: json.blockers,
-          })
-          setDialog('delete')
-          return
-        }
         toast.error(json.error || `Error (${res.status})`)
         return
       }
-      const verb =
-        action === 'archive' ? 'archivado' : action === 'restore' ? 'restaurado' : 'eliminado'
-      toast.success(`${cap(LABEL[entity])} ${verb}`)
+      toast.success(`${cap(LABEL[entity])} ${action === 'archive' ? 'archivado' : 'restaurado'}`)
       close()
       onChanged()
     } catch {
@@ -87,30 +64,8 @@ export default function LifecycleActions({
     }
   }
 
-  async function openDelete() {
-    setMenuOpen(false)
-    setLoading(true)
-    try {
-      const res = await fetch(`/api/lifecycle?entity=${entity}&id=${id}`)
-      const json = await res.json()
-      if (!res.ok || !json.success) {
-        toast.error(json.error || 'No se pudo verificar dependencias')
-        return
-      }
-      setPreflight(json.data as Preflight)
-      setConfirmText('')
-      setDialog('delete')
-    } catch {
-      toast.error('Error de red — intenta de nuevo')
-    } finally {
-      setLoading(false)
-    }
-  }
-
   function close() {
     setDialog(null)
-    setPreflight(null)
-    setConfirmText('')
   }
 
   return (
@@ -140,9 +95,6 @@ export default function LifecycleActions({
               Archivar
             </MenuItem>
           )}
-          <MenuItem icon={<Trash2 className="w-4 h-4" />} danger onClick={openDelete}>
-            Eliminar
-          </MenuItem>
         </div>
       )}
 
@@ -178,104 +130,6 @@ export default function LifecycleActions({
           </DialogButtons>
         </Dialog>
       )}
-
-      {/* Diálogo eliminar */}
-      {dialog === 'delete' && preflight && (
-        <Dialog onClose={close}>
-          {preflight.canDelete ? (
-            <>
-              <h3 className="text-[15px] font-semibold mb-2" style={{ color: 'var(--baw-danger-fg)' }}>
-                Eliminar {LABEL[entity]}
-              </h3>
-              <p className="text-[13px] mb-4" style={{ color: 'var(--baw-muted)' }}>
-                Vas a eliminar <strong>{name}</strong> de forma <strong>permanente</strong>. Esta acción
-                no se puede deshacer.
-              </p>
-              <DialogButtons>
-                <button className="btn-secondary text-[13px] px-4 py-1.5" onClick={close} disabled={loading}>Cancelar</button>
-                <button
-                  className="text-[13px] px-4 py-1.5 rounded-lg font-medium text-white disabled:opacity-50"
-                  style={{ backgroundColor: 'var(--baw-danger-fg)' }}
-                  onClick={() => post('delete')}
-                  disabled={loading}
-                >
-                  {loading ? 'Eliminando…' : 'Eliminar permanentemente'}
-                </button>
-              </DialogButtons>
-            </>
-          ) : (
-            <>
-              <div className="flex items-center gap-2 mb-2">
-                <AlertTriangle className="w-5 h-5" style={{ color: 'var(--baw-warning-fg)' }} />
-                <h3 className="text-[15px] font-semibold" style={{ color: 'var(--baw-text)' }}>
-                  No se puede eliminar directamente
-                </h3>
-              </div>
-              <p className="text-[13px] mb-2" style={{ color: 'var(--baw-muted)' }}>
-                <strong>{name}</strong> tiene registros ligados:
-              </p>
-              <ul className="text-[13px] mb-3 space-y-1">
-                {preflight.blockers.map((b) => (
-                  <li key={b.key} className="flex items-center gap-2">
-                    <span
-                      className="inline-block w-1.5 h-1.5 rounded-full"
-                      style={{ backgroundColor: b.hardFloor ? 'var(--baw-danger-fg)' : 'var(--baw-warning-fg)' }}
-                    />
-                    <span style={{ color: 'var(--baw-text)' }}>{b.label}</span>
-                    {b.hardFloor && <span className="text-[11px]" style={{ color: 'var(--baw-danger-fg)' }}>(no se puede borrar)</span>}
-                  </li>
-                ))}
-              </ul>
-
-              {preflight.blockers.some((b) => b.hardFloor) ? (
-                <p className="text-[13px] mb-4 p-2 rounded" style={{ backgroundColor: 'var(--baw-danger-bg-soft, var(--baw-elevated))', color: 'var(--baw-muted)' }}>
-                  Incluye <strong>pagos</strong> (historia financiera): no se puede eliminar ni a la fuerza.
-                  La opción correcta es <strong>archivar</strong>.
-                </p>
-              ) : (
-                <p className="text-[13px] mb-4" style={{ color: 'var(--baw-muted)' }}>
-                  Recomendado: <strong>archivar</strong> (conserva todo). Si de verdad necesitas borrarlo,
-                  el <strong>force-delete</strong> eliminará también esos registros en cascada —
-                  es <strong>permanente</strong>.
-                </p>
-              )}
-
-              {preflight.canForce && (
-                <div className="mb-4">
-                  <label className="block text-[11px] font-medium mb-1" style={{ color: 'var(--baw-muted)' }}>
-                    Para forzar el borrado, escribe <strong>ELIMINAR</strong>:
-                  </label>
-                  <input
-                    className="input-field w-full"
-                    value={confirmText}
-                    onChange={(e) => setConfirmText(e.target.value)}
-                    placeholder="ELIMINAR"
-                  />
-                </div>
-              )}
-
-              <DialogButtons>
-                <button className="btn-secondary text-[13px] px-4 py-1.5" onClick={close} disabled={loading}>Cancelar</button>
-                {!archived && (
-                  <button className="btn-primary text-[13px] px-4 py-1.5 disabled:opacity-50" onClick={() => post('archive')} disabled={loading}>
-                    {loading ? 'Procesando…' : 'Archivar'}
-                  </button>
-                )}
-                {preflight.canForce && (
-                  <button
-                    className="text-[13px] px-4 py-1.5 rounded-lg font-medium text-white disabled:opacity-40"
-                    style={{ backgroundColor: 'var(--baw-danger-fg)' }}
-                    onClick={() => post('force_delete')}
-                    disabled={loading || confirmText !== 'ELIMINAR'}
-                  >
-                    {loading ? 'Eliminando…' : 'Forzar borrado'}
-                  </button>
-                )}
-              </DialogButtons>
-            </>
-          )}
-        </Dialog>
-      )}
     </div>
   )
 }
@@ -295,19 +149,17 @@ function MenuItem({
   icon,
   children,
   onClick,
-  danger,
 }: {
   icon: React.ReactNode
   children: React.ReactNode
   onClick: () => void
-  danger?: boolean
 }) {
   return (
     <button
       type="button"
       onClick={onClick}
       className="w-full flex items-center gap-2 px-3 py-2 text-[13px] text-left transition-colors hover:opacity-80"
-      style={{ color: danger ? 'var(--baw-danger-fg)' : 'var(--baw-text)' }}
+      style={{ color: 'var(--baw-text)' }}
     >
       {icon}
       {children}

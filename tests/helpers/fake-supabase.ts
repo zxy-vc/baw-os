@@ -1,5 +1,5 @@
-// Supabase en memoria para tests de org scoping. Solo aplica filtros .eq() e
-// .in(); el resto de modificadores (order, gt, gte, lt, lte, limit, range) son
+// Supabase en memoria para tests de org scoping. Solo aplica filtros .eq(),
+// .in() e .is(); el resto de modificadores (order, gt, gte, lt, lte, limit, range) son
 // no-op. Basta para verificar que una query acotada a otra org no encuentra la
 // fila.
 // No resuelve embeds (`x:tabla(...)`): pedir uno lanza, porque con service-role
@@ -12,6 +12,7 @@ export function makeFakeSupabase(tables: Record<string, Row[]>) {
       op: 'select' as 'select' | 'insert' | 'update' | 'delete',
       filters: [] as [string, unknown][],
       inFilters: [] as [string, unknown[]][],
+      isFilters: [] as [string, unknown][],
       payload: null as Row | null,
       single: null as null | 'single' | 'maybeSingle',
       countOnly: false,
@@ -21,7 +22,8 @@ export function makeFakeSupabase(tables: Record<string, Row[]>) {
       let rows = all.filter(
         (r) =>
           state.filters.every(([k, v]) => r[k] === v) &&
-          state.inFilters.every(([k, vs]) => vs.includes(r[k]))
+          state.inFilters.every(([k, vs]) => vs.includes(r[k])) &&
+          state.isFilters.every(([k, v]) => (r[k] ?? null) === v)
       )
       if (state.op === 'insert') {
         const row = { id: `new-${table}`, ...state.payload }
@@ -51,6 +53,11 @@ export function makeFakeSupabase(tables: Record<string, Row[]>) {
       },
       in: (k: string, vs: unknown[]) => {
         state.inFilters.push([k, vs])
+        return b
+      },
+      // .is(col, null): el NULL de SQL es null o columna ausente en la fila.
+      is: (k: string, v: unknown) => {
+        state.isFilters.push([k, v])
         return b
       },
       order: () => b,

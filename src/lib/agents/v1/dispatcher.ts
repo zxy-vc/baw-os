@@ -7,7 +7,7 @@
 // Mantener este dispatcher en sync con los handlers de cada endpoint write.
 
 import { createServiceClient } from '@/lib/supabase'
-import { archiveEntity, ENTITY_TABLE, type LifecycleEntity } from '@/lib/lifecycle'
+import { archiveEntity, entityBelongsToOrg, ENTITY_TABLE, type LifecycleEntity } from '@/lib/lifecycle'
 import { checkTaskEntity, findForeignRef } from './org-refs'
 
 export interface DispatchContext {
@@ -265,16 +265,13 @@ export async function dispatchApprovedAction(ctx: DispatchContext): Promise<Disp
         return { ok: false, error: 'payload inválido: entity/id requeridos' }
       }
       // Scoping por org: el agente solo archiva entidades de su propia org.
-      const { data: row } = await supabase
-        .from(ENTITY_TABLE[p.entity])
-        .select('org_id')
-        .eq('id', p.id)
-        .maybeSingle()
-      if (!row || (row as { org_id: string }).org_id !== ctx.orgId) {
-        return { ok: false, error: 'entidad no encontrada en esta organización' }
-      }
+      // Mismo chequeo que el handler directo de /v1/lifecycle, y archiveEntity
+      // vuelve a filtrar por org en cada escritura (#177).
       try {
-        await archiveEntity(supabase, p.entity, p.id)
+        if (!(await entityBelongsToOrg(supabase, p.entity, p.id, ctx.orgId))) {
+          return { ok: false, error: 'entidad no encontrada en esta organización' }
+        }
+        await archiveEntity(supabase, p.entity, p.id, ctx.orgId)
       } catch (e) {
         return { ok: false, error: e instanceof Error ? e.message : 'archive failed' }
       }
