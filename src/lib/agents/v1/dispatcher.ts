@@ -11,6 +11,7 @@ import { archiveEntity, ENTITY_TABLE, type LifecycleEntity } from '@/lib/lifecyc
 import { checkTaskEntity, findForeignRef } from './org-refs'
 import { resolveResourceApproval, type PatchApproval, type PatchResolution } from './resource-approval'
 import { assignIncident, resolveIncident, updateIncidentStatus } from './incident-writes'
+import { assignTask, completeTask, updateTask } from './task-writes'
 
 export interface DispatchContext {
   approvalId: string
@@ -38,6 +39,13 @@ function resourceAction(actionType: string) {
       return assignIncident
     case 'incident.resolve':
       return resolveIncident
+
+    case 'task.update':
+      return updateTask
+    case 'task.assign':
+      return assignTask
+    case 'task.complete':
+      return completeTask
 
   }
 }
