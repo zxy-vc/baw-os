@@ -31,8 +31,10 @@ import {
   type ResolvedClassification,
   type TriggerSource,
 } from './classifier'
+import { verifyHumanTrigger } from './human-proof'
 import { createServiceClient } from '@/lib/supabase'
 import { hashApiKey } from '@/lib/agents/auth'
+import { forbiddenAgentScopes } from '@/lib/agents/issuable-scopes'
 
 export interface V1HandlerCtx {
   auth: AgentAuthResult
@@ -73,8 +75,19 @@ function asV1Route(
   run: (auth: AgentAuthResult, req: NextRequest) => Promise<NextResponse>
 ): V1Route {
   // withAuth revalida scopes: quien autentique por fuera no puede saltárselos.
+  // Mismas reglas que authenticateAgentRequest (#175): una identidad con '*' o
+  // approvals:resolve se rechaza entera, y '*' no es comodín.
   const withAuth = async (auth: AgentAuthResult, req: NextRequest) => {
-    const missing = scopes.filter((s) => !auth.scopes.includes(s) && !auth.scopes.includes('*'))
+    const forbidden = forbiddenAgentScopes(auth.scopes)
+    if (forbidden.length > 0) {
+      return agentAuthErrorResponse({
+        ok: false,
+        status: 403,
+        code: 'forbidden_credential_scope',
+        message: `Credential carries scopes that agents can no longer hold: ${forbidden.join(', ')}`,
+      })
+    }
+    const missing = scopes.filter((s) => !auth.scopes.includes(s))
     if (missing.length > 0) {
       return agentAuthErrorResponse({
         ok: false,
@@ -163,10 +176,22 @@ export function v1Write<TBody = Record<string, unknown>>(opts: {
     }
 
     // Origen del disparo: el skill manda `x-baw-trigger: human` cuando la acción
-    // es una solicitud directa de Fran (p.ej. comando en Discord), o `auto`
-    // (default) cuando la detonó un trigger externo/autónomo. Ver classifier.
-    const triggerHeader = (req.headers.get('x-baw-trigger') || '').toLowerCase()
-    const triggerSource: TriggerSource = triggerHeader === 'human' ? 'human' : 'auto'
+    // es una solicitud directa de un owner/admin (chat in-app o Discord), o
+    // `auto` (default) cuando la detonó un trigger externo/autónomo. Ver
+    // classifier. `human` NO es autodeclarable (#174): solo cuenta con una
+    // prueba verificable en el servidor (`x-baw-interaction-id` → interacción
+    // abierta, misma org y agente, creada por owner/admin; ver human-proof.ts).
+    // Sin prueba, se ignora y la acción se clasifica como 'auto'.
+    const triggerHeader = (req.headers.get('x-baw-trigger') || '').trim().toLowerCase()
+    let triggerSource: TriggerSource = 'auto'
+    let humanInteractionId: string | null = null
+    if (triggerHeader === 'human') {
+      const proof = await verifyHumanTrigger(auth, req)
+      if (proof.ok) {
+        triggerSource = 'human'
+        humanInteractionId = proof.interactionId
+      }
+    }
 
     // Classifier
     const classification = await resolveActionClassification(
@@ -229,7 +254,12 @@ export function v1Write<TBody = Record<string, unknown>>(opts: {
           agent_id: auth.agentId,
           triggered_by: 'agent',
           status: 'running',
-          input: { endpoint: opts.endpoint, action_type: opts.actionType } as object,
+          input: {
+            endpoint: opts.endpoint,
+            action_type: opts.actionType,
+            trigger_source: triggerSource,
+            ...(humanInteractionId ? { human_interaction_id: humanInteractionId } : {}),
+          } as object,
         })
         .select('id')
         .single()

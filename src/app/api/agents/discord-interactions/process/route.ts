@@ -129,6 +129,10 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           interaction_id: interactionId,
+          // id de la fila en agent_interactions: lo que el skill manda en
+          // `x-baw-interaction-id` como prueba de orden humana (#174) y el que
+          // usa PATCH /v1/interactions/:id para cerrarla.
+          baw_interaction_id: interaction.id,
           interaction_token: interactionToken,
           agent_id: agentId,
           raw_interaction: rawInteraction,

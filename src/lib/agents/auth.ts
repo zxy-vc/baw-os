@@ -15,6 +15,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { createServiceClient } from '@/lib/supabase'
 import { timingSafeEqualStr } from '@/lib/api-auth'
 import type { AgentId } from './types'
+import { forbiddenAgentScopes } from './issuable-scopes'
 
 const KEY_PREFIX_LIVE = 'sk_live_'
 const KEY_PREFIX_TEST = 'sk_test_'
@@ -180,11 +181,22 @@ export async function authenticateAgentRequest(
     }
   }
 
-  // Scope check
+  // Scopes prohibidos (#175): una credencial con '*' o approvals:resolve
+  // (fila vieja o escrita directo en la BD) se rechaza entera, sin importar
+  // qué scopes pida el endpoint. Hay que revocarla y emitir otra.
   const grantedScopes = (matched.scopes as string[]) || []
-  const missing = requiredScopes.filter(
-    (s) => !grantedScopes.includes(s) && !grantedScopes.includes('*')
-  )
+  const forbidden = forbiddenAgentScopes(grantedScopes)
+  if (forbidden.length > 0) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'forbidden_credential_scope',
+      message: `Credential carries scopes that agents can no longer hold: ${forbidden.join(', ')}. Revoke it and issue a new one.`,
+    }
+  }
+
+  // Scope check: coincidencia exacta. '*' ya no es comodín (#175).
+  const missing = requiredScopes.filter((s) => !grantedScopes.includes(s))
   if (missing.length > 0) {
     return {
       ok: false,
@@ -282,6 +294,10 @@ export async function verifyAgentBearer(
   )
 
   if (!matched) return null
+
+  // Mismas reglas que authenticateAgentRequest (#175): con '*' o
+  // approvals:resolve la credencial no sirve (p.ej. en /api/mcp).
+  if (forbiddenAgentScopes((matched.scopes as string[]) || []).length > 0) return null
 
   if (matched.expires_at) {
     const expiresAt = new Date(matched.expires_at as string).getTime()

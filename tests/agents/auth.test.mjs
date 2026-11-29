@@ -45,8 +45,10 @@ function timingSafeEqual(a, b) {
   return diff === 0
 }
 
+// #175: '*' ya no es comodín, y '*' / approvals:resolve invalidan la credencial.
+const FORBIDDEN_AGENT_SCOPES = ['*', 'approvals:resolve']
+
 function hasRequiredScopes(grantedScopes, requiredScopes) {
-  if (grantedScopes.includes('*')) return { ok: true, missing: [] }
   const missing = requiredScopes.filter((s) => !grantedScopes.includes(s))
   return { ok: missing.length === 0, missing }
 }
@@ -73,6 +75,10 @@ function createMockAuthenticator(dbRows) {
 
     if (matched.expires_at && Date.now() > new Date(matched.expires_at).getTime()) {
       return { ok: false, status: 401, code: 'credential_expired' }
+    }
+
+    if (matched.scopes.some((s) => FORBIDDEN_AGENT_SCOPES.includes(s))) {
+      return { ok: false, status: 403, code: 'forbidden_credential_scope' }
     }
 
     const { ok, missing } = hasRequiredScopes(matched.scopes, requiredScopes)
@@ -228,7 +234,7 @@ await test('inválido: credential expirada', async () => {
 })
 
 // ── 8. Scopes con wildcard (*) ────────────────────────────────────────────────
-await test('válido: scope wildcard (*) concede acceso a cualquier scope', async () => {
+await test('#175: scope wildcard (*) ya no concede nada: la credencial se rechaza', async () => {
   const { plainKey: superKey, prefix: superPrefix } = generateApiKey('live')
   const superHash = await hashApiKey(superKey)
   const dbWithSuper = [
@@ -251,7 +257,9 @@ await test('válido: scope wildcard (*) concede acceso a cualquier scope', async
     'payments:write',
     'cfdi:emit',
   ])
-  assert.equal(result.ok, true)
+  assert.equal(result.ok, false)
+  assert.equal(result.status, 403)
+  assert.equal(result.code, 'forbidden_credential_scope')
 })
 
 // ── 9. hashApiKey determinístico ──────────────────────────────────────────────
