@@ -1,8 +1,10 @@
-// BaW OS v1 — GET /v1/reservations
+// BaW OS v1 — GET + POST /v1/reservations
 import { v1Read } from '@/lib/agents/v1/handler'
 import { v1Ok, v1Error } from '@/lib/agents/v1/responses'
 import { parsePagination, makeCursor } from '@/lib/agents/v1/pagination'
 import { createServiceClient } from '@/lib/supabase'
+import { v1ResourceWrite } from '@/lib/agents/v1/resource-write'
+import { createReservation } from '@/lib/agents/v1/reservation-writes'
 
 export const GET = v1Read({
   scopes: ['reservations:read'],
@@ -44,4 +46,11 @@ export const GET = v1Read({
 
     return v1Ok(trimmed, { next_cursor, limit })
   },
+})
+
+export const POST = v1ResourceWrite({
+  scopes: ['reservations:write'],
+  method: 'POST',
+  endpoint: '/v1/reservations',
+  actions: { 'reservation.create': createReservation },
 })

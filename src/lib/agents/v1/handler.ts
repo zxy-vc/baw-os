@@ -25,6 +25,7 @@ import {
   checkIdempotency,
   idempotencyConflictResponse,
   persistIdempotency,
+  runIdempotentWrite,
 } from './idempotency'
 import {
   resolveActionClassification,
@@ -125,20 +126,23 @@ export function v1Read(opts: {
  */
 export function v1Write<TBody = Record<string, unknown>>(opts: {
   scopes: string[]
-  actionType: string
+  actionType: string | ((body: TBody) => string)
   endpoint: string // p.ej. '/v1/incidents'
   method?: 'POST' | 'PATCH' | 'PUT' | 'DELETE'
   /**
    * Validador opcional del body. Lanza v1Error si inválido.
    */
-  validate?: (body: unknown) => TBody
+  validate?: (body: unknown, req: NextRequest) => TBody
+  requireApproval?: (body: TBody) => boolean
+  beforeApproval?: (ctx: V1HandlerCtx & { body: TBody }) => Promise<NextResponse | null>
+  guardIdempotency?: boolean
   /**
    * Handler que ejecuta la acción cuando ya está autorizada (AUTO o approval granted).
    */
   handler: (ctx: V1WriteHandlerCtx<TBody>) => Promise<NextResponse>
 }): V1Route {
   const method = opts.method || 'POST'
-  return asV1Route(opts.scopes, async (auth, req) => {
+  const run = async (auth: AgentAuthResult, req: NextRequest) => {
     // Parse body
     let rawBody = ''
     let parsed: unknown = {}
@@ -151,12 +155,13 @@ export function v1Write<TBody = Record<string, unknown>>(opts: {
 
     let body: TBody
     try {
-      body = opts.validate ? opts.validate(parsed) : (parsed as TBody)
+      body = opts.validate ? opts.validate(parsed, req) : (parsed as TBody)
     } catch (e) {
       const msg = e instanceof Error ? e.message : 'invalid body'
       return v1Error('invalid_body', msg, 400)
     }
 
+    const actionType = typeof opts.actionType === 'function' ? opts.actionType(body) : opts.actionType
     const idCtx = {
       orgId: auth.orgId,
       agentId: auth.agentId,
@@ -166,7 +171,9 @@ export function v1Write<TBody = Record<string, unknown>>(opts: {
     }
 
     // Idempotency check
-    const idem = await checkIdempotency(req, idCtx, rawBody)
+    const idem = opts.guardIdempotency
+      ? { hit: false as const, key: null, bodyHash: null }
+      : await checkIdempotency(req, idCtx, rawBody)
     if ('conflict' in idem) return idempotencyConflictResponse()
     if (idem.hit) {
       return NextResponse.json(idem.body, { status: idem.status })
@@ -182,7 +189,7 @@ export function v1Write<TBody = Record<string, unknown>>(opts: {
     const classification = await resolveActionClassification(
       auth.orgId,
       auth.agentId,
-      opts.actionType,
+      actionType,
       triggerSource
     )
 
@@ -191,7 +198,9 @@ export function v1Write<TBody = Record<string, unknown>>(opts: {
     }
 
     // REQUIRE_APPROVAL → encolar y devolver 202
-    if (classification.classification === 'REQUIRE_APPROVAL') {
+    if (classification.classification === 'REQUIRE_APPROVAL' || opts.requireApproval?.(body)) {
+      const rejection = await opts.beforeApproval?.({ auth, req, body })
+      if (rejection) return rejection
       const supabase = createServiceClient()
       const { data: approval, error: insertErr } = await supabase
         .from('agent_approvals')
@@ -199,8 +208,8 @@ export function v1Write<TBody = Record<string, unknown>>(opts: {
           org_id: auth.orgId,
           agent_id: auth.agentId,
           credential_id: auth.credentialId,
-          action_type: opts.actionType,
-          resource_type: opts.actionType.split('.')[0],
+          action_type: actionType,
+          resource_type: actionType.split('.')[0],
           payload: body as object,
           reason: (req.headers.get('x-baw-reason') || '').slice(0, 500) || null,
         })
@@ -239,7 +248,7 @@ export function v1Write<TBody = Record<string, unknown>>(opts: {
           agent_id: auth.agentId,
           triggered_by: 'agent',
           status: 'running',
-          input: { endpoint: opts.endpoint, action_type: opts.actionType } as object,
+          input: { endpoint: opts.endpoint, action_type: actionType } as object,
         })
         .select('id')
         .single()
@@ -311,7 +320,16 @@ export function v1Write<TBody = Record<string, unknown>>(opts: {
       }
     }
     return response
-  })
+  }
+  return asV1Route(opts.scopes, opts.guardIdempotency
+    ? (auth, req) => runIdempotentWrite(req, {
+        orgId: auth.orgId,
+        agentId: auth.agentId,
+        credentialId: auth.credentialId,
+        endpoint: req.nextUrl.pathname.replace(/\/$/, ''),
+        method,
+      }, () => run(auth, req))
+    : run)
 }
 
 // Re-export para conveniencia

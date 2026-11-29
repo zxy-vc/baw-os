@@ -9,6 +9,8 @@
 import { createServiceClient } from '@/lib/supabase'
 import { archiveEntity, ENTITY_TABLE, type LifecycleEntity } from '@/lib/lifecycle'
 import { checkTaskEntity, findForeignRef } from './org-refs'
+import { dispatchResourceAction } from './resource-write'
+import { cancelReservation, createReservation } from './reservation-writes'
 
 export interface DispatchContext {
   approvalId: string
@@ -31,6 +33,11 @@ export async function dispatchApprovedAction(ctx: DispatchContext): Promise<Disp
   const supabase = createServiceClient()
 
   switch (ctx.actionType) {
+    case 'reservation.create':
+      return dispatchResourceAction(supabase, ctx, createReservation)
+    case 'reservation.cancel':
+      return dispatchResourceAction(supabase, ctx, cancelReservation)
+
     case 'incident.create': {
       const p = ctx.payload as {
         unit_id?: string

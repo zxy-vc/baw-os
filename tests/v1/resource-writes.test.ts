@@ -1,0 +1,165 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { NextRequest } from 'next/server'
+import { makeFakeSupabase, type Row } from '../helpers/fake-supabase'
+import { hashApiKey } from '@/lib/agents/auth'
+import { dispatchApprovedAction } from '@/lib/agents/v1/dispatcher'
+import { POST as createReservation } from '@/app/api/v1/reservations/route'
+import { PATCH as cancelReservation } from '@/app/api/v1/reservations/[id]/route'
+
+const fixture = vi.hoisted(() => ({ db: null as ReturnType<typeof makeFakeSupabase> | null }))
+vi.mock('@/lib/supabase', () => ({ createServiceClient: () => fixture.db }))
+
+const A = '10000000-0000-4000-8000-000000000001'
+const B = '10000000-0000-4000-8000-000000000002'
+const A2 = '10000000-0000-4000-8000-000000000003'
+const TOKEN_A = 'sk_test_agent_org_a'
+const TOKEN_B = 'sk_test_agent_org_b'
+const AGENT = 'test-agent'
+let tables: Record<string, Row[]>
+
+beforeEach(async () => {
+  tables = {
+    units: [
+      { id: A, org_id: 'org-a', archived_at: null },
+      { id: B, org_id: 'org-b', archived_at: null },
+    ],
+    occupants: [
+      { id: A, org_id: 'org-a' },
+      { id: B, org_id: 'org-b' },
+    ],
+    agent_credentials: await Promise.all([TOKEN_A, TOKEN_B].map(async (token, index) => ({
+      id: `cred-${index}`, agent_id: AGENT, org_id: index === 0 ? 'org-a' : 'org-b', status: 'active',
+      api_key_prefix: token.slice(0, 12), api_key_hash: await hashApiKey(token),
+      scopes: ['reservations:write', 'incidents:write', 'tasks:write', 'units:write', 'contracts:write'],
+    }))),
+    agent_policies: [{ org_id: 'org-a', agent_id: AGENT, autonomy_level: 2 }],
+    reservations: [],
+    contracts: [],
+    unit_blocks: [],
+    idempotency_keys: [],
+    agent_approvals: [],
+    agent_runs: [],
+    agent_actions: [],
+  }
+  fixture.db = makeFakeSupabase(tables)
+})
+
+function request(
+  path: string,
+  body: unknown,
+  { token = TOKEN_A as string | null, key = 'request-1', trigger = 'auto', method = 'PATCH' } = {},
+) {
+  const headers = new Headers({ 'content-type': 'application/json', 'x-baw-trigger': trigger })
+  if (token) headers.set('authorization', `Bearer ${token}`)
+  if (key) headers.set('idempotency-key', key)
+  return new NextRequest(`http://local/api/v1/${path}`, { method, headers, body: JSON.stringify(body) })
+}
+
+function executeApproval(approval: Row, payload = approval.payload as Row) {
+  return dispatchApprovedAction({
+    approvalId: approval.id as string,
+    orgId: approval.org_id as string,
+    agentId: approval.agent_id as string,
+    actionType: approval.action_type as string,
+    payload,
+    resolvedBy: 'reviewer',
+  })
+}
+
+const booking = {
+  unit_id: A, guest_name: 'Visita de prueba', check_in: '2030-05-01', check_out: '2030-05-04',
+  price_per_night: 70, total_price: 210,
+}
+const create = (body: unknown = booking, options?: Parameters<typeof request>[2]) =>
+  createReservation(request('reservations', body, { ...options, method: 'POST' }))
+const cancel = (id: string, options?: Parameters<typeof request>[2], body: unknown = {}) =>
+  cancelReservation(request(`reservations/${id}`, body, options))
+
+describe('escrituras de reservaciones v1', () => {
+  it('exige credencial y scope de escritura tanto al crear como al cancelar', async () => {
+    expect((await create(booking, { token: null })).status).toBe(401)
+    expect((await cancel(A, { token: null })).status).toBe(401)
+    tables.agent_credentials[0].scopes = ['reservations:read']
+    expect((await create()).status).toBe(403)
+    expect((await cancel(A)).status).toBe(403)
+    expect(tables.agent_approvals).toHaveLength(0)
+  })
+
+  it('encola solo una aprobación con reintentos simultáneos aun con trigger humano y L4', async () => {
+    Object.assign(tables.agent_policies[0], {
+      autonomy_level: 4, per_action: { 'reservation.create': 'AUTO', 'reservation.cancel': 'LOG' },
+    })
+    const responses = await Promise.all([create(booking, { trigger: 'human' }), create(booking, { trigger: 'human' })])
+    expect(responses.some((res) => res.status === 202)).toBe(true)
+    expect(responses.every((res) => [202, 409].includes(res.status))).toBe(true)
+    const repeat = await create(booking, { trigger: 'human' })
+    expect(repeat.status).toBe(202)
+    expect(await repeat.json()).toEqual(await responses.find((res) => res.status === 202)!.json())
+    expect(tables.agent_approvals).toHaveLength(1)
+    const approval = tables.agent_approvals[0]
+    expect(approval).toMatchObject({ org_id: 'org-a', action_type: 'reservation.create', payload: booking })
+    expect(tables.reservations).toHaveLength(0)
+    expect(tables.agent_actions).toHaveLength(0)
+
+    expect((await executeApproval(approval)).ok).toBe(true)
+    expect((await executeApproval(approval)).ok).toBe(true)
+    expect(tables.reservations).toHaveLength(1)
+    expect(tables.reservations[0]).toMatchObject({
+      organization_id: 'org-a', status: 'confirmed', payment_status: 'pending', amount_paid: 0, created_by_agent_id: AGENT,
+    })
+
+    const reservationId = '20000000-0000-4000-8000-000000000001'
+    tables.reservations[0].id = reservationId
+    const pending = await cancel(reservationId, { trigger: 'human', key: 'cancel' })
+    expect(pending.status).toBe(202)
+    expect((await cancel(reservationId, { key: 'cancel' })).status).toBe(202)
+    expect(tables.agent_approvals).toHaveLength(2)
+    expect(tables.reservations[0].status).toBe('confirmed')
+    const cancelApproval = tables.agent_approvals[1]
+    expect(cancelApproval).toMatchObject({ action_type: 'reservation.cancel', payload: { id: reservationId } })
+    expect((await executeApproval(cancelApproval)).ok).toBe(true)
+    expect((await executeApproval(cancelApproval)).ok).toBe(true)
+    expect(tables.reservations[0]).toMatchObject({ status: 'cancelled', payment_status: 'pending', amount_paid: 0 })
+  })
+
+  it('comprueba disponibilidad con contratos al encolar y vuelve a comprobar al aprobar', async () => {
+    const contract = { unit_id: A, org_id: 'org-a', status: 'active', start_date: '2030-04-01', end_date: '2030-05-01' }
+    tables.contracts.push(contract)
+    expect((await create()).status).toBe(409)
+    expect(tables.agent_approvals).toHaveLength(0)
+    tables.contracts.length = 0
+    expect((await create(booking, { key: 'new-attempt' })).status).toBe(202)
+    tables.contracts.push(contract)
+    expect((await executeApproval(tables.agent_approvals[0])).ok).toBe(false)
+    expect(tables.reservations).toHaveLength(0)
+  })
+
+  it('aísla unidades, contactos, reservaciones e idempotencia entre organizaciones', async () => {
+    tables.reservations.push({ id: B, unit_id: B, organization_id: 'org-b', status: 'confirmed' })
+    expect((await create({ ...booking, unit_id: B }, { key: 'cross-org' })).status).toBe(404)
+    expect((await create({ ...booking, occupant_id: B }, { key: 'foreign-contact' })).status).toBe(404)
+    expect((await cancel(B, { key: 'cancel' })).status).toBe(404)
+    expect(tables.agent_approvals).toHaveLength(0)
+
+    expect((await create()).status).toBe(202)
+    expect((await create({ ...booking, unit_id: B }, { token: TOKEN_B })).status).toBe(202)
+    expect(tables.agent_approvals).toHaveLength(2)
+    expect((await executeApproval(tables.agent_approvals[0], { ...booking, unit_id: B })).ok).toBe(false)
+    expect((await executeApproval(tables.agent_approvals[0], { ...booking, occupant_id: B })).ok).toBe(false)
+    expect((await executeApproval({ ...tables.agent_approvals[0], action_type: 'reservation.cancel' }, { id: B })).ok)
+      .toBe(false)
+    expect(tables.reservations).toEqual([{ id: B, unit_id: B, organization_id: 'org-b', status: 'confirmed' }])
+  })
+
+  it('rechaza campos de pago y cambios de id y detecta reuso de clave en otro recurso', async () => {
+    tables.reservations.push(
+      { id: A, organization_id: 'org-a', status: 'confirmed' },
+      { id: A2, organization_id: 'org-a', status: 'confirmed' },
+    )
+    expect((await create({ ...booking, payment_status: 'paid' }, { key: 'payment-field' })).status).toBe(400)
+    expect((await cancel(A, { key: 'body-id' }, { id: B })).status).toBe(400)
+    expect((await cancel(A)).status).toBe(202)
+    expect((await cancel(A2)).status).toBe(409)
+    expect(tables.agent_approvals).toHaveLength(1)
+  })
+})

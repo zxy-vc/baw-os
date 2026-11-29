@@ -5,6 +5,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createServiceClient } from '@/lib/supabase'
 import { hashApiKey } from '@/lib/agents/auth'
+import { v1Error } from './responses'
 
 export interface IdempotencyContext {
   orgId: string
@@ -118,4 +119,68 @@ export function idempotencyConflictResponse(): NextResponse {
     },
     { status: 409 }
   )
+}
+
+/**
+ * Los writes por recurso reservan el slot antes de encolar o mutar. La clave
+ * única de Postgres serializa reintentos entre instancias del servidor.
+ */
+export async function runIdempotentWrite(
+  req: NextRequest,
+  ctx: IdempotencyContext,
+  run: () => Promise<NextResponse>,
+): Promise<NextResponse> {
+  const key = req.headers.get('idempotency-key')?.trim()
+  if (!key || key.length > 200) {
+    return v1Error('invalid_idempotency_key', 'Se requiere Idempotency-Key de hasta 200 caracteres')
+  }
+
+  try {
+    const db = createServiceClient()
+    const hash = await hashApiKey(JSON.stringify([ctx.method, ctx.endpoint, await req.clone().text()]))
+    const scope = { org_id: ctx.orgId, agent_id: ctx.agentId, idempotency_key: key }
+    const keys = () => db.from('idempotency_keys')
+    const now = new Date()
+    const { error: cleanupError } = await keys().delete().match(scope).lte('expires_at', now.toISOString())
+    if (cleanupError) throw cleanupError
+    const { data: claim, error: claimError } = await keys()
+      .upsert({
+        ...scope,
+        credential_id: ctx.credentialId,
+        endpoint: ctx.endpoint,
+        method: ctx.method,
+        request_hash: hash,
+        response_status: 0,
+        response_body: {},
+        expires_at: new Date(now.getTime() + 86_400_000).toISOString(),
+      }, { onConflict: 'org_id,agent_id,idempotency_key', ignoreDuplicates: true })
+      .select('id')
+      .maybeSingle()
+    if (claimError) throw claimError
+
+    if (!claim) {
+      const { data: existing, error } = await keys()
+        .select('request_hash, response_status, response_body').match(scope).single()
+      if (error || !existing) throw error
+      if (existing.request_hash !== hash) return idempotencyConflictResponse()
+      if (existing.response_status === 0) {
+        return v1Error('request_in_progress', 'La operación está en curso o su resultado sigue sin confirmar', 409)
+      }
+      return NextResponse.json(existing.response_body, { status: existing.response_status })
+    }
+
+    const response = await run()
+    // Ante un 5xx el resultado puede ser incierto. Mantener el slot impide
+    // que un reintento vuelva a ejecutar una mutación que ya hizo commit.
+    if (response.status < 500) {
+      const { error } = await keys().update({
+        response_status: response.status,
+        response_body: await response.clone().json(),
+      }).match(scope).eq('id', claim.id)
+      if (error) console.error('v1 idempotency response persistence failed', error.code)
+    }
+    return response
+  } catch {
+    return v1Error('idempotency_unavailable', 'No se pudo confirmar el estado de la operación', 503)
+  }
 }
