@@ -152,7 +152,7 @@ describe('GET /v1/approvals/:id', () => {
 
 describe('POST /v1/approvals/:id/grant', () => {
   describeAuth(ctx, {
-    route: grantRoute.POST, method: 'POST', path: `/approvals/${ids.apprA1}/grant`, scope: 'approvals:resolve', wrongScope: 'approvals:read',
+    route: grantRoute.POST, method: 'POST', path: `/approvals/${ids.apprA1}/grant`, scope: 'approvals:resolve', wrongScope: 'approvals:read', mkKey: (w) => resolverKey(w),
   })
 
   it('un agente con solo approvals:read o writes NO puede auto-aprobarse (403) y no se ejecuta nada', async () => {
@@ -340,6 +340,7 @@ describe('POST /v1/approvals/:id/grant', () => {
     (x) => {
       expect(x.statuses).toEqual([200, 200])
       expect(x.created).toHaveLength(2)
+      expect(x.approvalStatus).toBe('granted')
       expect([...x.resultIds].sort()).toEqual([...x.created].sort()) // cada 200 ejecutó la suya
     },
     // correcto: exactamente un 200, que corresponde a la ÚNICA incidencia creada y al resultado
@@ -381,7 +382,7 @@ describe('POST /v1/approvals/:id/grant', () => {
 
 describe('POST /v1/approvals/:id/deny', () => {
   describeAuth(ctx, {
-    route: denyRoute.POST, method: 'POST', path: `/approvals/${ids.apprA1}/deny`, scope: 'approvals:resolve', wrongScope: 'approvals:read',
+    route: denyRoute.POST, method: 'POST', path: `/approvals/${ids.apprA1}/deny`, scope: 'approvals:resolve', wrongScope: 'approvals:read', mkKey: (w) => resolverKey(w),
   })
 
   it('deniega: status denied, resolved_at y nota; NO ejecuta ni audita acciones', async () => {

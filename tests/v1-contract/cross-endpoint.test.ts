@@ -47,8 +47,10 @@ describe('Idempotency-Key', () => {
       // reintentos de ambos: con llaves bien acotadas cada endpoint recupera SU respuesta
       const replayFirst = await call(incidents.POST, { method: 'POST', path: '/incidents', key, body, idempotencyKey: 'misma-llave' })
       const replaySecond = await call(tasks.POST, { method: 'POST', path: '/tasks', key, body, idempotencyKey: 'misma-llave' })
+      // y de nuevo la incidencia DESPUÉS de todos los reintentos de /tasks
+      const replayFirstAfter = await call(incidents.POST, { method: 'POST', path: '/incidents', key, body, idempotencyKey: 'misma-llave' })
       return {
-        first, second, replayFirst, replaySecond, tasksCreated,
+        first, second, replayFirst, replayFirstAfter, replaySecond, tasksCreated,
         incidentsCreated: w.db.count('incidents') - incidentsBefore,
         tasksTotalCreated: w.db.count('tasks') - tasksBefore,
         taskIdsBefore,
@@ -67,8 +69,12 @@ describe('Idempotency-Key', () => {
       expect([200, 409]).toContain(x.second.status)
       expect(x.second.json).not.toEqual(x.first.json)
       expect(x.incidentsCreated).toBe(1)
-      expect(x.replayFirst).toEqual(x.first) // el conflicto no invalida la caché de la incidencia
+      expect(x.replayFirst).toEqual(x.first) // el conflicto no invalida la caché de la incidencia…
+      expect(x.replayFirstAfter).toEqual(x.first) // …ni siquiera tras los reintentos de /tasks
       if (x.second.status === 409) {
+        // el reintento de /tasks sigue rechazado: jamás el 200 cacheado de la incidencia
+        expect(x.replaySecond.status).toBe(409)
+        expect(x.replaySecond.json).not.toEqual(x.first.json)
         expect(x.tasksTotalCreated).toBe(0)
       } else {
         expect(x.tasksCreated).toBe(1)

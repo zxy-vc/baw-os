@@ -64,6 +64,8 @@ export interface AuthCfg {
   query?: Record<string, string>
   /** Scope de otro recurso/otra operación que NO debe servir. */
   wrongScope: string
+  /** Cómo emitir la credencial del caso positivo (default: solo `scope`). Grant/deny usan resolverKey(). */
+  mkKey?: (w: World) => Promise<string>
   /** Status HTTP que significan "pasó la autenticación" con una credencial válida (default 200/202). */
   okStatus?: number[]
 }
@@ -136,7 +138,7 @@ export function describeAuth(ctx: Ctx, cfg: AuthCfg) {
     })
 
     it('x-api-key también autentica (resultado exitoso, no 401/403/500)', async () => {
-      const key = await ctx.w.key({ scopes: [cfg.scope] })
+      const key = await (cfg.mkKey ? cfg.mkKey(ctx.w) : ctx.w.key({ scopes: [cfg.scope] }))
       const r = await req(key, { keyHeader: 'x-api-key' })
       expect(cfg.okStatus ?? [200, 202]).toContain(r.status)
     })
