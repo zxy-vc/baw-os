@@ -1,17 +1,28 @@
 // BaW OS — Reservations API (Booking Engine)
+//
+// BAW-2 (#72): solo integración. API key + org explícita validada por request
+// (antes: `getOrgId()`, la org cacheada en el proceso). OJO: la columna de org
+// de `reservations` es `organization_id`, no `org_id` (migración
+// 20260329010000_reservations.sql). La unidad se lee dentro de la org (sin
+// embed) y `unit_id` debe ser de la org. El PATCH usa lista blanca de campos.
 import { NextRequest } from 'next/server'
-import { createServiceClient, validateApiKey, unauthorized, apiError, apiOk, getOrgId } from '@/lib/api-auth'
+import { createServiceClient, apiError, apiOk } from '@/lib/api-auth'
+import { requireIntegrationCaller } from '@/lib/integration-auth'
+import { attachInOrg } from '@/lib/org-scoped-embed'
+import { findForeignRef } from '@/lib/agents/v1/org-refs'
+import { RESERVATION_UNIT_EMBED as UNIT_EMBED, updateReservationInOrg } from '@/lib/legacy-reservations'
 
 export async function GET(request: NextRequest) {
-  if (!validateApiKey(request)) return unauthorized()
+  const caller = await requireIntegrationCaller(request)
+  if (!caller.ok) return caller.response
+  const { orgId } = caller
 
   const supabase = createServiceClient()
-  const orgId = getOrgId()
   const { searchParams } = new URL(request.url)
 
   let query = supabase
     .from('reservations')
-    .select('*, unit:units(*)')
+    .select('*')
     .eq('organization_id', orgId)
     .order('check_in')
 
@@ -30,20 +41,26 @@ export async function GET(request: NextRequest) {
   const { data, error } = await query
 
   if (error) return apiError(error.message, 500)
-  return apiOk(data)
+  try {
+    return apiOk(await attachInOrg(supabase, orgId, data || [], UNIT_EMBED))
+  } catch (e) {
+    return apiError(e instanceof Error ? e.message : 'Error', 500)
+  }
 }
 
 export async function POST(request: NextRequest) {
-  if (!validateApiKey(request)) return unauthorized()
-
-  const supabase = createServiceClient()
-  const orgId = getOrgId()
-  const body = await request.json()
+  const caller = await requireIntegrationCaller(request, { withBody: true })
+  if (!caller.ok) return caller.response
+  const { orgId, body } = caller
 
   const { unit_id, guest_name, check_in, check_out, mode, price_per_night, total_price } = body
   if (!unit_id || !guest_name || !check_in || !check_out || !mode || !price_per_night || !total_price) {
     return apiError('unit_id, guest_name, check_in, check_out, mode, price_per_night, and total_price are required')
   }
+
+  const supabase = createServiceClient()
+  const foreign = await findForeignRef(supabase, orgId, [{ table: 'units', id: unit_id as string, field: 'unit_id' }])
+  if (foreign) return apiError('Unit not found', 404)
 
   const { data, error } = await supabase
     .from('reservations')
@@ -66,34 +83,24 @@ export async function POST(request: NextRequest) {
       amount_paid: body.amount_paid || 0,
       notes: body.notes || null,
     })
-    .select('*, unit:units(*)')
+    .select('*')
     .single()
 
   if (error) return apiError(error.message, 500)
-  return apiOk(data)
+  try {
+    const [reservation] = await attachInOrg(supabase, orgId, [data], UNIT_EMBED)
+    return apiOk(reservation)
+  } catch (e) {
+    return apiError(e instanceof Error ? e.message : 'Error', 500)
+  }
 }
 
 export async function PATCH(request: NextRequest) {
-  if (!validateApiKey(request)) return unauthorized()
+  const caller = await requireIntegrationCaller(request, { withBody: true })
+  if (!caller.ok) return caller.response
 
-  const supabase = createServiceClient()
-  const orgId = getOrgId()
-  const body = await request.json()
+  const { id, ...updates } = caller.body
+  if (typeof id !== 'string' || !id) return apiError('id is required')
 
-  const { id, ...updates } = body
-  if (!id) return apiError('id is required')
-
-  // Prevent overriding org
-  delete updates.organization_id
-
-  const { data, error } = await supabase
-    .from('reservations')
-    .update({ ...updates, updated_at: new Date().toISOString() })
-    .eq('id', id)
-    .eq('organization_id', orgId)
-    .select('*, unit:units(*)')
-    .single()
-
-  if (error) return apiError(error.message, 500)
-  return apiOk(data)
+  return updateReservationInOrg(caller.orgId, id, updates)
 }
