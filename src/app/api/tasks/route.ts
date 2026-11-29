@@ -5,7 +5,7 @@
 // tarea (entity_type / entity_id) debe ser de la org: mismo chequeo que /api/v1.
 import { NextRequest } from 'next/server'
 import { createServiceClient, apiError, apiOk } from '@/lib/api-auth'
-import { requireIntegrationCaller, refError } from '@/lib/integration-auth'
+import { requireIntegrationCaller, refError, malformedRefField, invalidRefFormat } from '@/lib/integration-auth'
 import { checkTaskEntity } from '@/lib/agents/v1/org-refs'
 
 export async function GET(request: NextRequest) {
@@ -46,6 +46,11 @@ export async function POST(request: NextRequest) {
   if (!title) return apiError('title is required')
 
   const supabase = createServiceClient()
+  // Se valida el valor ORIGINAL: '' / 0 / false ya no se convierten en «sin
+  // entidad» en silencio (#196). null y el campo ausente siguen siendo válidos.
+  if (malformedRefField([{ table: 'units', id: body.entity_id as string | null | undefined, field: 'entity_id' }])) {
+    return invalidRefFormat('entity_id')
+  }
   let entityError: string | null
   try {
     entityError = await checkTaskEntity(

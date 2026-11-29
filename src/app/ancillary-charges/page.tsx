@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react'
 import { Coins, Plus, Pencil, Ban, X, Save, Car, Megaphone, Package, RadioTower, Tag } from 'lucide-react'
 import { supabase } from '@/lib/supabase'
 import { useOrgContext } from '@/hooks/useOrgContext'
+import { endAncillaryCharge } from '@/lib/ancillary-charges-client'
 import { useToast } from '@/components/Toast'
 import { formatCurrency } from '@/lib/utils'
 import { SkeletonTable } from '@/components/Skeleton'
@@ -110,6 +111,11 @@ export default function AncillaryChargesPage() {
   // termina (status 'ended'), que lo saca de la cobranza y conserva su historial.
   const [endTarget, setEndTarget] = useState<ChargeRow | null>(null)
 
+  // Al cambiar de compañía se descarta el cargo seleccionado: era de la otra org.
+  useEffect(() => {
+    setEndTarget(null)
+  }, [orgId])
+
   async function fetchCharges() {
     setLoading(true)
     const { data } = await supabase
@@ -199,15 +205,11 @@ export default function AncillaryChargesPage() {
   async function handleEnd() {
     if (!endTarget) return
     setSaving(true)
-    // Mismo camino que la edición (cliente de Supabase, RLS por org). Se pide la
-    // fila de vuelta para confirmar que de verdad se actualizó.
-    const { data, error } = await supabase
-      .from('ancillary_charges')
-      .update({ status: 'ended' })
-      .eq('id', endTarget.id)
-      .select('id')
-    if (error || !data?.length) {
-      toast.error('No se pudo terminar el cargo — intenta de nuevo')
+    // Por el servidor: exige membresía activa y acota a la org activa al
+    // confirmar (el cliente de Supabase solo aplica la política RLS de la tabla).
+    const result = await endAncillaryCharge(endTarget.id)
+    if (!result.ok) {
+      toast.error(result.error || 'No se pudo terminar el cargo — intenta de nuevo')
     } else {
       toast.success('Cargo terminado')
     }

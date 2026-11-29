@@ -5,7 +5,7 @@
 // BAW-2 (#72): GET y POST son de integración (API key + org explícita validada
 // por request). El contrato y el activo se leen dentro de la org (sin embed).
 // El POST usa lista blanca de campos y valida que todas sus referencias sean de
-// la org. El DELETE ya no borra (#193, ver abajo).
+// la org. El DELETE ya no borra y el PATCH cambia el status (#193, ver abajo).
 import { NextRequest } from 'next/server'
 import { createServiceClient, apiError, apiOk } from '@/lib/api-auth'
 import {
@@ -106,6 +106,63 @@ export async function POST(request: NextRequest) {
   return apiOk(withChildren(data))
 }
 
+const CHARGE_STATUSES = ['active', 'inactive', 'ended'] as const
+
+// BAW-2 (#193): cambiar el status de un cargo. Es la alternativa al borrado:
+// "terminar" un cargo (status 'ended') lo saca de la cobranza y conserva su
+// historial y los pagos que generó.
+//
+// La escritura va por el SERVIDOR a propósito. La página lo hacía con el
+// cliente de Supabase del navegador, pero la política RLS de la tabla no exige
+// membresía ACTIVA ni conoce la org activa del usuario. Aquí aplica lo mismo
+// que tenía el DELETE: miembro activo de la org activa (o API key + org
+// explícita), y el update acotado a esa org.
+export async function PATCH(request: NextRequest) {
+  const caller = await requireSessionOrIntegrationCaller(request, { withBody: true })
+  if (!caller.ok) return caller.response
+  const { orgId } = caller
+
+  const { searchParams } = new URL(request.url)
+  const id = searchParams.get('id')
+  if (!id) return apiError('id query param is required')
+
+  // Solo `status`: el resto de la edición del cargo no pasa por esta ruta.
+  const picked = pickAllowedFields(caller.body, ['status'])
+  if (!picked.ok) return picked.response
+  const status = picked.values.status
+  if (typeof status !== 'string' || !(CHARGE_STATUSES as readonly string[]).includes(status)) {
+    return apiError(`status inválido (${CHARGE_STATUSES.join(', ')})`)
+  }
+
+  const supabase = createServiceClient()
+  const { data: existing, error: readErr } = await supabase
+    .from('ancillary_charges')
+    .select('id, status')
+    .eq('id', id)
+    .eq('org_id', orgId)
+    .maybeSingle()
+  // Un id mal formado (22P02) es «no encontrado»; otro error es del servicio.
+  if (readErr && readErr.code !== '22P02') return readError(new Error(readErr.message))
+  if (readErr || !existing) return apiError('Charge not found', 404)
+
+  const { data, error } = await supabase
+    .from('ancillary_charges')
+    .update({ status })
+    .eq('id', id)
+    .eq('org_id', orgId)
+    .select('id, status')
+    .maybeSingle()
+
+  if (error) return apiError(error.message, 500)
+  if (!data) return apiError('Charge not found', 404)
+
+  if (existing.status !== status) {
+    await logEvent('ancillary_charge.status_changed', { charge_id: id, from: existing.status, to: status }, 'api', orgId)
+  }
+
+  return apiOk({ id: data.id, status: data.status })
+}
+
 // BAW-2 (#193): el borrado FÍSICO queda deshabilitado, con el mismo criterio que
 // #166 (contracts, contacts, ancillary-assets) y #185 (lifecycle).
 // `payments.ancillary_charge_id` referencia este cargo con ON DELETE SET NULL y
@@ -136,5 +193,8 @@ export async function DELETE(request: NextRequest) {
   if (error && error.code !== '22P02') return readError(new Error(error.message))
   if (error || !existing) return apiError('Charge not found', 404)
 
-  return apiError('No se puede eliminar un cargo accesorio. Cámbialo a Terminado o Inactivo en su lugar.', 409)
+  return apiError(
+    "No se puede eliminar un cargo accesorio. Cámbialo a Terminado o Inactivo en su lugar (PATCH con { status: 'ended' }).",
+    409,
+  )
 }

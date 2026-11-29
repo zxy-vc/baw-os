@@ -113,8 +113,8 @@ export function seedTables(): Tables {
       { id: 'ev-b', org_id: ORG_B, event_type: 'payment.received', payload: { note: 'ZZ-B evento' }, read: false },
     ],
     tenant_applications: [
-      { id: 'app-a', org_id: ORG_A, unit_id: 'unit-a', status: 'pending', token: 'tok-a', notes: null },
-      { id: 'app-b', org_id: ORG_B, unit_id: 'unit-b', status: 'pending', token: 'tok-b', notes: 'ZZ-B expediente' },
+      { id: 'app-a', org_id: ORG_A, unit_id: 'unit-a', status: 'draft', token: 'tok-a', notes: null },
+      { id: 'app-b', org_id: ORG_B, unit_id: 'unit-b', status: 'draft', token: 'tok-b', notes: 'ZZ-B expediente' },
       // Aplicación de A ligada a una unidad de B (lo que el POST dejaba crear).
       { id: 'app-a-xunit', org_id: ORG_A, unit_id: 'unit-b', status: 'submitted', token: 'tok-ax', notes: null },
     ],

@@ -213,6 +213,21 @@ describe('POST /api/notifications/whatsapp', () => {
     expect(fetchMock).not.toHaveBeenCalled()
   })
 
+  it.each([[['occ-a']], [{ id: 'occ-a' }], [7], [true]])(
+    '#196 · occupant_id que no es texto (%j) → 400 sin consultar, registrar ni enviar',
+    async (occupant_id) => {
+      process.env.WHATSAPP_WEBHOOK_URL = 'https://webhook.test/wa'
+      const before = snapshot(tables)
+      tracked.queries.length = 0
+      const res = await call({ ...asOrg(ORG_A), body: { ...valid, occupant_id } })
+      expect(res.status).toBe(400)
+      expect((await res.json()).error).toMatch(/occupant_id inválido/)
+      expect(tables).toEqual(before)
+      expect(tracked.queries.filter((q) => q.table !== 'organizations')).toEqual([])
+      expect(fetchMock).not.toHaveBeenCalled()
+    },
+  )
+
   it('ocupante propio: registra el mensaje en la org pedida', async () => {
     const res = await call(asOrg(ORG_A))
     expect(res.status).toBe(200)

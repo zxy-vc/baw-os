@@ -151,12 +151,13 @@ describe('POST /api/applications', () => {
   beforeEach(() => loginAs('u-operator-a'))
 
   it('unidad propia → se crea en la org del caller', async () => {
-    const res = await create({ unit_id: 'unit-a2', contract_type: 'LTR' })
+    // contract_type admite A–E (CHECK de 20260404050000_tenant_intake.sql).
+    const res = await create({ unit_id: 'unit-a2', contract_type: 'A' })
     expect(res.status).toBe(200)
-    expect(tables.tenant_applications.at(-1)).toMatchObject({ org_id: ORG_A, unit_id: 'unit-a2', contract_type: 'LTR' })
+    expect(tables.tenant_applications.at(-1)).toMatchObject({ org_id: ORG_A, unit_id: 'unit-a2', contract_type: 'A' })
   })
 
-  it('sin unidad → se crea con unit_id null', async () => {
+  it('sin unidad → se crea con unit_id null (el formulario manda vacío; aquí \'\' sigue siendo «sin unidad»)', async () => {
     for (const body of [{}, { unit_id: null }, { unit_id: '' }]) {
       const res = await create(body)
       expect(res.status).toBe(200)
@@ -260,6 +261,28 @@ describe('PATCH /api/applications/[id]', () => {
   it('unit_id / org_id del body no se aplican (lista blanca: status y notes)', async () => {
     await patchOne('app-a', { notes: 'ok', unit_id: 'unit-b', org_id: ORG_B })
     expect(app('app-a')).toMatchObject({ unit_id: 'unit-a', org_id: ORG_A, notes: 'ok' })
+  })
+
+  it('la lectura previa y el update filtran, los dos, por la org del caller', async () => {
+    tracked.queries.length = 0
+    expect((await patchOne('app-a', { notes: 'ok' })).status).toBe(200)
+    const onApps = tracked.queries.filter((q) => q.table === 'tenant_applications')
+    expect(onApps.map((q) => q.op)).toEqual(['select', 'update'])
+    for (const q of onApps) expect(q.eq).toContainEqual(['org_id', ORG_A])
+  })
+
+  it('si otro escritor cambia la unidad entre la lectura y el update, no se devuelve la unidad anterior', async () => {
+    tracked.beforeExecute = (q) => {
+      if (q.table === 'tenant_applications' && q.op === 'update') {
+        tracked.beforeExecute = undefined
+        app('app-a').unit_id = 'unit-a2'
+      }
+    }
+    const res = await patchOne('app-a', { notes: 'ok' })
+    expect(res.status).toBe(200)
+    const json = await jsonWithoutB(res)
+    expect(json.data.unit_id).toBe('unit-a2')
+    expect(json.data.unit).toBeNull()
   })
 
   it('tras el update no hay ninguna lectura', async () => {

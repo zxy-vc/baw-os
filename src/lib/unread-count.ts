@@ -27,3 +27,72 @@ export async function fetchUnreadCount(): Promise<number | null> {
   if (!res.ok) return null
   return unreadCountFromResponse(await res.json())
 }
+
+// ── Sondeo ───────────────────────────────────────────────────────────────────
+
+// Mismos nombres que usa useActiveContext al cambiar de compañía. Se repiten
+// aquí (y un test comprueba que coinciden) para que este módulo no importe un
+// archivo de hooks de React.
+export const ACTIVE_ORG_CHANGED_EVENT = 'baw:active-org-changed'
+export const ACTIVE_ORG_STORAGE_KEY = 'baw:active_org_id'
+
+type EventTargetLike = {
+  addEventListener: (type: string, listener: (e: Event) => void) => void
+  removeEventListener: (type: string, listener: (e: Event) => void) => void
+}
+
+export interface UnreadPollingOptions {
+  intervalMs?: number
+  fetchCount?: () => Promise<number | null>
+  /** Dónde escuchar el cambio de compañía. Default `window`; null = no escuchar. */
+  target?: EventTargetLike | null
+}
+
+/**
+ * Sondea el contador y entrega cada conteo a `onCount`. Devuelve la función que
+ * detiene el sondeo (para el cleanup de un useEffect).
+ *
+ * El conteo es de la org activa, así que al cambiar de compañía (en esta
+ * pestaña o en otra) el badge vuelve a 0 y se pide de nuevo. Una respuesta que
+ * se pidió para la compañía anterior, o que llega tras detener el sondeo, se
+ * descarta: nunca pisa el conteo actual.
+ */
+export function startUnreadPolling(onCount: (count: number) => void, opts: UnreadPollingOptions = {}): () => void {
+  const fetchCount = opts.fetchCount ?? fetchUnreadCount
+  const target: EventTargetLike | null =
+    opts.target !== undefined ? opts.target : typeof window !== 'undefined' ? window : null
+  let generation = 0
+  let stopped = false
+
+  const poll = async () => {
+    const requestedIn = generation
+    let count: number | null = null
+    try {
+      count = await fetchCount()
+    } catch {
+      count = null
+    }
+    if (stopped || requestedIn !== generation || count === null) return
+    onCount(count)
+  }
+  const onOrgChanged = () => {
+    generation += 1
+    onCount(0)
+    void poll()
+  }
+  const onStorage = (e: Event) => {
+    if ((e as StorageEvent).key === ACTIVE_ORG_STORAGE_KEY) onOrgChanged()
+  }
+
+  void poll()
+  const timer = setInterval(() => void poll(), opts.intervalMs ?? 30_000)
+  target?.addEventListener(ACTIVE_ORG_CHANGED_EVENT, onOrgChanged)
+  target?.addEventListener('storage', onStorage)
+
+  return () => {
+    stopped = true
+    clearInterval(timer)
+    target?.removeEventListener(ACTIVE_ORG_CHANGED_EVENT, onOrgChanged)
+    target?.removeEventListener('storage', onStorage)
+  }
+}

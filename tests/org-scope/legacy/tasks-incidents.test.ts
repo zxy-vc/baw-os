@@ -86,6 +86,14 @@ describe('POST /api/tasks', () => {
   const call = (init: CallInit) => tasksRoute.POST(buildRequest('POST', '/api/tasks', { body: valid, ...init }))
   integrationGuards(guardCtx(call))
   readFailureGuards(guardCtx(call), ['units'], { refTables: ['units'] })
+  refFormatGuards(guardCtx(call), ['entity_id'])
+
+  it('entity_id null o ausente sigue siendo válido: tarea sin entidad', async () => {
+    for (const body of [{ title: 'x' }, { title: 'x', entity_id: null }, { title: 'x', entity_type: 'unit', entity_id: null }]) {
+      expect((await call({ ...asOrg(ORG_A), body })).status).toBe(200)
+      expect(tables.tasks.at(-1)).toMatchObject({ org_id: ORG_A, entity_id: null })
+    }
+  })
 
   it('crea la tarea en la org pedida', async () => {
     const res = await call(asOrg(ORG_A))

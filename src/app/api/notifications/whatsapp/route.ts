@@ -5,7 +5,12 @@
 // esa org y el registro del mensaje se crea y se actualiza dentro de ella.
 import { NextRequest } from 'next/server'
 import { createServiceClient, apiError, apiOk } from '@/lib/api-auth'
-import { requireIntegrationCaller, invalidRefFormat, INVALID_TEXT_REPRESENTATION } from '@/lib/integration-auth'
+import {
+  requireIntegrationCaller,
+  invalidRefFormat,
+  malformedRefField,
+  INVALID_TEXT_REPRESENTATION,
+} from '@/lib/integration-auth'
 
 const MESSAGE_TEMPLATES: Record<string, (name: string) => string> = {
   mora: (name) => `Hola ${name}, tu pago del mes está pendiente. Por favor realiza tu transferencia a la brevedad. BaW.`,
@@ -24,6 +29,11 @@ export async function POST(request: NextRequest) {
   const { occupant_id, message_type, custom_message } = body
   if (!occupant_id || !message_type) {
     return apiError('occupant_id and message_type are required')
+  }
+  // El id debe ser un texto: un arreglo u objeto se serializa distinto en el
+  // filtro de lectura y en el insert, y llegaba a la escritura (#196).
+  if (malformedRefField([{ table: 'occupants', id: occupant_id, field: 'occupant_id' }])) {
+    return invalidRefFormat('occupant_id')
   }
 
   // Get occupant info

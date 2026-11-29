@@ -2,7 +2,7 @@
 // y /api/ancillary-charges. GET y POST: solo integración (API key + org
 // explícita). DELETE de gastos y de cargos: sesión de miembro (la UI) o
 // integración. Org A no lee ni escribe lo de org B.
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import {
@@ -51,6 +51,7 @@ vi.mock('@/lib/supabase', () => ({ createServiceClient: () => h.db }))
 import * as gastosRoute from '@/app/api/gastos/route'
 import * as assetsRoute from '@/app/api/ancillary-assets/route'
 import * as chargesRoute from '@/app/api/ancillary-charges/route'
+import { endAncillaryCharge } from '@/lib/ancillary-charges-client'
 
 let tables: Tables
 let tracked: Tracked
@@ -297,18 +298,220 @@ describe('#193 · DELETE /api/ancillary-charges ya no borra físicamente (UI con
   })
 })
 
-describe('la página /ancillary-charges ya no llama al DELETE: termina el cargo', () => {
-  const page = readFileSync(path.resolve(__dirname, '../../../src/app/ancillary-charges/page.tsx'), 'utf8')
+describe('#193 · PATCH /api/ancillary-charges: terminar un cargo pasa por el servidor', () => {
+  const patch = (id: string, body: unknown = { status: 'ended' }) => (init: CallInit) =>
+    chargesRoute.PATCH(buildRequest('PATCH', `/api/ancillary-charges?id=${id}`, { body, ...init }))
+  const charge = (id: string) => tables.ancillary_charges.find((c) => c.id === id)!
+  integrationGuards(guardCtx(patch('chg-a'), true))
+  readFailureGuards(guardCtx(patch('chg-a'), true), ['ancillary_charges'])
 
-  it('no hay fetch con method DELETE ni botón «Eliminar»', () => {
-    expect(page).not.toMatch(/method:\s*'DELETE'/)
-    expect(page).not.toMatch(/Eliminar/)
+  beforeEach(() => {
+    for (const c of tables.ancillary_charges) c.status = 'active'
   })
 
-  it('«Terminar» cambia el status a ended y comprueba que la fila se actualizó', () => {
-    expect(page).toMatch(/\.update\(\{ status: 'ended' \}\)/)
-    expect(page).toMatch(/\.select\('id'\)/)
-    expect(page).toMatch(/charge\.status !== 'ended'/)
+  it.each(['u-owner-a', 'u-admin-a', 'u-operator-a', 'u-viewer-a'])(
+    'sesión %s (miembro activo): termina su cargo y el evento cae en su org',
+    async (user) => {
+      loginAs(user)
+      const res = await patch('chg-a')({})
+      expect(res.status).toBe(200)
+      expect((await jsonWithoutB(res)).data).toEqual({ id: 'chg-a', status: 'ended' })
+      expect(charge('chg-a').status).toBe('ended')
+      expect(tables.webhook_events.at(-1)).toMatchObject({
+        org_id: ORG_A,
+        event_type: 'ancillary_charge.status_changed',
+        payload: { charge_id: 'chg-a', from: 'active', to: 'ended' },
+      })
+    },
+  )
+
+  it('membresía REVOCADA → 401 y el cargo sigue activo (la política RLS de la tabla no lo impedía)', async () => {
+    loginAs('u-revoked-a')
+    const before = snapshot(tables)
+    expect((await patch('chg-a')({})).status).toBe(401)
+    expect(tables).toEqual(before)
+  })
+
+  it('revocación entre abrir el diálogo y confirmar: la comprobación es al confirmar', async () => {
+    loginAs('u-operator-a')
+    // …el usuario abre el diálogo; mientras tanto le revocan la membresía…
+    tables.org_members.find((m) => m.user_id === 'u-operator-a')!.is_active = false
+    const before = snapshot(tables)
+    expect((await patch('chg-a')({})).status).toBe(401)
+    expect(tables).toEqual(before)
+  })
+
+  it('usuario de A y B con B activa: NO puede terminar un cargo de A (selección obsoleta) → 404', async () => {
+    loginAs('u-multi', ORG_B)
+    const before = snapshot(tables)
+    const res = await patch('chg-a')({})
+    expect(res.status).toBe(404)
+    expect(tables).toEqual(before)
+    // …y sí el de la org que tiene activa.
+    expect((await patch('chg-b')({})).status).toBe(200)
+    expect(charge('chg-b').status).toBe('ended')
+    expect(charge('chg-a').status).toBe('active')
+  })
+
+  it('cargo de otra org → 404, igual que uno inexistente, y nada cambia', async () => {
+    loginAs('u-owner-a')
+    const before = snapshot(tables)
+    const foreign = await patch('chg-b')({})
+    const missing = await patch('no-existe')({})
+    expect(foreign.status).toBe(404)
+    expect(await foreign.text()).toBe(await missing.text())
+    expect(tables).toEqual(before)
+  })
+
+  it('sesión de A mandando selectores de org de B: se ignoran', async () => {
+    loginAs('u-owner-a')
+    const before = snapshot(tables)
+    const res = await patch('chg-b')({ headers: { 'x-baw-org-id': ORG_B }, query: `org_id=${ORG_B}` })
+    expect(res.status).toBe(404)
+    expect(tables).toEqual(before)
+  })
+
+  it('la lectura previa y el update filtran, los dos, por la org del caller', async () => {
+    loginAs('u-owner-a')
+    tracked.queries.length = 0
+    await patch('chg-a')({})
+    const onCharges = tracked.queries.filter((q) => q.table === 'ancillary_charges')
+    expect(onCharges.map((q) => q.op)).toEqual(['select', 'update'])
+    for (const q of onCharges) expect(q.eq).toContainEqual(['org_id', ORG_A])
+  })
+
+  it.each([
+    ['inactive', 200],
+    ['active', 200],
+    ['deleted', 400],
+    ['', 400],
+    [null, 400],
+    [7, 400],
+  ])('status %j → %i', async (status, expected) => {
+    loginAs('u-owner-a')
+    const res = await patch('chg-a', { status })({})
+    expect(res.status).toBe(expected)
+    if (expected === 200) expect(charge('chg-a').status).toBe(status)
+  })
+
+  it.each([
+    ['amount', { status: 'ended', amount: 1 }],
+    ['contract_id', { status: 'ended', contract_id: 'ct-b' }],
+    ['id', { status: 'ended', id: 'chg-b' }],
+    ['organization_id', { status: 'ended', organization_id: ORG_B }],
+  ])('solo cambia el status: un body con %s → 400 e intacto', async (_field, body) => {
+    loginAs('u-owner-a')
+    const before = snapshot(tables)
+    expect((await patch('chg-a', body)({})).status).toBe(400)
+    expect(tables).toEqual(before)
+  })
+
+  it('sin cambio de status no registra evento', async () => {
+    loginAs('u-owner-a')
+    const events = tables.webhook_events.length
+    expect((await patch('chg-a', { status: 'active' })({})).status).toBe(200)
+    expect(tables.webhook_events).toHaveLength(events)
+  })
+
+  it('terminar conserva los pagos generados a partir del cargo', async () => {
+    tables.payments.push({ id: 'pay-a-from-chg', org_id: ORG_A, contract_id: 'ct-a', status: 'paid', amount: 300, due_date: '2026-11-05', ancillary_charge_id: 'chg-a' })
+    loginAs('u-owner-a')
+    await patch('chg-a')({})
+    expect(tables.payments.find((p) => p.id === 'pay-a-from-chg')!.ancillary_charge_id).toBe('chg-a')
+    expect(tableIds('ancillary_charges')).toContain('chg-a')
+  })
+
+  it('API key + org A: termina lo de A; con org A no alcanza lo de B', async () => {
+    expect((await patch('chg-b')(asOrg(ORG_A))).status).toBe(404)
+    expect((await patch('chg-a')(asOrg(ORG_A))).status).toBe(200)
+    expect(charge('chg-a').status).toBe('ended')
+    expect(charge('chg-b').status).toBe('active')
+  })
+
+  it('id mal formado (22P02) → 404; sin id → 400', async () => {
+    loginAs('u-owner-a')
+    tracked.failSelects.add('ancillary_charges')
+    tracked.failCode = '22P02'
+    expect((await patch('no-es-uuid')({})).status).toBe(404)
+    const noId = await chargesRoute.PATCH(buildRequest('PATCH', '/api/ancillary-charges', { body: { status: 'ended' } }))
+    expect(noId.status).toBe(400)
+  })
+})
+
+describe('#193 · la página /ancillary-charges termina el cargo por el servidor', () => {
+  const page = readFileSync(path.resolve(__dirname, '../../../src/app/ancillary-charges/page.tsx'), 'utf8')
+  const charge = (id: string) => tables.ancillary_charges.find((c) => c.id === id)!
+
+  // El helper que usa la página, conectado a la ruta REAL: su fetch se
+  // sustituye por una llamada directa al handler.
+  beforeEach(() => {
+    for (const c of tables.ancillary_charges) c.status = 'active'
+    vi.stubGlobal('fetch', async (url: string, init: { method: string; headers: Record<string, string>; body: string }) =>
+      chargesRoute.PATCH(buildRequest(init.method, url, { headers: init.headers, body: init.body })),
+    )
+  })
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('miembro activo: { ok: true } y el cargo queda terminado', async () => {
+    loginAs('u-operator-a')
+    expect(await endAncillaryCharge('chg-a')).toEqual({ ok: true })
+    expect(charge('chg-a').status).toBe('ended')
+  })
+
+  it('membresía revocada: { ok: false } con el motivo, y el cargo sigue activo', async () => {
+    loginAs('u-revoked-a')
+    const result = await endAncillaryCharge('chg-a')
+    expect(result.ok).toBe(false)
+    expect(result.error).toBeTruthy()
+    expect(charge('chg-a').status).toBe('active')
+  })
+
+  it('cargo de la compañía anterior (B activa, cargo de A): { ok: false }, no se toca', async () => {
+    loginAs('u-multi', ORG_B)
+    const result = await endAncillaryCharge('chg-a')
+    expect(result).toEqual({ ok: false, error: 'Charge not found' })
+    expect(charge('chg-a').status).toBe('active')
+  })
+
+  it('un 200 sin success, un error del servidor o un fallo de red nunca cuentan como terminado', async () => {
+    for (const response of [
+      () => new Response('{"success":false,"error":"x"}', { status: 200 }),
+      () => new Response('{}', { status: 200 }),
+      () => new Response('no es json', { status: 200 }),
+      () => new Response('{"success":true}', { status: 500 }),
+    ]) {
+      vi.stubGlobal('fetch', async () => response())
+      expect((await endAncillaryCharge('chg-a')).ok).toBe(false)
+    }
+    vi.stubGlobal('fetch', async () => {
+      throw new Error('offline')
+    })
+    expect(await endAncillaryCharge('chg-a')).toEqual({ ok: false, error: 'Error de red — intenta de nuevo' })
+  })
+
+  it('pide PATCH a la ruta del cargo con { status: "ended" }', async () => {
+    const fetchMock = vi.fn(async () => new Response('{"success":true,"data":{}}', { status: 200 }))
+    vi.stubGlobal('fetch', fetchMock)
+    await endAncillaryCharge('chg a/1')
+    expect(fetchMock).toHaveBeenCalledWith('/api/ancillary-charges?id=chg%20a%2F1', {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ status: 'ended' }),
+    })
+  })
+
+  it('la página usa ese helper: sin DELETE, sin «Eliminar» y sin escribir el status desde el navegador', () => {
+    expect(page).not.toMatch(/method:\s*'DELETE'/)
+    expect(page).not.toMatch(/Eliminar/)
+    expect(page).not.toMatch(/\.update\(\{ status: 'ended' \}\)/)
+    expect(page).toMatch(/const result = await endAncillaryCharge\(endTarget\.id\)/)
+    expect(page).toMatch(/if \(!result\.ok\) \{\s*toast\.error\(/)
+  })
+
+  it('el botón de confirmar está conectado, no aparece en un cargo terminado y la selección se descarta al cambiar de compañía', () => {
+    expect(page).toMatch(/onClick=\{handleEnd\}/)
+    expect(page).toMatch(/charge\.status !== 'ended' && \(/)
+    expect(page).toMatch(/useEffect\(\(\) => \{\s*setEndTarget\(null\)\s*\}, \[orgId\]\)/)
   })
 })
 

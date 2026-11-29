@@ -374,6 +374,15 @@ describe.each([
       expect(tables).toEqual(before)
     })
 
+    it('una marca de checkout vacía también cuenta como checkout (no hay tercer estado)', async () => {
+      byId('res-a-stripe').stripe_checkout_session_id = ''
+      const before = snapshot(tables)
+      const res = await patch('res-a-stripe', { amount_paid: 0 })(asOrg(ORG_A))
+      expect(res.status).toBe(409)
+      expect((await jsonWithoutB(res)).error).toMatch(/confirmada por Stripe/)
+      expect(tables).toEqual(before)
+    })
+
     it('el rechazo ocurre antes de cualquier escritura', async () => {
       tracked.queries.length = 0
       await patch('res-a-stripe', { amount_paid: 0 })(asOrg(ORG_A))

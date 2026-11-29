@@ -20,9 +20,13 @@ export const RESERVATION_UNIT_EMBED: OrgEmbed[] = [{ as: 'unit', fk: 'unit_id', 
 
 /**
  * Campos que dicen cuánto se pagó. En una reserva confirmada por el checkout de
- * Stripe los escribe `confirm_public_booking` (migración
+ * Stripe los escribe `fn_promote_paid_reservation` (migración
  * 20261014010000_public_booking_payment_integrity.sql) con lo que Stripe cobró;
  * esta ruta no los puede cambiar (#195).
+ *
+ * La marca es la columna `stripe_checkout_session_id`. Límite: las reservas
+ * anteriores a esa migración que solo llevan la sesión en `notes` no tienen la
+ * columna poblada y esta regla no las reconoce.
  */
 const STRIPE_RECONCILED_FIELDS = ['payment_status', 'amount_paid'] as const
 
@@ -37,7 +41,7 @@ const STRIPE_RECONCILED_FIELDS = ['payment_status', 'amount_paid'] as const
  *  - Todas las lecturas van ANTES del update (ver `prepareEmbeds`), y el update
  *    se condiciona a la unidad observada: una edición concurrente que cambie la
  *    unidad hace que no se escriba nada (409).
- *  - Una reserva confirmada por Stripe (`stripe_checkout_session_id` no nulo)
+ *  - Una reserva confirmada por Stripe (columna `stripe_checkout_session_id` no nula)
  *    no admite cambios en `payment_status` ni `amount_paid` (409): lo que BaW OS
  *    dice que se pagó es lo que Stripe cobró. La captura manual sigue disponible
  *    en las reservas sin checkout, y el resto de los campos se edita igual.
@@ -64,7 +68,10 @@ export async function updateReservationInOrg(orgId: string, id: string, updates:
     if (!existing) return apiError('Reservation not found', 404)
     observedUnitId = (existing.unit_id as string | null) ?? null
 
-    if (existing.stripe_checkout_session_id && paymentFields.length > 0) {
+    // Cualquier marca no nula cuenta, también una cadena vacía: el update de
+    // abajo exige IS NULL, así que no hay un tercer estado.
+    const hasCheckout = existing.stripe_checkout_session_id !== null && existing.stripe_checkout_session_id !== undefined
+    if (hasCheckout && paymentFields.length > 0) {
       return apiError(
         `Reserva confirmada por Stripe: ${paymentFields.join(', ')} no se puede editar por esta ruta. Lo pagado es lo que Stripe cobró.`,
         409,

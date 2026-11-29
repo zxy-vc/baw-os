@@ -52,7 +52,13 @@ import * as readRoute from '@/app/api/notifications/[id]/read/route'
 import * as markAllRoute from '@/app/api/notifications/mark-all-read/route'
 import * as unreadRoute from '@/app/api/notifications/unread-count/route'
 import { logEvent } from '@/lib/webhooks'
-import { unreadCountFromResponse, fetchUnreadCount } from '@/lib/unread-count'
+import {
+  unreadCountFromResponse,
+  fetchUnreadCount,
+  startUnreadPolling,
+  ACTIVE_ORG_CHANGED_EVENT,
+  ACTIVE_ORG_STORAGE_KEY,
+} from '@/lib/unread-count'
 
 let tables: Tables
 let tracked: Tracked
@@ -192,15 +198,148 @@ describe('#192 · el badge lee el conteo que la ruta de verdad responde', () => 
     }
   })
 
-  it.each(['components/AppShell.tsx', 'components/Sidebar.tsx'])(
-    '%s usa el lector compartido y ya no lee `count` de la raíz',
-    (file) => {
-      const src = readFileSync(path.join(SRC, file), 'utf8')
-      expect(src).toMatch(/fetchUnreadCount\(\)/)
-      expect(src).not.toMatch(/data\?\.count/)
-      expect(src).not.toMatch(/fetch\('\/api\/notifications\/unread-count'\)/)
-    },
-  )
+  it.each([
+    ['components/AppShell.tsx', 'setUnread'],
+    ['components/Sidebar.tsx', 'setUnreadCount'],
+  ])('%s sondea con startUnreadPolling y entrega el conteo tal cual a su estado', (file, setter) => {
+    const src = readFileSync(path.join(SRC, file), 'utf8')
+    expect(src).toContain(`useEffect(() => startUnreadPolling(${setter}), [])`)
+    expect(src).not.toMatch(/data\?\.count/)
+    expect(src).not.toMatch(/fetch\('\/api\/notifications\/unread-count'\)/)
+  })
+})
+
+describe('#192 · sondeo del badge: el conteo es de la org activa', () => {
+  // Un `window` mínimo: registra listeners y permite disparar eventos.
+  const makeTarget = () => {
+    const listeners = new Map<string, Set<(e: Event) => void>>()
+    return {
+      addEventListener: (type: string, fn: (e: Event) => void) => {
+        if (!listeners.has(type)) listeners.set(type, new Set())
+        listeners.get(type)!.add(fn)
+      },
+      removeEventListener: (type: string, fn: (e: Event) => void) => listeners.get(type)?.delete(fn),
+      emit: (type: string, event: Partial<StorageEvent> = {}) => {
+        for (const fn of Array.from(listeners.get(type) ?? [])) fn(event as Event)
+      },
+      count: () => Array.from(listeners.values()).reduce((n, set) => n + set.size, 0),
+    }
+  }
+  // Promesas que el test resuelve a mano, para controlar el orden de llegada.
+  const deferred = () => {
+    let resolve!: (v: number | null) => void
+    const promise = new Promise<number | null>((r) => (resolve = r))
+    return { promise, resolve }
+  }
+  const flush = () => new Promise((r) => setImmediate(r))
+
+  it('los nombres del evento y de la llave coinciden con los de useActiveContext', () => {
+    const src = readFileSync(path.resolve(__dirname, '../../../src/lib/useActiveContext.ts'), 'utf8')
+    expect(src).toContain(`const EVT_ORG_CHANGED = '${ACTIVE_ORG_CHANGED_EVENT}'`)
+    expect(src).toContain(`const STORAGE_KEY_ORG = '${ACTIVE_ORG_STORAGE_KEY}'`)
+  })
+
+  it('pide al arrancar y luego cada intervalo', async () => {
+    vi.useFakeTimers()
+    try {
+      const counts: number[] = []
+      let n = 0
+      const stop = startUnreadPolling((c) => counts.push(c), { fetchCount: async () => ++n, intervalMs: 1000, target: null })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(counts).toEqual([1])
+      await vi.advanceTimersByTimeAsync(2000)
+      expect(counts).toEqual([1, 2, 3])
+      stop()
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(counts).toEqual([1, 2, 3])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('al cambiar de compañía el badge vuelve a 0 de inmediato y luego muestra el de la nueva', async () => {
+    const target = makeTarget()
+    const counts: number[] = []
+    const answers = [5, 1]
+    const stop = startUnreadPolling((c) => counts.push(c), { fetchCount: async () => answers.shift()!, target, intervalMs: 60_000 })
+    await flush()
+    expect(counts).toEqual([5]) // compañía A
+    target.emit(ACTIVE_ORG_CHANGED_EVENT)
+    expect(counts).toEqual([5, 0]) // ya no se ve el 5 de A
+    await flush()
+    expect(counts).toEqual([5, 0, 1]) // compañía B
+    stop()
+  })
+
+  it('dos respuestas fuera de orden: la de la compañía anterior llega tarde y se descarta', async () => {
+    const target = makeTarget()
+    const counts: number[] = []
+    const a = deferred()
+    const b = deferred()
+    const pending = [a, b]
+    const stop = startUnreadPolling((c) => counts.push(c), {
+      fetchCount: () => pending.shift()!.promise,
+      target,
+      intervalMs: 60_000,
+    })
+    target.emit(ACTIVE_ORG_CHANGED_EVENT) // cambia a B con la petición de A aún en vuelo
+    b.resolve(1)
+    await flush()
+    a.resolve(5) // la de A llega después
+    await flush()
+    expect(counts).toEqual([0, 1])
+    expect(counts.at(-1)).toBe(1)
+    stop()
+  })
+
+  it('tras cambiar de compañía, un 401/500 (null) o un error de red dejan el badge en 0, no en el valor anterior', async () => {
+    const target = makeTarget()
+    const counts: number[] = []
+    const answers: (() => Promise<number | null>)[] = [
+      async () => 5,
+      async () => null,
+      async () => {
+        throw new Error('offline')
+      },
+    ]
+    const stop = startUnreadPolling((c) => counts.push(c), { fetchCount: () => answers.shift()!(), target, intervalMs: 60_000 })
+    await flush()
+    target.emit(ACTIVE_ORG_CHANGED_EVENT)
+    await flush()
+    target.emit(ACTIVE_ORG_CHANGED_EVENT)
+    await flush()
+    expect(counts).toEqual([5, 0, 0])
+    stop()
+  })
+
+  it('cambio de compañía en OTRA pestaña (evento storage de la llave de org) también reinicia; otras llaves no', async () => {
+    const target = makeTarget()
+    const counts: number[] = []
+    let n = 10
+    const stop = startUnreadPolling((c) => counts.push(c), { fetchCount: async () => n++, target, intervalMs: 60_000 })
+    await flush()
+    target.emit('storage', { key: 'baw:active_building_id' })
+    await flush()
+    expect(counts).toEqual([10])
+    target.emit('storage', { key: ACTIVE_ORG_STORAGE_KEY })
+    await flush()
+    expect(counts).toEqual([10, 0, 11])
+    stop()
+  })
+
+  it('al detener: quita sus listeners y una respuesta en vuelo ya no se entrega', async () => {
+    const target = makeTarget()
+    const counts: number[] = []
+    const late = deferred()
+    const stop = startUnreadPolling((c) => counts.push(c), { fetchCount: () => late.promise, target, intervalMs: 60_000 })
+    expect(target.count()).toBe(2)
+    stop()
+    expect(target.count()).toBe(0)
+    late.resolve(9)
+    await flush()
+    target.emit(ACTIVE_ORG_CHANGED_EVENT)
+    expect(counts).toEqual([])
+  })
 })
 
 describe('GET /api/notifications', () => {
