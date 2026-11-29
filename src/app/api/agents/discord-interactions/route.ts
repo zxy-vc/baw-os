@@ -349,7 +349,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         })
 
         // Persistir resolución (si dispatch falla, mantenemos pending para retry)
-        const { error: resolveError } = await supabase
+        const { data: resolution, error: resolveError } = await supabase
           .from('agent_approvals')
           .update({
             status: dispatch.ok ? 'granted' : 'pending',
@@ -362,7 +362,11 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
           .eq('id', approvalId)
           .eq('org_id', orgId)
           .eq('status', 'pending')
-        if (resolveError) throw resolveError
+          .select('id')
+          .maybeSingle()
+        if (resolveError || !resolution) {
+          console.error('Discord approval resolution was not saved:', approvalId, resolveError)
+        }
 
         // Audit como agent_run + agent_action (mismo patrón que /v1 grant)
         const { data: run } = await supabase
@@ -376,6 +380,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
               approval_id: approvalId,
               action_type: approval.action_type,
               resolved_via: 'discord',
+              resolved_by_discord_user: discordUserId,
             } as object,
             output: dispatch.ok
               ? ((dispatch.result || {}) as object)
@@ -410,7 +415,9 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         return NextResponse.json({
           type: InteractionResponseType.UPDATE_MESSAGE,
           data: {
-            content: '✅ Solicitud **aprobada** y ejecutada.',
+            content: resolution
+              ? '✅ Solicitud **aprobada** y ejecutada.'
+              : '⚠️ La acción se ejecutó, pero no se guardó la resolución. Verifica el resultado en BaW OS.',
             components: [], // Elimina los botones del mensaje original
           },
         })

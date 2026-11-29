@@ -13,8 +13,9 @@ const discordUserId = '123456789012345678'
 const otherUserId = '987654321098765432'
 
 let tables: Record<string, Row[]>
+let db: ReturnType<typeof makeFakeSupabase>
 const fetchSpy = vi.fn(() => { throw new Error('Unexpected network request') })
-vi.mock('@/lib/supabase', () => ({ createServiceClient: () => makeFakeSupabase(tables) }))
+vi.mock('@/lib/supabase', () => ({ createServiceClient: () => db }))
 
 function clickApproval(customId: string, sender: Record<string, unknown>) {
   const body = JSON.stringify({
@@ -35,7 +36,10 @@ function clickApproval(customId: string, sender: Record<string, unknown>) {
 }
 
 const guildSender = { guild_id: 'test-guild', member: { user: { id: discordUserId } } }
+const directSender = { user: { id: discordUserId } }
 const grant = `baw:alicia-ops:approval:grant:${approvalId}`
+const legacyGrant = `baw:approval:grant:${approvalId}`
+const deny = `baw:alicia-ops:approval:deny:${approvalId}`
 const legacyDeny = `baw:approval:deny:${approvalId}`
 
 beforeEach(() => {
@@ -58,18 +62,21 @@ beforeEach(() => {
     agent_interactions: [],
     incidents: [],
   }
+  db = makeFakeSupabase(tables)
 })
 
 afterEach(() => {
   vi.unstubAllEnvs()
   vi.unstubAllGlobals()
+  vi.restoreAllMocks()
 })
 
 describe('Discord approvals', () => {
-  it('ejecuta una aprobación autorizada en la org de la solicitud y guarda el ID de Discord', async () => {
+  it.each([grant, legacyGrant])('ejecuta %s en la org de la solicitud y guarda el ID de Discord', async (customId) => {
     tables.discord_approvers.push({ org_id: orgId, discord_user_id: discordUserId })
 
-    expect(await (await clickApproval(grant, guildSender)).json()).toMatchObject({ type: 7 })
+    const response = await clickApproval(customId, guildSender)
+    expect(await response.json()).toMatchObject({ type: 7 })
     expect(tables.incidents).toHaveLength(1)
     expect(tables.incidents[0]).toMatchObject({ org_id: orgId, title: 'Incidencia de prueba' })
     expect(tables.agent_approvals[0]).toMatchObject({
@@ -79,15 +86,49 @@ describe('Discord approvals', () => {
     expect(fetchSpy).not.toHaveBeenCalled()
   })
 
-  it('permite denegar desde un botón legacy en un mensaje directo y guarda el ID de Discord', async () => {
+  it.each([deny, legacyDeny])('permite %s en un mensaje directo y guarda el ID de Discord', async (customId) => {
     tables.discord_approvers.push({ org_id: orgId, discord_user_id: discordUserId })
 
-    const response = await clickApproval(legacyDeny, { user: { id: discordUserId } })
+    const response = await clickApproval(customId, directSender)
     expect(await response.json()).toMatchObject({ type: 7 })
     expect(tables.agent_approvals[0]).toMatchObject({
       status: 'denied', resolved_by_discord_user: discordUserId,
     })
     expect(tables.incidents).toEqual([])
+  })
+
+  it('conserva la auditoría y retira los botones si falla el guardado después de ejecutar', async () => {
+    tables.discord_approvers.push({ org_id: orgId, discord_user_id: discordUserId })
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const from = db.from
+    vi.spyOn(db, 'from').mockImplementation((table) => {
+      const query = from(table)
+      if (table === 'agent_approvals') {
+        query.update = () => {
+          query.then = (resolve, reject) => Promise.resolve({
+            data: null, error: { message: 'No se pudo guardar' },
+          }).then(resolve, reject)
+          return query
+        }
+      }
+      return query
+    })
+
+    const response = await clickApproval(grant, guildSender)
+
+    expect(await response.json()).toEqual({
+      type: 7,
+      data: {
+        content: '⚠️ La acción se ejecutó, pero no se guardó la resolución. Verifica el resultado en BaW OS.',
+        components: [],
+      },
+    })
+    expect(tables.agent_approvals[0].status).toBe('pending')
+    expect(tables.incidents).toHaveLength(1)
+    expect(tables.agent_runs[0].input).toMatchObject({
+      approval_id: approvalId, resolved_by_discord_user: discordUserId,
+    })
+    expect(tables.agent_actions[0]).toMatchObject({ status: 'ok', entity_id: tables.incidents[0].id })
   })
 
   it.each([
