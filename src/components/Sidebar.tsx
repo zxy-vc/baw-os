@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect, useCallback, useMemo } from 'react'
+import { useState, useEffect, useMemo } from 'react'
 import Link from 'next/link'
 import { usePathname } from 'next/navigation'
 import {
@@ -20,6 +20,7 @@ import { cn } from '@/lib/utils'
 import WorkspaceSwitcher from '@/components/WorkspaceSwitcher'
 import BawMark from '@/components/BawMark'
 import { useOrgContext } from '@/hooks/useOrgContext'
+import { startUnreadPolling } from '@/lib/unread-count'
 import {
   SIDEBAR_SECTIONS,
   isSectionActive,
@@ -50,20 +51,8 @@ export default function Sidebar() {
 
   const expanded = pinned || hovering || mobileOpen
 
-  const fetchUnread = useCallback(async () => {
-    try {
-      const res = await fetch('/api/notifications/unread-count')
-      if (!res.ok) return
-      const data = await res.json()
-      setUnreadCount(typeof data?.count === 'number' ? data.count : 0)
-    } catch {}
-  }, [])
-
-  useEffect(() => {
-    fetchUnread()
-    const interval = setInterval(fetchUnread, 30000)
-    return () => clearInterval(interval)
-  }, [fetchUnread])
+  // Sondeo cada 30 s; se reinicia en 0 al cambiar de compañía (ver unread-count.ts).
+  useEffect(() => startUnreadPolling(setUnreadCount), [])
 
   useEffect(() => {
     setMobileOpen(false)

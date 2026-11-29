@@ -1,9 +1,10 @@
 'use client'
 
 import { useEffect, useState } from 'react'
-import { Coins, Plus, Pencil, Trash2, X, Save, Car, Megaphone, Package, RadioTower, Tag } from 'lucide-react'
+import { Coins, Plus, Pencil, Ban, X, Save, Car, Megaphone, Package, RadioTower, Tag } from 'lucide-react'
 import { supabase } from '@/lib/supabase'
 import { useOrgContext } from '@/hooks/useOrgContext'
+import { endAncillaryCharge } from '@/lib/ancillary-charges-client'
 import { useToast } from '@/components/Toast'
 import { formatCurrency } from '@/lib/utils'
 import { SkeletonTable } from '@/components/Skeleton'
@@ -106,8 +107,14 @@ export default function AncillaryChargesPage() {
   const [form, setForm] = useState({ ...emptyForm })
   const [saving, setSaving] = useState(false)
 
-  // Delete confirmation
-  const [deleteTarget, setDeleteTarget] = useState<ChargeRow | null>(null)
+  // Confirmación de "Terminar". BAW-2 (#193): un cargo ya no se borra; se
+  // termina (status 'ended'), que lo saca de la cobranza y conserva su historial.
+  const [endTarget, setEndTarget] = useState<ChargeRow | null>(null)
+
+  // Al cambiar de compañía se descarta el cargo seleccionado: era de la otra org.
+  useEffect(() => {
+    setEndTarget(null)
+  }, [orgId])
 
   async function fetchCharges() {
     setLoading(true)
@@ -195,21 +202,18 @@ export default function AncillaryChargesPage() {
     fetchCharges()
   }
 
-  async function handleDelete() {
-    if (!deleteTarget) return
+  async function handleEnd() {
+    if (!endTarget) return
     setSaving(true)
-    try {
-      const res = await fetch(`/api/ancillary-charges?id=${deleteTarget.id}`, { method: 'DELETE' })
-      const json = await res.json()
-      if (!json.success) {
-        toast.error('Error al eliminar cargo — intenta de nuevo')
-      } else {
-        toast.success('Cargo eliminado')
-      }
-    } catch {
-      toast.error('Error al eliminar cargo — intenta de nuevo')
+    // Por el servidor: exige membresía activa y acota a la org activa al
+    // confirmar (el cliente de Supabase solo aplica la política RLS de la tabla).
+    const result = await endAncillaryCharge(endTarget.id)
+    if (!result.ok) {
+      toast.error(result.error || 'No se pudo terminar el cargo — intenta de nuevo')
+    } else {
+      toast.success('Cargo terminado')
     }
-    setDeleteTarget(null)
+    setEndTarget(null)
     setSaving(false)
     fetchCharges()
   }
@@ -325,13 +329,15 @@ export default function AncillaryChargesPage() {
                         >
                           <Pencil className="w-4 h-4" />
                         </button>
-                        <button
-                          onClick={() => setDeleteTarget(charge)}
-                          title="Eliminar"
-                          className="p-1.5 rounded-lg hover:bg-red-100 dark:hover:bg-red-900/30 text-red-600 dark:text-red-400 transition-colors"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
+                        {charge.status !== 'ended' && (
+                          <button
+                            onClick={() => setEndTarget(charge)}
+                            title="Terminar"
+                            className="p-1.5 rounded-lg hover:bg-red-100 dark:hover:bg-red-900/30 text-red-600 dark:text-red-400 transition-colors"
+                          >
+                            <Ban className="w-4 h-4" />
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -506,28 +512,28 @@ export default function AncillaryChargesPage() {
         </div>
       )}
 
-      {/* Delete Confirmation */}
-      {deleteTarget && (
+      {/* Confirmación de Terminar */}
+      {endTarget && (
         <div className="modal-wrap">
           <div className="card modal-panel w-full max-w-md">
-            <h2 className="text-lg font-bold text-gray-900 dark:text-white mb-2">Eliminar cargo</h2>
+            <h2 className="text-lg font-bold text-gray-900 dark:text-white mb-2">Terminar cargo</h2>
             <p className="text-sm text-gray-500 dark:text-gray-400 mb-6">
-              ¿Eliminar el cargo de <strong className="text-gray-900 dark:text-white">{formatCurrency(Number(deleteTarget.amount))}</strong> ({KIND_LABELS[deleteTarget.kind]})? Esta acción no se puede deshacer.
+              ¿Terminar el cargo de <strong className="text-gray-900 dark:text-white">{formatCurrency(Number(endTarget.amount))}</strong> ({KIND_LABELS[endTarget.kind]})? Deja de cobrarse y queda en la lista como «Terminado», con su historial. Puedes reactivarlo editándolo.
             </p>
             <div className="flex justify-end gap-3">
               <button
-                onClick={() => setDeleteTarget(null)}
+                onClick={() => setEndTarget(null)}
                 className="px-4 py-2 text-sm text-gray-400 hover:text-gray-200 transition-colors"
               >
                 Cancelar
               </button>
               <button
-                onClick={handleDelete}
+                onClick={handleEnd}
                 disabled={saving}
                 className="flex items-center gap-2 px-4 py-2 bg-red-600 hover:bg-red-700 text-white rounded-lg text-sm font-medium transition-colors disabled:opacity-50"
               >
-                <Trash2 className="w-4 h-4" />
-                Eliminar
+                <Ban className="w-4 h-4" />
+                {saving ? 'Terminando…' : 'Terminar'}
               </button>
             </div>
           </div>

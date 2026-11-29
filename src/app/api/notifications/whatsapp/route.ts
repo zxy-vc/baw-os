@@ -5,7 +5,12 @@
 // esa org y el registro del mensaje se crea y se actualiza dentro de ella.
 import { NextRequest } from 'next/server'
 import { createServiceClient, apiError, apiOk } from '@/lib/api-auth'
-import { requireIntegrationCaller } from '@/lib/integration-auth'
+import {
+  requireIntegrationCaller,
+  invalidRefFormat,
+  malformedRefField,
+  INVALID_TEXT_REPRESENTATION,
+} from '@/lib/integration-auth'
 
 const MESSAGE_TEMPLATES: Record<string, (name: string) => string> = {
   mora: (name) => `Hola ${name}, tu pago del mes está pendiente. Por favor realiza tu transferencia a la brevedad. BaW.`,
@@ -25,6 +30,11 @@ export async function POST(request: NextRequest) {
   if (!occupant_id || !message_type) {
     return apiError('occupant_id and message_type are required')
   }
+  // El id debe ser un texto: un arreglo u objeto se serializa distinto en el
+  // filtro de lectura y en el insert, y llegaba a la escritura (#196).
+  if (malformedRefField([{ table: 'occupants', id: occupant_id, field: 'occupant_id' }])) {
+    return invalidRefFormat('occupant_id')
+  }
 
   // Get occupant info
   const { data: occupant, error: occErr } = await supabase
@@ -34,6 +44,9 @@ export async function POST(request: NextRequest) {
     .eq('org_id', orgId) // audit 2026-06-12: sin esto, cross-tenant lookup
     .maybeSingle()
 
+  // Un occupant_id mal formado es un error del caller (400); cualquier otro
+  // fallo de la lectura es del servicio (500). En ningún caso se envía nada.
+  if (occErr?.code === INVALID_TEXT_REPRESENTATION) return invalidRefFormat('occupant_id')
   if (occErr) return apiError(`No se pudo leer de la base de datos; no se guardó nada: ${occErr.message}`, 500)
   if (!occupant) return apiError('Occupant not found', 404)
   if (!occupant.phone) return apiError('Occupant has no phone number')

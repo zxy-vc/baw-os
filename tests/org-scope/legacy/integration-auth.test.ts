@@ -413,12 +413,23 @@ describe('attachInOrg / prepareEmbeds: el hijo se empareja por UUID canónico', 
   it.each([
     ['minúsculas', UNIT],
     ['mayúsculas', UNIT.toUpperCase()],
+    ['sin guiones (#196)', UNIT.replace(/-/g, '')],
+    ['sin guiones y en mayúsculas', UNIT.replace(/-/g, '').toUpperCase()],
+    ['entre llaves', `{${UNIT}}`],
   ])('FK en %s → el hijo llega', async (_name, fk) => {
     const { db } = canonicalDb()
     const [row] = await attachInOrg<Record<string, unknown>>(db, ORG_A, [{ id: 'r1', unit_id: fk }], EMBED)
     expect(row.unit).toMatchObject({ id: UNIT, number: 'A-101' })
     const withChildren = await prepareEmbeds(db, ORG_A, { unit_id: fk }, EMBED)
     expect(withChildren<Record<string, unknown>>({ id: 'r1', unit_id: UNIT }).unit).toMatchObject({ id: UNIT })
+  })
+
+  it('dos ids distintos nunca se emparejan entre sí por la normalización', async () => {
+    const { db } = canonicalDb()
+    for (const other of ['0b7f6c2e-1111-4222-8333-444455556667', '0b7f6c2e11114222833344445555666', 'unit-a', '']) {
+      const [row] = await attachInOrg<Record<string, unknown>>(db, ORG_A, [{ id: 'r1', unit_id: other }], EMBED)
+      expect(row.unit).toBeNull()
+    }
   })
 
   it('una FK que la base no devolvió sigue en null', async () => {
