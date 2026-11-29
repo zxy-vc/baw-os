@@ -1,7 +1,13 @@
 // BaW OS — WhatsApp Notification API
+//
+// BAW-2 (#72): la org solo se usa para el `audit_log` del envío, y ahora sale
+// del caller: la org activa del miembro con sesión (la página /whatsapp), o la
+// org explícita que manda la integración junto con la API key (antes:
+// `getOrgId()`, la org cacheada en el proceso). Una sesión sin membresía activa
+// ya no autoriza: sin org no hay dónde auditar el envío.
 import { NextRequest } from 'next/server'
-import { validateApiKey, unauthorized, apiError, apiOk, createServiceClient, getOrgId } from '@/lib/api-auth'
-import { createSupabaseServer } from '@/lib/supabase-server'
+import { apiError, apiOk, createServiceClient } from '@/lib/api-auth'
+import { requireSessionOrIntegrationCaller } from '@/lib/integration-auth'
 
 type NotifyType = 'mora_day1' | 'mora_day5' | 'mora_day10' | 'checkin' | 'contract_expiring'
 
@@ -31,15 +37,10 @@ function buildMessage(body: NotifyBody): string {
 
 export async function POST(request: NextRequest) {
   // Audit 2026-06-12: la UI mandaba un API key hardcodeado en el JS del
-  // cliente (comprometido — rotar BAWOS_API_KEY). Ahora una sesión válida
-  // también autoriza, y la UI ya no embebe secretos.
-  if (!validateApiKey(request)) {
-    const supabase = createSupabaseServer()
-    const {
-      data: { user },
-    } = await supabase.auth.getUser()
-    if (!user) return unauthorized()
-  }
+  // cliente (comprometido — rotar BAWOS_API_KEY). Una sesión válida autoriza, y
+  // la UI ya no embebe secretos.
+  const caller = await requireSessionOrIntegrationCaller(request, { withBody: true })
+  if (!caller.ok) return caller.response
 
   const accessToken = process.env.WHATSAPP_ACCESS_TOKEN
   const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID
@@ -48,7 +49,7 @@ export async function POST(request: NextRequest) {
     return apiError('WhatsApp no configurado', 503)
   }
 
-  const body: NotifyBody = await request.json()
+  const body = caller.body as unknown as NotifyBody
 
   if (!body.type || !body.tenantPhone || !body.tenantName || !body.unit) {
     return apiError('type, tenantPhone, tenantName, and unit are required')
@@ -88,7 +89,7 @@ export async function POST(request: NextRequest) {
   // Audit log
   const supabase = createServiceClient()
   await supabase.from('audit_log').insert({
-    org_id: getOrgId(),
+    org_id: caller.orgId,
     actor_type: 'agent',
     actor_id: 'whatsapp-bot',
     action: 'whatsapp.notification.sent',

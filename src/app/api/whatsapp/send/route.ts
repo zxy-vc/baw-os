@@ -1,7 +1,12 @@
 // BaW OS — WhatsApp Send Message API
+//
+// BAW-2 (#72): la org solo se usa para el `audit_log` del envío, y ahora sale
+// del caller: la org activa del admin con sesión, o la org explícita que manda
+// la integración junto con la API key (antes: `getOrgId()`, la org cacheada en
+// el proceso).
 import { NextRequest } from 'next/server'
-import { validateApiKey, apiError, apiOk, createServiceClient, getOrgId } from '@/lib/api-auth'
-import { requireAdminCaller } from '@/lib/admin-auth'
+import { apiError, apiOk, createServiceClient } from '@/lib/api-auth'
+import { requireSessionOrIntegrationCaller } from '@/lib/integration-auth'
 
 interface SendBody {
   to: string
@@ -12,16 +17,11 @@ interface SendBody {
 
 export async function POST(request: NextRequest) {
   // Endpoint sensible: usa el WHATSAPP_ACCESS_TOKEN del sistema para enviar a
-  // cualquier número. Antes autorizaba a CUALQUIER sesión (cualquier rol/tenant).
-  // Ahora exige admin de la org (pm_owner/pm_admin); el API key legacy sigue
-  // como fallback para llamadas internas (timing-safe en validateApiKey).
-  let auditOrgId = getOrgId()
-  const auth = await requireAdminCaller()
-  if (auth.ok) {
-    auditOrgId = auth.orgId
-  } else if (!validateApiKey(request)) {
-    return apiError(auth.message, auth.status)
-  }
+  // cualquier número. Exige admin de la org (pm_owner/pm_admin) con sesión, o la
+  // API key legacy (timing-safe en validateApiKey) con org explícita.
+  const caller = await requireSessionOrIntegrationCaller(request, { session: 'admin', withBody: true })
+  if (!caller.ok) return caller.response
+  const auditOrgId = caller.orgId
 
   const accessToken = process.env.WHATSAPP_ACCESS_TOKEN
   const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID
@@ -30,7 +30,7 @@ export async function POST(request: NextRequest) {
     return apiError('WhatsApp no configurado', 503)
   }
 
-  const body: SendBody = await request.json()
+  const body = caller.body as unknown as SendBody
   if (!body.to) return apiError('to is required')
   if (!body.templateName && !body.message) {
     return apiError('templateName or message is required')

@@ -1,19 +1,24 @@
 // BaW OS — Audit Log API
+//
+// BAW-2 (#72): solo integración. API key + org explícita validada por request:
+// la entrada se escribe en ESA org (antes: `getOrgId()`, la org cacheada en el
+// proceso, así que la bitácora de una org podía recibir entradas de otra).
 import { NextRequest } from 'next/server'
-import { createServiceClient, validateApiKey, unauthorized, apiError, apiOk, getOrgId } from '@/lib/api-auth'
+import { createServiceClient, apiError, apiOk } from '@/lib/api-auth'
+import { requireIntegrationCaller } from '@/lib/integration-auth'
 
 export async function POST(request: NextRequest) {
-  if (!validateApiKey(request)) return unauthorized()
+  const caller = await requireIntegrationCaller(request, { withBody: true })
+  if (!caller.ok) return caller.response
+  const { orgId, body } = caller
 
   const supabase = createServiceClient()
-  const orgId = getOrgId()
-  const body = await request.json()
 
   const { actor_type, actor_id, action } = body
   if (!actor_type || !actor_id || !action) {
     return apiError('actor_type, actor_id, and action are required')
   }
-  if (!['human', 'agent'].includes(actor_type)) {
+  if (!['human', 'agent'].includes(actor_type as string)) {
     return apiError('actor_type must be human or agent')
   }
 
