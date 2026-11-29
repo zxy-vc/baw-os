@@ -12,6 +12,14 @@ import { RESERVATION_FIELDS } from '@/lib/legacy-fields'
 export const RESERVATION_UNIT_EMBED: OrgEmbed[] = [{ as: 'unit', fk: 'unit_id', table: 'units' }]
 
 /**
+ * Campos que dicen cuánto se pagó. En una reserva confirmada por el checkout de
+ * Stripe los escribe `confirm_public_booking` (migración
+ * 20261014010000_public_booking_payment_integrity.sql) con lo que Stripe cobró;
+ * esta ruta no los puede cambiar (#195).
+ */
+const STRIPE_RECONCILED_FIELDS = ['payment_status', 'amount_paid'] as const
+
+/**
  * Actualiza una reserva SOLO dentro de `orgId`, con lista blanca de campos.
  *
  *  - Una reserva de otra org responde 404.
@@ -22,6 +30,10 @@ export const RESERVATION_UNIT_EMBED: OrgEmbed[] = [{ as: 'unit', fk: 'unit_id', 
  *  - Todas las lecturas van ANTES del update (ver `prepareEmbeds`), y el update
  *    se condiciona a la unidad observada: una edición concurrente que cambie la
  *    unidad hace que no se escriba nada (409).
+ *  - Una reserva confirmada por Stripe (`stripe_checkout_session_id` no nulo)
+ *    no admite cambios en `payment_status` ni `amount_paid` (409): lo que BaW OS
+ *    dice que se pagó es lo que Stripe cobró. La captura manual sigue disponible
+ *    en las reservas sin checkout, y el resto de los campos se edita igual.
  */
 export async function updateReservationInOrg(orgId: string, id: string, updates: JsonObject) {
   const picked = pickAllowedFields(updates, RESERVATION_FIELDS)
@@ -30,19 +42,27 @@ export async function updateReservationInOrg(orgId: string, id: string, updates:
   if (Object.keys(values).length === 0) return apiError('No valid fields to update')
 
   const supabase = createServiceClient()
+  const paymentFields = STRIPE_RECONCILED_FIELDS.filter((f) => Object.prototype.hasOwnProperty.call(values, f))
 
   let withChildren: Awaited<ReturnType<typeof prepareEmbeds>>
   let observedUnitId: string | null
   try {
     const { data: existing, error: readErr } = await supabase
       .from('reservations')
-      .select('id, unit_id')
+      .select('id, unit_id, stripe_checkout_session_id')
       .eq('id', id)
       .eq('organization_id', orgId)
       .maybeSingle()
     if (readErr) throw new Error(readErr.message)
     if (!existing) return apiError('Reservation not found', 404)
     observedUnitId = (existing.unit_id as string | null) ?? null
+
+    if (existing.stripe_checkout_session_id && paymentFields.length > 0) {
+      return apiError(
+        `Reserva confirmada por Stripe: ${paymentFields.join(', ')} no se puede editar por esta ruta. Lo pagado es lo que Stripe cobró.`,
+        409,
+      )
+    }
 
     const changesUnit = Object.prototype.hasOwnProperty.call(values, 'unit_id')
     const unitId = (changesUnit ? values.unit_id : existing.unit_id) as string | null | undefined
@@ -77,6 +97,9 @@ export async function updateReservationInOrg(orgId: string, id: string, updates:
     .eq('id', id)
     .eq('organization_id', orgId)
   update = observedUnitId ? update.eq('unit_id', observedUnitId) : update.is('unit_id', null)
+  // Si se tocan los campos de pago, el update exige además que la reserva SIGA
+  // sin checkout de Stripe: la regla de arriba no depende solo de la lectura.
+  if (paymentFields.length > 0) update = update.is('stripe_checkout_session_id', null)
   const { data, error } = await update.select('*').maybeSingle()
 
   if (error) return apiError(error.message, 500)

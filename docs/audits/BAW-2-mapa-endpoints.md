@@ -85,7 +85,7 @@ Leyenda de «Resolver»: **INT** = solo integración (llave + org explícita). *
 |---|---|---|---|
 | `GET /api/reservations` | Integración. La UI usa Supabase. | INT | Columna de org: `organization_id` (ver sección 5). |
 | `POST /api/reservations` | Integración. | INT | `unit_id` debe ser de la org. |
-| `PATCH /api/reservations` | Integración. | INT | Lista blanca (antes `update({ ...updates })`). La unidad efectiva (la del body o la que ya tenía la reserva) debe ser de la org; si la reserva apunta a una unidad ajena responde 409 hasta que se corrija `unit_id`. |
+| `PATCH /api/reservations` | Integración. | INT | Lista blanca (antes `update({ ...updates })`). La unidad efectiva (la del body o la que ya tenía la reserva) debe ser de la org; si la reserva apunta a una unidad ajena responde 409 hasta que se corrija `unit_id`. En una reserva confirmada por Stripe no se pueden cambiar `payment_status` ni `amount_paid` (409, #195). |
 | `PATCH /api/reservations/[id]` | Integración. | INT | Igual. |
 
 ### Grupo 5 · Operación (tareas e incidencias)
@@ -184,7 +184,7 @@ Las rutas de reservas y el conteo de `GET /api/contacts` ya usaban `organization
 
 - **La llave global sigue siendo una credencial de plataforma**, no una por tenant. Este PR le quita la ambigüedad (la org ya no depende del estado del proceso) y la ata a una lista: `BAWOS_API_KEY_ORG_IDS`. Está cerrada por defecto: sin esa variable, los endpoints de este mapa responden 403 a la llave. Dos límites: con varias orgs en la lista, quien tenga la llave elige cualquiera de ellas en cada request; y `/api/mora` no consulta la lista (siguiente punto). El paso final del plan de BAW-2 sigue siendo retirar la llave y dejar solo `/api/v1`.
 - **`/api/mora`** tiene su propio camino legacy (`validateLegacyApiKey` + `?org_id=` obligatorio, `src/app/api/mora/route.ts:22-41`). No usa el cache global y no está en este PR. Con la misma llave lee la mora de la org que se le indique, sin pasar por `BAWOS_API_KEY_ORG_IDS`.
-- **Datos de pago de una reserva confirmada por Stripe.** `payment_status` y `amount_paid` se pueden editar por `PATCH /api/reservations` con la llave, igual que en `main`. No hay ninguna regla que distinga una reserva manual de una conciliada por checkout. Es una decisión de negocio pendiente.
+- **Datos de pago de una reserva confirmada por Stripe**: resuelto en #195. `PATCH /api/reservations` responde 409 si intenta cambiar `payment_status` o `amount_paid` de una reserva con `stripe_checkout_session_id`. La captura manual sigue en las reservas sin checkout. No cubre `total_price` ni `price_per_night`, ni las ediciones que la UI hace por el cliente de Supabase.
 - **`applications`**: ver «Ya migrados» en la sección 4.
 - **Sin transacciones.** Las comprobaciones previas y la escritura no son atómicas. El update condicionado cubre que la reserva o el pago cambien de unidad o de contrato en medio; no cubre que una unidad cambie de org entre la validación y la escritura (estas rutas no permiten cambiar `org_id`). Una garantía completa necesita una RPC transaccional o FKs compuestas `(org_id, id)`, igual que #169.
 - **Borrado físico de `ancillary_charges`** (`DELETE /api/ancillary-charges`): `payments.ancillary_charge_id` lo referencia con `ON DELETE SET NULL`. Es la misma clase de problema que #169 y necesita la misma solución de fondo (migración). Aquí solo queda acotado a la org del caller.

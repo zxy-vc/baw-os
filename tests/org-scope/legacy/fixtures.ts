@@ -71,10 +71,10 @@ export function seedTables(): Tables {
     ],
     // reservations usa organization_id (no org_id).
     reservations: [
-      { id: 'res-a', organization_id: ORG_A, unit_id: 'unit-a', guest_name: 'Ana', guest_email: 'ana@a.test', check_in: '2026-12-01', check_out: '2026-12-05', status: 'confirmed' },
-      { id: 'res-b', organization_id: ORG_B, unit_id: 'unit-b', guest_name: 'ZZ-B huésped', guest_email: 'beto@zz-b.test', check_in: '2026-12-01', check_out: '2026-12-05', status: 'confirmed' },
+      { id: 'res-a', organization_id: ORG_A, unit_id: 'unit-a', guest_name: 'Ana', guest_email: 'ana@a.test', check_in: '2026-12-01', check_out: '2026-12-05', status: 'confirmed', stripe_checkout_session_id: null },
+      { id: 'res-b', organization_id: ORG_B, unit_id: 'unit-b', guest_name: 'ZZ-B huésped', guest_email: 'beto@zz-b.test', check_in: '2026-12-01', check_out: '2026-12-05', status: 'confirmed', stripe_checkout_session_id: null },
       // Reserva de A sobre una unidad de B.
-      { id: 'res-a-xunit', organization_id: ORG_A, unit_id: 'unit-b', guest_name: 'Alma', guest_email: 'alma@a.test', check_in: '2026-12-10', check_out: '2026-12-12', status: 'confirmed' },
+      { id: 'res-a-xunit', organization_id: ORG_A, unit_id: 'unit-b', guest_name: 'Alma', guest_email: 'alma@a.test', check_in: '2026-12-10', check_out: '2026-12-12', status: 'confirmed', stripe_checkout_session_id: null },
     ],
     tasks: [
       { id: 'task-a', org_id: ORG_A, title: 'Tarea A', status: 'pending', priority: 'normal' },
@@ -165,6 +165,7 @@ export interface TrackedQuery {
   columns?: string
   eq: [string, unknown][]
   in: [string, unknown[]][]
+  is: [string, unknown][]
 }
 
 export interface Tracked {
@@ -196,7 +197,7 @@ export function trackedDb(tables: Tables): Tracked {
   const from = (table: string) => {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const b = fake.from(table) as any
-    const q: TrackedQuery = { table, op: 'select', eq: [], in: [] }
+    const q: TrackedQuery = { table, op: 'select', eq: [], in: [], is: [] }
     queries.push(q)
     let projection: string[] | null = null
     for (const op of ['insert', 'update', 'delete', 'upsert'] as const) {
@@ -221,6 +222,11 @@ export function trackedDb(tables: Tables): Tracked {
     b.in = (k: string, vs: unknown[]) => {
       q.in.push([k, vs])
       return isIn(k, vs)
+    }
+    const isNull = b.is
+    b.is = (k: string, v: unknown) => {
+      q.is.push([k, v])
+      return isNull(k, v)
     }
     const then = b.then
     b.then = (res: (v: unknown) => unknown, rej: (e: unknown) => unknown) => {
