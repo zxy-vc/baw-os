@@ -11,6 +11,7 @@ import { archiveEntity, ENTITY_TABLE, type LifecycleEntity } from '@/lib/lifecyc
 import { checkTaskEntity, findForeignRef } from './org-refs'
 import { dispatchResourceAction } from './resource-write'
 import { cancelReservation, createReservation } from './reservation-writes'
+import { assignIncident, resolveIncident, updateIncidentStatus } from './incident-writes'
 
 export interface DispatchContext {
   approvalId: string
@@ -37,6 +38,13 @@ export async function dispatchApprovedAction(ctx: DispatchContext): Promise<Disp
       return dispatchResourceAction(supabase, ctx, createReservation)
     case 'reservation.cancel':
       return dispatchResourceAction(supabase, ctx, cancelReservation)
+
+    case 'incident.update_status':
+      return dispatchResourceAction(supabase, ctx, updateIncidentStatus)
+    case 'incident.assign':
+      return dispatchResourceAction(supabase, ctx, assignIncident)
+    case 'incident.resolve':
+      return dispatchResourceAction(supabase, ctx, resolveIncident)
 
     case 'incident.create': {
       const p = ctx.payload as {
