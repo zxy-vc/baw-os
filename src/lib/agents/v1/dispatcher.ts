@@ -12,6 +12,7 @@ import { checkTaskEntity, findForeignRef } from './org-refs'
 import { dispatchResourceAction } from './resource-write'
 import { cancelReservation, createReservation } from './reservation-writes'
 import { assignIncident, resolveIncident, updateIncidentStatus } from './incident-writes'
+import { assignTask, completeTask, updateTask } from './task-writes'
 
 export interface DispatchContext {
   approvalId: string
@@ -45,6 +46,13 @@ export async function dispatchApprovedAction(ctx: DispatchContext): Promise<Disp
       return dispatchResourceAction(supabase, ctx, assignIncident)
     case 'incident.resolve':
       return dispatchResourceAction(supabase, ctx, resolveIncident)
+
+    case 'task.update':
+      return dispatchResourceAction(supabase, ctx, updateTask)
+    case 'task.assign':
+      return dispatchResourceAction(supabase, ctx, assignTask)
+    case 'task.complete':
+      return dispatchResourceAction(supabase, ctx, completeTask)
 
     case 'incident.create': {
       const p = ctx.payload as {

@@ -6,6 +6,7 @@ import { dispatchApprovedAction } from '@/lib/agents/v1/dispatcher'
 import { POST as createReservation } from '@/app/api/v1/reservations/route'
 import { PATCH as cancelReservation } from '@/app/api/v1/reservations/[id]/route'
 import { PATCH as patchIncident } from '@/app/api/v1/incidents/[id]/route'
+import { PATCH as patchTask } from '@/app/api/v1/tasks/[id]/route'
 
 const fixture = vi.hoisted(() => ({ db: null as ReturnType<typeof makeFakeSupabase> | null }))
 vi.mock('@/lib/supabase', () => ({ createServiceClient: () => fixture.db }))
@@ -227,6 +228,60 @@ describe('PATCH /v1/incidents/:id', () => {
     expect((await patch(body)).status).toBe(202)
     const approval = tables.agent_approvals[0]
     expect((await executeApproval(approval, { ...body, id: B })).ok).toBe(false)
+    expect((await executeApproval(approval)).ok).toBe(true)
+  })
+})
+
+describe('PATCH /v1/tasks/:id', () => {
+  const update = { action: 'task.update', title: 'Inspeccionar', due_date: '2030-05-01', status: 'in_progress' }
+  const assign = { action: 'task.assign', assigned_to: 'Equipo local' }
+  const complete = { action: 'task.complete' }
+  const patch = (body: unknown, id = A, options?: Parameters<typeof request>[2]) =>
+    patchTask(request(`tasks/${id}`, body, options))
+
+  beforeEach(() => {
+    tables.tasks = [{ id: A, org_id: 'org-a', status: 'pending' }, { id: B, org_id: 'org-b', status: 'pending' }]
+  })
+
+  it('exige credencial y scope y audita cambios AUTO y LOG con reintento idempotente', async () => {
+    expect((await patch(update, A, { token: null })).status).toBe(401)
+    tables.agent_credentials[0].scopes = ['tasks:read']
+    expect((await patch(update)).status).toBe(403)
+    tables.agent_credentials[0].scopes = ['tasks:write']
+
+    for (const body of [update, assign, complete]) {
+      const options = { key: body.action }
+      const res = await patch(body, A, options)
+      expect(res.status).toBe(200)
+      expect(await (await patch(body, A, options)).json()).toEqual(await res.json())
+      expectAudit(body.action)
+    }
+
+    expect(tables.agent_actions).toHaveLength(3)
+    expect(tables.agent_approvals).toHaveLength(0)
+    expect(tables.tasks[0]).toMatchObject({
+      title: update.title, due_date: update.due_date, assigned_to: assign.assigned_to, status: 'done',
+    })
+  })
+
+  it('bloquea cambios cruzados, relink de entidades y completar bajo otra acción', async () => {
+    expect((await patch(update, B, { key: 'cross-org' })).status).toBe(404)
+    expect((await patch({ ...update, entity_type: 'unit', entity_id: B }, A, { key: 'relink' })).status).toBe(400)
+    expect((await patch({ ...update, status: 'done' }, A, { key: 'wrong-action' })).status).toBe(400)
+    expect(tables.tasks[1]).toEqual({ id: B, org_id: 'org-b', status: 'pending' })
+    expect(tables.agent_actions).toHaveLength(0)
+  })
+
+  it.each([update, assign, complete])('encola una vez y revalida $action en el dispatcher', async (body) => {
+    tables.agent_policies[0].per_action = { [body.action]: 'REQUIRE_APPROVAL' }
+    expect((await patch(body)).status).toBe(202)
+    expect((await patch(body)).status).toBe(202)
+    expect(tables.agent_approvals).toHaveLength(1)
+    expect(tables.agent_actions).toHaveLength(0)
+    const approval = tables.agent_approvals[0]
+    expect(approval).toMatchObject({ org_id: 'org-a', action_type: body.action, payload: { id: A } })
+    expect((await executeApproval(approval, { ...body, id: B })).ok).toBe(false)
+    expect((await executeApproval(approval, { ...body, id: A, org_id: 'org-b' })).ok).toBe(false)
     expect((await executeApproval(approval)).ok).toBe(true)
   })
 })
