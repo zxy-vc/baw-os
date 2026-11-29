@@ -7,13 +7,17 @@
 -- honra (authenticateAgentRequest / verifyAgentBearer rechazan la credencial
 -- entera); esta migración cierra la BD:
 --
---   1. NEUTRALIZA: quita '*' y 'approvals:resolve' de TODAS las filas que los
---      tengan (activas, revocadas o expiradas). El resto de sus scopes queda
---      igual. Antes de correrla, revisa la auditoría de solo lectura
+--   1. NEUTRALIZA, en TODAS las filas (activas, revocadas o expiradas):
+--      a. scopes multidimensionales (solo posibles si se escribieron a mano;
+--         array_remove no los acepta): se vacían. No se aplanan, para no
+--         convertir un valor raro en permisos.
+--      b. quita '*' y 'approvals:resolve'. El resto de sus scopes queda igual.
+--      Antes de correrla, revisa la auditoría de solo lectura
 --      docs/audits/175-agent-credentials-forbidden-scopes.sql para saber qué
 --      credenciales activas cambian (y decidir si conviene revocarlas).
---   2. RESTRINGE: CHECK agent_credentials_scopes_not_forbidden. Ningún INSERT
---      ni UPDATE (service-role incluido) puede volver a guardarlos.
+--   2. RESTRINGE: CHECK agent_credentials_scopes_not_forbidden — lista plana
+--      y sin esos dos scopes. Ningún INSERT ni UPDATE (service-role incluido)
+--      puede volver a guardarlos.
 --
 -- Orden dentro de la transacción: primero (1) y luego (2), así el CHECK se
 -- valida sobre filas ya limpias y nunca falla por datos existentes.
@@ -28,7 +32,12 @@
 
 BEGIN;
 
--- 1) Neutralizar filas existentes.
+-- 1a) Neutralizar scopes multidimensionales (vaciar, no aplanar).
+UPDATE public.agent_credentials
+   SET scopes = '{}'::text[]
+ WHERE array_ndims(scopes) > 1;
+
+-- 1b) Quitar los scopes prohibidos.
 UPDATE public.agent_credentials
    SET scopes = array_remove(array_remove(scopes, '*'), 'approvals:resolve')
  WHERE scopes && ARRAY['*', 'approvals:resolve']::text[];
@@ -39,7 +48,10 @@ ALTER TABLE public.agent_credentials
 
 ALTER TABLE public.agent_credentials
   ADD CONSTRAINT agent_credentials_scopes_not_forbidden
-  CHECK (NOT (scopes && ARRAY['*', 'approvals:resolve']::text[]));
+  CHECK (
+    coalesce(array_ndims(scopes), 1) = 1
+    AND NOT (scopes && ARRAY['*', 'approvals:resolve']::text[])
+  );
 
 COMMENT ON CONSTRAINT agent_credentials_scopes_not_forbidden ON public.agent_credentials IS
   '#175: los agentes no tienen comodín ni resuelven aprobaciones (las resuelve un humano en /api/admin/approvals).';

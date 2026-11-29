@@ -6,7 +6,12 @@
 // un join no filtra los hijos por org — cada salto debe ser su propia query.
 export type Row = Record<string, unknown>
 
-export function makeFakeSupabase(tables: Record<string, Row[]>) {
+// `unique` (opcional): columnas únicas por tabla, p.ej. { agent_runs: ['idempotency_key'] }.
+// Un insert con el mismo valor (no null) falla con error 23505 y no inserta.
+export function makeFakeSupabase(
+  tables: Record<string, Row[]>,
+  opts: { unique?: Record<string, string[]> } = {}
+) {
   function from(table: string) {
     const state = {
       op: 'select' as 'select' | 'insert' | 'update' | 'delete',
@@ -24,6 +29,10 @@ export function makeFakeSupabase(tables: Record<string, Row[]>) {
           state.inFilters.every(([k, vs]) => vs.includes(r[k]))
       )
       if (state.op === 'insert') {
+        const dup = (opts.unique?.[table] ?? []).find(
+          (col) => state.payload?.[col] != null && all.some((r) => r[col] === state.payload?.[col])
+        )
+        if (dup) return { data: null, error: { code: '23505', message: `duplicate key value (${dup})` } }
         const row = { id: `new-${table}`, ...state.payload }
         tables[table] = [...all, row]
         rows = [row]

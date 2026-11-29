@@ -184,7 +184,7 @@ export async function authenticateAgentRequest(
   // Scopes prohibidos (#175): una credencial con '*' o approvals:resolve
   // (fila vieja o escrita directo en la BD) se rechaza entera, sin importar
   // qué scopes pida el endpoint. Hay que revocarla y emitir otra.
-  const grantedScopes = (matched.scopes as string[]) || []
+  const grantedScopes = (matched.scopes as string[]) ?? []
   const forbidden = forbiddenAgentScopes(grantedScopes)
   if (forbidden.length > 0) {
     return {
@@ -297,7 +297,7 @@ export async function verifyAgentBearer(
 
   // Mismas reglas que authenticateAgentRequest (#175): con '*' o
   // approvals:resolve la credencial no sirve (p.ej. en /api/mcp).
-  if (forbiddenAgentScopes((matched.scopes as string[]) || []).length > 0) return null
+  if (forbiddenAgentScopes(matched.scopes ?? []).length > 0) return null
 
   if (matched.expires_at) {
     const expiresAt = new Date(matched.expires_at as string).getTime()

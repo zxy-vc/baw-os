@@ -25,6 +25,8 @@ vi.mock('@/lib/supabase', () => ({ createServiceClient: () => h.db }))
 import * as occupantsRoute from '@/app/api/v1/occupants/route'
 import * as lifecycleRoute from '@/app/api/v1/lifecycle/route'
 import * as grantRoute from '@/app/api/v1/approvals/[id]/grant/route'
+import * as interactionPatchRoute from '@/app/api/v1/interactions/[id]/route'
+import * as discordProcessRoute from '@/app/api/agents/discord-interactions/process/route'
 import * as mcpRoute from '@/app/api/mcp/route'
 import { hashApiKey, verifyAgentBearer, type AgentAuthResult } from '@/lib/agents/auth'
 import { HUMAN_PROOF_MAX_AGE_MS, verifyHumanTrigger } from '@/lib/agents/v1/human-proof'
@@ -45,6 +47,7 @@ const INT = {
   appPlatformAdmin: '10000000-0000-4000-8000-000000000007',
   appInactiveOwner: '10000000-0000-4000-8000-000000000008',
   appNoAuthor: '10000000-0000-4000-8000-000000000009',
+  appHex: 'abcdef00-0000-4000-8000-0000000000ab',
   discordCommand: '20000000-0000-4000-8000-000000000001',
   discordButton: '20000000-0000-4000-8000-000000000002',
   discordStranger: '20000000-0000-4000-8000-000000000003',
@@ -59,6 +62,7 @@ const KEYS = {
 }
 
 const FRAN_DISCORD = '111111111111111111'
+const FRAN_USER = '40000000-0000-4000-8000-000000000001'
 
 let tables: Record<string, Row[]>
 
@@ -96,10 +100,11 @@ function interaction(id: string, over: Row = {}): Row {
 
 beforeEach(async () => {
   vi.stubEnv('DISCORD_DEFAULT_ORG_ID', ORG_A)
-  vi.stubEnv('DISCORD_ADMIN_USER_IDS', `${FRAN_DISCORD}, 222222222222222222`)
+  // El segundo id no trae uuid de BaW: se ignora (falla cerrado).
+  vi.stubEnv('DISCORD_ADMIN_USER_IDS', `${FRAN_DISCORD}:${FRAN_USER}, 999999999999999999`)
   tables = {
     agent_credentials: [
-      await credential(KEYS.writer, ORG_A, ['occupants:write', 'lifecycle:archive', 'interactions:read']),
+      await credential(KEYS.writer, ORG_A, ['occupants:write', 'lifecycle:archive', 'interactions:read', 'interactions:write']),
       await credential(KEYS.wildcard, ORG_A, ['*']),
       await credential(KEYS.resolver, ORG_A, ['occupants:write', 'approvals:resolve']),
       await credential(KEYS.writerOrgB, ORG_B, ['occupants:write']),
@@ -115,6 +120,7 @@ beforeEach(async () => {
       { user_id: 'u-viewer-a', org_id: ORG_A, role: 'pm_viewer', is_active: true },
       { user_id: 'u-former-owner', org_id: ORG_A, role: 'pm_owner', is_active: false },
       { user_id: 'u-owner-b', org_id: ORG_B, role: 'pm_owner', is_active: true },
+      { user_id: FRAN_USER, org_id: ORG_A, role: 'pm_owner', is_active: true },
     ],
     agent_interactions: [
       interaction(INT.appOwner),
@@ -126,6 +132,7 @@ beforeEach(async () => {
       interaction(INT.appPlatformAdmin, { created_by_user_id: 'u-platform' }),
       interaction(INT.appInactiveOwner, { created_by_user_id: 'u-former-owner' }),
       interaction(INT.appNoAuthor, { created_by_user_id: null }),
+      interaction(INT.appHex),
       interaction(INT.discordCommand, {
         channel: 'discord',
         interaction_type: 'APPLICATION_COMMAND',
@@ -152,7 +159,9 @@ beforeEach(async () => {
     agent_approvals: [],
     idempotency_keys: [],
   }
-  h.db = makeFakeSupabase(tables)
+  // Mismo índice único que prod (idx_agent_runs_idempotency): la prueba humana
+  // se reclama una sola vez.
+  h.db = makeFakeSupabase(tables, { unique: { agent_runs: ['idempotency_key'] } })
 })
 
 afterEach(() => {
@@ -194,6 +203,8 @@ async function expectExecuted(res: Response, interactionId: string) {
   expect(tables.agent_approvals).toHaveLength(0)
   expect(tables.occupants).toHaveLength(1)
   expect(tables.agent_runs[0]).toMatchObject({
+    idempotency_key: `human-proof:${interactionId}`,
+    status: 'succeeded',
     input: expect.objectContaining({ trigger_source: 'human', human_interaction_id: interactionId }),
   })
 }
@@ -231,11 +242,15 @@ describe('#174 · con interacción válida → AUTO', () => {
     )
   })
 
+  it('uuid en mayúsculas se canoniza (la prueba legítima no se pierde)', async () => {
+    await expectExecuted(await createOccupant(human(INT.appHex.toUpperCase())), INT.appHex)
+  })
+
   it('chat in-app del platform admin → AUTO', async () => {
     await expectExecuted(await createOccupant(human(INT.appPlatformAdmin)), INT.appPlatformAdmin)
   })
 
-  it('comando de Discord de un id en DISCORD_ADMIN_USER_IDS → AUTO', async () => {
+  it('comando de Discord de un id mapeado a un owner de BaW → AUTO', async () => {
     await expectExecuted(await createOccupant(human(INT.discordCommand)), INT.discordCommand)
   })
 })
@@ -260,12 +275,16 @@ describe('#174 · interacción que no prueba nada → aprobación', () => {
     await expectPending(await createOccupant(human(INT.appCompleted)))
   })
 
-  it('cerrar la interacción con PATCH apaga la prueba', async () => {
-    await expectExecuted(await createOccupant(human(INT.appOwner)), INT.appOwner)
-    tables.agent_interactions.find((r) => r.id === INT.appOwner)!.status = 'completed'
-    const res = await createOccupant(human(INT.appOwner))
-    expect(res.status).toBe(202)
-    expect(tables.occupants).toHaveLength(1)
+  it('cerrar la interacción con el PATCH real apaga la prueba', async () => {
+    const patch = await interactionPatchRoute.PATCH(
+      new NextRequest(`https://baw-os.test/api/v1/interactions/${INT.appOwner}`, {
+        method: 'PATCH',
+        headers: { authorization: `Bearer ${KEYS.writer}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ status: 'completed', response: { text: 'listo' } }),
+      })
+    )
+    expect(patch.status).toBe(200)
+    await expectPending(await createOccupant(human(INT.appOwner)))
   })
 
   it('interacción más vieja que la ventana → aprobación', async () => {
@@ -282,6 +301,16 @@ describe('#174 · interacción que no prueba nada → aprobación', () => {
   it('el owner que escribió pierde el rol → su interacción abierta deja de servir', async () => {
     tables.org_members.find((m) => m.user_id === 'u-owner-a')!.role = 'pm_viewer'
     await expectPending(await createOccupant(human(INT.appOwner)))
+  })
+
+  it('Discord: el usuario de BaW mapeado pierde el rol → sus comandos dejan de servir', async () => {
+    tables.org_members.find((m) => m.user_id === FRAN_USER)!.is_active = false
+    await expectPending(await createOccupant(human(INT.discordCommand)))
+  })
+
+  it('Discord: id en la lista sin uuid de BaW → aprobación', async () => {
+    vi.stubEnv('DISCORD_ADMIN_USER_IDS', FRAN_DISCORD)
+    await expectPending(await createOccupant(human(INT.discordCommand)))
   })
 
   it('Discord: botón (MESSAGE_COMPONENT) o usuario fuera de la lista → aprobación', async () => {
@@ -315,6 +344,105 @@ describe('#174 · interacción que no prueba nada → aprobación', () => {
       interactionId: INT.appOwner,
       channel: 'app',
     })
+  })
+})
+
+describe('#174 · la prueba es de un solo uso', () => {
+  it('la misma interacción no autoriza una segunda escritura sin aprobación', async () => {
+    await expectExecuted(await createOccupant(human(INT.appOwner)), INT.appOwner)
+    const second = await post(
+      occupantsRoute,
+      '/api/v1/occupants',
+      { authorization: `Bearer ${KEYS.writer}`, ...human(INT.appOwner) },
+      { name: 'Otro inquilino' }
+    )
+    expect(second.status).toBe(202)
+    expect(tables.occupants).toHaveLength(1)
+    expect(tables.agent_approvals).toHaveLength(1)
+  })
+
+  it('dos escrituras en paralelo con la misma prueba: solo una sale en AUTO', async () => {
+    const [a, b] = await Promise.all([
+      createOccupant(human(INT.appOwner)),
+      post(occupantsRoute, '/api/v1/occupants', { authorization: `Bearer ${KEYS.writer}`, ...human(INT.appOwner) }, { name: 'B' }),
+    ])
+    expect([a.status, b.status].sort()).toEqual([200, 202])
+    expect(tables.occupants).toHaveLength(1)
+    expect(tables.agent_approvals).toHaveLength(1)
+  })
+
+  it('una acción que ya era AUTO no gasta la prueba', async () => {
+    tables.agent_policies[0].per_action = { 'occupant.create': 'AUTO' }
+    const res = await createOccupant(human(INT.appOwner))
+    expect(res.status).toBe(200)
+    expect(tables.agent_runs.some((r) => r.idempotency_key)).toBe(false)
+    // De vuelta a REQUIRE_APPROVAL: la prueba sigue sin usar y sí baja a AUTO.
+    tables.agent_policies[0].per_action = {}
+    const second = await post(
+      occupantsRoute,
+      '/api/v1/occupants',
+      { authorization: `Bearer ${KEYS.writer}`, ...human(INT.appOwner) },
+      { name: 'X' }
+    )
+    expect(second.status).toBe(200)
+    expect(tables.occupants).toHaveLength(2)
+    expect(tables.agent_approvals).toHaveLength(0)
+    expect(tables.agent_runs.filter((r) => r.idempotency_key === `human-proof:${INT.appOwner}`)).toHaveLength(1)
+  })
+})
+
+describe('#174 · Discord /process no reabre interacciones cerradas', () => {
+  const processReq = () =>
+    discordProcessRoute.POST(
+      new NextRequest('https://baw-os.test/api/agents/discord-interactions/process', {
+        method: 'POST',
+        headers: { authorization: 'Bearer internal-secret', 'content-type': 'application/json' },
+        body: JSON.stringify({ interaction_id: 'snowflake-1', interaction_token: 'tok', agent_id: AGENT, raw_interaction: {} }),
+      })
+    )
+
+  beforeEach(() => {
+    vi.stubEnv('INTERNAL_WEBHOOK_SECRET', 'internal-secret')
+    vi.stubEnv('ALICIA_WEBHOOK_URL', '')
+    tables.agent_interactions.find((r) => r.id === INT.discordCommand)!.interaction_id = 'snowflake-1'
+  })
+
+  it('una interacción ya completada no vuelve a processing/deferred', async () => {
+    const row = tables.agent_interactions.find((r) => r.id === INT.discordCommand)!
+    row.status = 'completed'
+    const res = await processReq()
+    expect(res.status).toBe(404)
+    expect(row.status).toBe('completed')
+    await expectPending(await createOccupant(human(INT.discordCommand)))
+  })
+
+  it('el push fallido no reabre una interacción que el agente cerró mientras tanto', async () => {
+    const row = tables.agent_interactions.find((r) => r.id === INT.discordCommand)!
+    vi.stubEnv('ALICIA_WEBHOOK_URL', 'https://alicia.test/incoming')
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      row.status = 'completed' // el agente la cerró por long-poll durante el push
+      throw new Error('timeout')
+    }))
+    try {
+      const res = await processReq()
+      expect(res.status).toBe(200)
+      expect(row.status).toBe('completed')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('el push incluye el id de la fila (baw_interaction_id) para la prueba', async () => {
+    vi.stubEnv('ALICIA_WEBHOOK_URL', 'https://alicia.test/incoming')
+    const fetchMock = vi.fn(async () => new Response('{}', { status: 200 }))
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      await processReq()
+      const body = JSON.parse((fetchMock.mock.calls[0] as unknown as [string, RequestInit])[1].body as string)
+      expect(body.baw_interaction_id).toBe(INT.discordCommand)
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })
 
@@ -449,10 +577,21 @@ describe('#175 · credenciales con * o approvals:resolve', () => {
     expect(tables.agent_approvals).toHaveLength(0)
   })
 
+  it('scopes no planos (arreglo multidimensional) → credencial rechazada', async () => {
+    const nested = 'sk_live_nest' + '5'.repeat(44)
+    tables.agent_credentials.push({ ...(await credential(nested, ORG_A, [])), scopes: [['*', 'occupants:write']] })
+    const res = await createOccupant({}, nested)
+    expect(res.status).toBe(403)
+    expect((await res.json()).error.code).toBe('forbidden_credential_scope')
+    expect(await verifyAgentBearer(nested)).toBeNull()
+  })
+
   it("'*' ya no es comodín en el catálogo MCP", () => {
     expect(hasScope(['*'], 'occupants:write')).toBe(false)
     expect(toolsForScopes(['*'])).toHaveLength(0)
     expect(forbiddenAgentScopes(['units:read', '*', 'approvals:resolve'])).toEqual(['*', 'approvals:resolve'])
     expect(forbiddenAgentScopes(['units:read', 'approvals:read'])).toEqual([])
+    expect(forbiddenAgentScopes([['*']])).toHaveLength(1)
+    expect(forbiddenAgentScopes(null)).toHaveLength(1)
   })
 })

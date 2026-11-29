@@ -12,13 +12,17 @@
 //   - sigue abierta (received | processing | deferred): al cerrarla con
 //     PATCH /v1/interactions/:id deja de servir;
 //   - es reciente (HUMAN_PROOF_MAX_AGE_MS desde created_at, que pone la BD);
-//   - la creó un humano que HOY puede dar órdenes:
-//       · chat in-app (channel 'app', 'chat_message'): created_by_user_id es
-//         owner/admin activo de la org o platform admin (canCommandAgents,
-//         la misma regla que deja escribir en el chat);
-//       · Discord (channel 'discord', 'APPLICATION_COMMAND'): discord_user_id
-//         está en DISCORD_ADMIN_USER_IDS y la org es DISCORD_DEFAULT_ORG_ID.
-//         Sin esa variable, ninguna interacción de Discord sirve de prueba.
+//   - la creó un usuario de BaW que HOY es owner/admin activo de la org o
+//     platform admin (canCommandAgents, la misma regla que deja escribir en el
+//     chat; se revalida en cada escritura, así que quitar el rol apaga sus
+//     interacciones abiertas):
+//       · chat in-app (channel 'app', 'chat_message'): created_by_user_id;
+//       · Discord (channel 'discord', 'APPLICATION_COMMAND'): el usuario de
+//         BaW al que DISCORD_ADMIN_USER_IDS mapea su discord_user_id
+//         (`<discord_id>:<baw_user_uuid>`), y la org es DISCORD_DEFAULT_ORG_ID.
+//         Sin mapeo, ninguna interacción de Discord sirve de prueba;
+//   - es de UN solo uso: claimHumanProof la reclama atómicamente para la
+//     primera escritura que baja a AUTO; las siguientes van a aprobación.
 //
 // Las credenciales no pueden crear ni reescribir esas columnas: las filas las
 // insertan solo el chat (sesión humana) y el endpoint de Discord (firma
@@ -48,14 +52,39 @@ export type HumanProof =
   | { ok: true; interactionId: string; channel: 'app' | 'discord' }
   | { ok: false; reason: string }
 
-/** Ids de Discord (coma o espacio) cuyos comandos cuentan como owner/admin. */
-export function discordAdminUserIds(): Set<string> {
-  return new Set(
-    (process.env.DISCORD_ADMIN_USER_IDS || '')
-      .split(/[\s,]+/)
-      .map((s) => s.trim())
-      .filter(Boolean)
-  )
+/**
+ * DISCORD_ADMIN_USER_IDS = `<discord_user_id>:<baw_user_uuid>` separados por
+ * coma o espacio. Devuelve discord_user_id → user_id de BaW. Las entradas sin
+ * uuid válido se ignoran (falla cerrado).
+ */
+export function discordAdminUserMap(): Map<string, string> {
+  const map = new Map<string, string>()
+  for (const entry of (process.env.DISCORD_ADMIN_USER_IDS || '').split(/[\s,]+/)) {
+    const [discordId, userId, ...rest] = entry.trim().split(':')
+    if (rest.length > 0 || !discordId || !userId || !UUID_RE.test(userId)) continue
+    map.set(discordId, userId.toLowerCase())
+  }
+  return map
+}
+
+type DB = ReturnType<typeof createServiceClient>
+
+/** ¿Este usuario de BaW puede darle órdenes a agentes en esta org HOY? */
+async function userCanCommand(db: DB, userId: string, orgId: string): Promise<boolean> {
+  const [{ data: pa }, { data: membership }] = await Promise.all([
+    db.from('platform_admins').select('user_id').eq('user_id', userId).maybeSingle(),
+    db
+      .from('org_members')
+      .select('role')
+      .eq('user_id', userId)
+      .eq('org_id', orgId)
+      .eq('is_active', true)
+      .maybeSingle(),
+  ])
+  return canCommandAgents({
+    isPlatformAdmin: !!pa,
+    role: ((membership as { role?: string } | null)?.role as string) ?? null,
+  })
 }
 
 interface InteractionRow {
@@ -79,7 +108,8 @@ export async function verifyHumanTrigger(
   req: Request,
   now: number = Date.now()
 ): Promise<HumanProof> {
-  const interactionId = (req.headers.get(HUMAN_INTERACTION_HEADER) || '').trim()
+  // Postgres devuelve los uuid en minúsculas: se canoniza antes de consultar.
+  const interactionId = (req.headers.get(HUMAN_INTERACTION_HEADER) || '').trim().toLowerCase()
   if (!interactionId) return { ok: false, reason: 'missing_interaction_id' }
   if (!UUID_RE.test(interactionId)) return { ok: false, reason: 'malformed_interaction_id' }
 
@@ -118,22 +148,9 @@ export async function verifyHumanTrigger(
       if (row.interaction_type !== 'chat_message' || !row.created_by_user_id) {
         return { ok: false, reason: 'not_a_human_command' }
       }
-      const userId = row.created_by_user_id
-      const [{ data: pa }, { data: membership }] = await Promise.all([
-        db.from('platform_admins').select('user_id').eq('user_id', userId).maybeSingle(),
-        db
-          .from('org_members')
-          .select('role')
-          .eq('user_id', userId)
-          .eq('org_id', auth.orgId)
-          .eq('is_active', true)
-          .maybeSingle(),
-      ])
-      const allowed = canCommandAgents({
-        isPlatformAdmin: !!pa,
-        role: ((membership as { role?: string } | null)?.role as string) ?? null,
-      })
-      if (!allowed) return { ok: false, reason: 'author_cannot_command' }
+      if (!(await userCanCommand(db, row.created_by_user_id, auth.orgId))) {
+        return { ok: false, reason: 'author_cannot_command' }
+      }
       return { ok: true, interactionId, channel: 'app' }
     }
 
@@ -145,7 +162,8 @@ export async function verifyHumanTrigger(
       if (!discordOrg || row.org_id !== discordOrg) {
         return { ok: false, reason: 'author_cannot_command' }
       }
-      if (!discordAdminUserIds().has(row.discord_user_id)) {
+      const bawUserId = discordAdminUserMap().get(row.discord_user_id)
+      if (!bawUserId || !(await userCanCommand(db, bawUserId, auth.orgId))) {
         return { ok: false, reason: 'author_cannot_command' }
       }
       return { ok: true, interactionId, channel: 'discord' }
@@ -154,5 +172,38 @@ export async function verifyHumanTrigger(
     return { ok: false, reason: 'not_a_human_command' }
   } catch {
     return { ok: false, reason: 'proof_lookup_failed' }
+  }
+}
+
+/**
+ * Reclama la prueba humana para UNA escritura (#174). Crea el agent_run de la
+ * llamada con idempotency_key `human-proof:<interaction>`; el índice único
+ * idx_agent_runs_idempotency (20260523232305) garantiza que solo una llamada lo
+ * logre, aunque lleguen en paralelo. Devuelve el id del run, o null si la
+ * prueba ya se usó o no se pudo reclamar (falla cerrado → aprobación).
+ */
+export async function claimHumanProof(
+  auth: { orgId: string; agentId: string },
+  interactionId: string,
+  input: Record<string, unknown>
+): Promise<string | null> {
+  try {
+    const db = createServiceClient()
+    const { data, error } = await db
+      .from('agent_runs')
+      .insert({
+        org_id: auth.orgId,
+        agent_id: auth.agentId,
+        triggered_by: 'agent',
+        status: 'running',
+        idempotency_key: `human-proof:${interactionId}`,
+        input: input as object,
+      })
+      .select('id')
+      .single()
+    if (error || !data) return null
+    return (data as { id: string }).id
+  } catch {
+    return null
   }
 }

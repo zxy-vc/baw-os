@@ -53,8 +53,18 @@ export function unknownScopes(scopes: readonly string[]): string[] {
  */
 export const FORBIDDEN_AGENT_SCOPES = ['*', 'approvals:resolve'] as const
 
-/** Los scopes prohibidos que trae una credencial (vacío = ninguno). */
-export function forbiddenAgentScopes(scopes: readonly string[]): string[] {
+/**
+ * Lo que invalida los scopes de una credencial (vacío = nada): los scopes
+ * prohibidos, y cualquier elemento que no sea un string plano (p.ej. un arreglo
+ * multidimensional escrito directo en la BD). Falla cerrado.
+ */
+export function forbiddenAgentScopes(scopes: unknown): string[] {
+  if (!Array.isArray(scopes)) return ['<scopes no es una lista>']
   const forbidden = new Set<string>(FORBIDDEN_AGENT_SCOPES)
-  return scopes.filter((s) => forbidden.has(s))
+  const bad: string[] = []
+  for (const s of scopes) {
+    if (typeof s !== 'string') bad.push(`<no plano: ${JSON.stringify(s)}>`)
+    else if (forbidden.has(s)) bad.push(s)
+  }
+  return bad
 }

@@ -101,6 +101,9 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   // guild_id → org queda como follow-up multi-tenant.
   const defaultOrgId = process.env.DISCORD_DEFAULT_ORG_ID ?? null
 
+  // Solo transiciones desde estados abiertos: completed/failed son terminales.
+  // Una interacción abierta sirve de prueba de orden humana (#174), así que
+  // este worker nunca debe reabrir una que el agente ya cerró.
   const { data: interaction } = await supabase
     .from('agent_interactions')
     .update({
@@ -108,12 +111,13 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       ...(defaultOrgId ? { org_id: defaultOrgId } : {}),
     })
     .eq('interaction_id', interactionId)
+    .in('status', ['received', 'processing', 'deferred'])
     .select('id, org_id, agent_id, payload')
     .maybeSingle()
 
   if (!interaction) {
     return NextResponse.json(
-      { error: `interaction ${interactionId} not found` },
+      { error: `interaction ${interactionId} not found or already closed` },
       { status: 404 }
     )
   }
@@ -152,10 +156,12 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   }
 
   // ── 4. Fallback: deferred + aviso en Discord ──────────────
+  // Si el agente la cerró por long-poll mientras el push corría, no se reabre.
   await supabase
     .from('agent_interactions')
     .update({ status: 'deferred' })
     .eq('id', interaction.id as string)
+    .in('status', ['received', 'processing'])
 
   const applicationId =
     typeof rawInteraction.application_id === 'string'

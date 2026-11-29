@@ -31,7 +31,7 @@ import {
   type ResolvedClassification,
   type TriggerSource,
 } from './classifier'
-import { verifyHumanTrigger } from './human-proof'
+import { claimHumanProof, verifyHumanTrigger } from './human-proof'
 import { createServiceClient } from '@/lib/supabase'
 import { hashApiKey } from '@/lib/agents/auth'
 import { forbiddenAgentScopes } from '@/lib/agents/issuable-scopes'
@@ -193,13 +193,41 @@ export function v1Write<TBody = Record<string, unknown>>(opts: {
       }
     }
 
+    const runInput = () =>
+      ({
+        endpoint: opts.endpoint,
+        action_type: opts.actionType,
+        trigger_source: triggerSource,
+        ...(humanInteractionId ? { human_interaction_id: humanInteractionId } : {}),
+      }) as Record<string, unknown>
+
     // Classifier
-    const classification = await resolveActionClassification(
+    let classification = await resolveActionClassification(
       auth.orgId,
       auth.agentId,
       opts.actionType,
       triggerSource
     )
+
+    // La prueba humana es de UN solo uso (#174): si es lo que baja la acción a
+    // AUTO, se reclama atómicamente creando el agent_run de esta llamada con
+    // idempotency_key único `human-proof:<interaction>`. Si ya se usó (o no se
+    // pudo reclamar), `human` se ignora y la acción va a aprobación. Así un
+    // mensaje humano autoriza a lo más una escritura sin aprobación.
+    let claimedRunId: string | null = null
+    if (classification.source === 'human_initiated' && humanInteractionId) {
+      claimedRunId = await claimHumanProof(auth, humanInteractionId, runInput())
+      if (!claimedRunId) {
+        triggerSource = 'auto'
+        humanInteractionId = null
+        classification = await resolveActionClassification(
+          auth.orgId,
+          auth.agentId,
+          opts.actionType,
+          'auto'
+        )
+      }
+    }
 
     if (classification.classification === 'DISABLED') {
       return v1Disabled()
@@ -244,7 +272,7 @@ export function v1Write<TBody = Record<string, unknown>>(opts: {
     // Crear un agent_run sintético para esta llamada API directa (lazy: solo
     // si la acción se va a ejecutar). Permite cumplir FK NOT NULL en
     // agent_actions.run_id y mantiene auditoría unificada con runs programados.
-    let runIdCache: string | null = null
+    let runIdCache: string | null = claimedRunId
     const ensureRun = async (): Promise<string | null> => {
       if (runIdCache) return runIdCache
       const { data: run, error: runErr } = await supabase
@@ -254,12 +282,7 @@ export function v1Write<TBody = Record<string, unknown>>(opts: {
           agent_id: auth.agentId,
           triggered_by: 'agent',
           status: 'running',
-          input: {
-            endpoint: opts.endpoint,
-            action_type: opts.actionType,
-            trigger_source: triggerSource,
-            ...(humanInteractionId ? { human_interaction_id: humanInteractionId } : {}),
-          } as object,
+          input: runInput() as object,
         })
         .select('id')
         .single()

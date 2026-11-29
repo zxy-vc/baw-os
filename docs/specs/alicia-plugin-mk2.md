@@ -43,6 +43,11 @@ B) Camino con interacciones server-side (follow-up, opcional)
 > El camino B (long-poll de `/v1/interactions`) es lo que reemplaza al push por túnel de MK1.
 > Solo se necesita cuando uses **botones de aprobación** en Discord. Para el MVP (Fran teclea
 > un comando directo) basta el camino A.
+>
+> ⚠️ **Desde #174** el camino A ya no ejecuta nada en AUTO: un mensaje de Discord que Alicia lee
+> por su cuenta no deja rastro verificable en BaW OS, así que `x-baw-trigger: human` sin prueba
+> se ignora y las acciones REQUIRE_APPROVAL quedan en **202** (aprobación). Para AUTO, la orden
+> tiene que entrar por BaW OS: chat in-app o slash command de Discord (camino B). Ver §4.
 
 ---
 
@@ -83,12 +88,25 @@ aprobación y (opcional) seguir el estado en `/v1/approvals/:id`.
 
 | Valor | Cuándo usarlo | Efecto |
 |---|---|---|
-| `x-baw-trigger: human` | El plugin relaya una **instrucción explícita de Fran** (comando en Discord). | Acciones reversibles se ejecutan de inmediato (AUTO), auditadas. |
+| `x-baw-trigger: human` **+** `x-baw-interaction-id: <id>` | El plugin relaya una **instrucción explícita de un owner/admin** que entró por BaW OS. | Una acción reversible se ejecuta de inmediato (AUTO), auditada. |
+| `x-baw-trigger: human` sin `x-baw-interaction-id` (o con uno que no valida) | — | Se ignora: igual que `auto`. |
 | `x-baw-trigger: auto` (default) | Acción detonada por lógica del agente / cron / trigger. | Requiere aprobación breve (202 → botón en Discord). |
 
-**Regla dura:** el plugin manda `human` **solo** cuando hay una orden directa de Fran. Nunca
-para acciones autónomas. Los irreversibles (`payment.charge`, `cfdi.emit`, `contract.sign`,
-etc.) **siempre** piden aprobación, sin importar el trigger.
+**Prueba humana (#174).** `<id>` es el `id` de la interacción en BaW OS: el campo `id` de
+`GET /v1/interactions` (chat in-app y slash commands de Discord) o `baw_interaction_id` del push.
+El servidor solo la acepta si la interacción:
+- es de la org y del agente de la credencial;
+- sigue abierta: cerrarla con PATCH la apaga;
+- tiene 30 min o menos;
+- la creó un usuario que hoy es owner/admin de la org. En Discord: un id mapeado en `DISCORD_ADMIN_USER_IDS`.
+
+Es de **un solo uso**: la primera escritura que baja a AUTO la gasta, y las siguientes del
+mismo mensaje van a aprobación. Por eso conviene hacer las escrituras **antes** del PATCH que
+cierra la interacción.
+
+**Regla dura:** el plugin manda `human` **solo** cuando hay una orden directa. Nunca para
+acciones autónomas. Los irreversibles (`payment.charge`, `cfdi.emit`, `contract.sign`, etc.)
+**siempre** piden aprobación, sin importar el trigger.
 
 ---
 
@@ -205,10 +223,13 @@ BASE="https://baw-os.vercel.app"
 # (1) Lectura — debe dar 200 + {success:true,data:[...]}
 curl -s -H "Authorization: Bearer $KEY" "$BASE/api/v1/incidents?limit=3"
 
-# (2) Escritura como Fran (human) — reversible → se ejecuta (200)
+# (2) Escritura como Fran (human) — reversible → se ejecuta (200). Requiere una
+#     interacción abierta que Fran haya creado en el chat in-app (#174); sin
+#     x-baw-interaction-id responde igual que (3).
+INTERACTION_ID="<id de GET /api/v1/interactions>"
 curl -s -X POST "$BASE/api/v1/incidents" \
   -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
-  -H "x-baw-trigger: human" \
+  -H "x-baw-trigger: human" -H "x-baw-interaction-id: $INTERACTION_ID" \
   -d '{"title":"Prueba conexión Alicia","priority":"low"}'
 
 # (3) Escritura autónoma (auto) — misma acción → 202 pending_approval
