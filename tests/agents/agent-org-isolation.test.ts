@@ -104,7 +104,7 @@ beforeEach(() => {
       { id: 'hugo-cos', display_name: 'Hugo-COS', full_name: 'Agente Hugo-COS', role_label: 'Supervisor de Alicia · solo lectura', domain: 'ops', status: 'beta' },
     ],
     agent_credentials: [
-      { id: 'cred-alicia-a', org_id: ORG_A, agent_id: 'alicia-ops', status: 'active' },
+      { id: 'cred-alicia-a', org_id: ORG_A, agent_id: 'alicia-ops', status: 'active', scopes: ['interactions:read'] },
       { id: 'cred-hugo-a', org_id: ORG_A, agent_id: 'hugo-cos', status: 'revoked' },
     ],
     agent_conversations: [

@@ -4,14 +4,15 @@
 //
 // GET: cualquier miembro (historial). POST: solo owners/admins (ver
 // canCommandAgents, BAW-26). Solo se puede chatear con agentes CONECTADOS
-// (con credencial activa en la org).
+// (credencial activa con `interactions:read` en la org, ver chat-agents). Los
+// agentes solo-MCP se listan pero no se puede abrir conversación con ellos.
 
 import { NextRequest, NextResponse } from 'next/server'
 import { createServiceClient } from '@/lib/supabase'
 import { requireMemberCaller } from '@/lib/admin-auth'
 import { getAgentDisplayName } from '@/lib/agents/attribution'
 import type { AgentId } from '@/lib/agents/types'
-import { COMMAND_FORBIDDEN_MESSAGE, canCommandAgents, connectedAgents } from '@/lib/agents/chat-agents'
+import { COMMAND_FORBIDDEN_MESSAGE, MCP_ONLY_MESSAGE, NO_CREDENTIAL_MESSAGE, canCommandAgents, connectedAgents } from '@/lib/agents/chat-agents'
 
 export const dynamic = 'force-dynamic'
 
@@ -32,11 +33,18 @@ export async function GET() {
 
   const nameById = new Map(agents.map((a) => [a.id, a.full_name || a.display_name]))
   const roleById = new Map(agents.map((a) => [a.id, a.role_label || a.domain || null]))
+  const agentById = new Map(agents.map((a) => [a.id, a]))
   const conversations = (convs || []).map((c) => ({
     ...c,
     agent_name: nameById.get(c.agent_id as string) ?? (c.agent_id as string),
     agent_role: roleById.get(c.agent_id as string) ?? null,
     agent_short_name: getAgentDisplayName(c.agent_id as AgentId),
+    // Hilos viejos con un agente que ya no puede contestar quedan solo-lectura,
+    // con el motivo real (solo-MCP vs. sin credencial activa en la org).
+    agent_chateable: agentById.get(c.agent_id as string)?.chateable ?? false,
+    agent_chat_unavailable_reason: agentById.has(c.agent_id as string)
+      ? agentById.get(c.agent_id as string)!.chat_unavailable_reason
+      : NO_CREDENTIAL_MESSAGE,
   }))
 
   return NextResponse.json({
@@ -64,12 +72,19 @@ export async function POST(req: NextRequest) {
   }
 
   const db = createServiceClient()
-  // Solo agentes conectados (credencial activa) son chateables.
+  // Solo agentes conectados (credencial activa) y capaces de recoger mensajes.
   const agents = await connectedAgents(db, auth.orgId)
-  if (!agents.some((a) => a.id === agentId)) {
+  const agent = agents.find((a) => a.id === agentId)
+  if (!agent) {
     return NextResponse.json(
       { success: false, error: 'Ese agente no está conectado en esta organización' },
       { status: 400 }
+    )
+  }
+  if (!agent.chateable) {
+    return NextResponse.json(
+      { success: false, error: agent.chat_unavailable_reason || MCP_ONLY_MESSAGE },
+      { status: 409 }
     )
   }
 

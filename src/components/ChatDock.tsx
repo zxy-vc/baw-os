@@ -3,7 +3,8 @@
 // BaW OS — Dock de chat lateral (derecha), global y oscuro como el sidebar.
 // Mismo ancho que el menú izquierdo (240px). Al abrirse, empuja el contenido
 // central vía la variable --chat-dock-width (el <main> aplica padding-right).
-// Solo se monta si hay al menos un agente conectado en la org.
+// Solo se monta si hay al menos un agente conectado en la org (incluye los
+// solo-MCP: se listan deshabilitados dentro del panel, no son chateables).
 
 import { useEffect, useState } from 'react'
 import { Bot } from 'lucide-react'
