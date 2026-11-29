@@ -38,20 +38,42 @@ describe('Idempotency-Key', () => {
       const key = await w.key({ scopes: ['incidents:write', 'tasks:write'] })
       w.policy(ORG_A, AGENT, { autonomy_level: 2 })
       const body = { title: 'Revisar boiler', priority: 'low' } // válido como incidencia y como task
+      const incidentsBefore = w.db.count('incidents')
       const first = await call(incidents.POST, { method: 'POST', path: '/incidents', key, body, idempotencyKey: 'misma-llave' })
       const tasksBefore = w.db.count('tasks')
       const second = await call(tasks.POST, { method: 'POST', path: '/tasks', key, body, idempotencyKey: 'misma-llave' })
-      return { first, second, tasksCreated: w.db.count('tasks') - tasksBefore }
+      const tasksCreated = w.db.count('tasks') - tasksBefore
+      // reintentos de ambos: con llaves bien acotadas cada endpoint recupera SU respuesta
+      const replayFirst = await call(incidents.POST, { method: 'POST', path: '/incidents', key, body, idempotencyKey: 'misma-llave' })
+      const replaySecond = await call(tasks.POST, { method: 'POST', path: '/tasks', key, body, idempotencyKey: 'misma-llave' })
+      return {
+        first, second, replayFirst, replaySecond, tasksCreated,
+        incidentsCreated: w.db.count('incidents') - incidentsBefore,
+        tasksTotalCreated: w.db.count('tasks') - tasksBefore,
+        taskRow: second.json.data?.id ? w.db.rows('tasks', { id: second.json.data.id })[0] : undefined,
+      }
     },
     ({ first, second, tasksCreated }) => {
       expect(first.status).toBe(200)
       expect(second).toEqual(first) // replay de la incidencia
       expect(tasksCreated).toBe(0)
     },
-    // correcto: se ejecuta la task, o se rechaza con 409; nunca el replay de la incidencia
-    ({ first, second, tasksCreated }) => {
-      expect(second.status === 409 || tasksCreated === 1).toBe(true)
-      expect(second.json).not.toEqual(first.json)
+    // correcto: (a) la 2ª ejecuta SU acción (200 con una task real) y cada endpoint recupera su
+    // respuesta al reintentar sin ejecutar de nuevo; o (b) se rechaza con 409 SIN crear la task.
+    (x) => {
+      expect([200, 409]).toContain(x.second.status)
+      expect(x.second.json).not.toEqual(x.first.json)
+      expect(x.incidentsCreated).toBe(1)
+      if (x.second.status === 409) {
+        expect(x.tasksTotalCreated).toBe(0)
+      } else {
+        expect(x.tasksCreated).toBe(1)
+        expect(x.taskRow).toBeDefined()
+        expect(x.replayFirst).toEqual(x.first)
+        expect(x.replaySecond).toEqual(x.second)
+        expect(x.tasksTotalCreated).toBe(1) // los reintentos no ejecutan otra vez
+        expect(x.incidentsCreated).toBe(1)
+      }
     }
   )
 
@@ -70,25 +92,35 @@ describe('Idempotency-Key', () => {
       const n = w.db.count('incidents')
       const send = () => call(incidents.POST, { method: 'POST', path: '/incidents', key, body: { title: 'Fuga', priority: 'high' }, idempotencyKey: 'concurrente' })
       const [a, b] = await Promise.all([send(), send()])
-      return { statuses: [a.status, b.status], created: w.db.count('incidents') - n, ids: [a.json.data.id, b.json.data.id] }
+      return { statuses: [a.status, b.status], created: w.db.count('incidents') - n, ids: [a.json.data?.id, b.json.data?.id] }
     },
     ({ statuses, created, ids: got }) => {
       expect(statuses).toEqual([200, 200])
       expect(created).toBe(2)
       expect(got[0]).not.toBe(got[1])
     },
-    ({ created }) => expect(created).toBe(1)
+    // correcto: una sola ejecución; la otra recibe el resultado guardado (200/mismo id) o un 409
+    // (p. ej. idempotency_in_progress) — nunca dos incidencias
+    ({ statuses, created, ids: got }) => {
+      expect(created).toBe(1)
+      for (const st of statuses) expect([200, 409]).toContain(st)
+      if (statuses.every((st) => st === 200)) expect(got[0]).toBe(got[1])
+    }
   )
 
-  it('misma llave en otro endpoint con body distinto → 409 (el body protege aunque la llave se reutilice)', async () => {
+  it('misma llave en otro endpoint con body distinto: o se rechaza (409) sin crear, o se ejecuta SU acción; nunca el replay del primero', async () => {
     const w = ctx.w
     const key = await w.key({ scopes: ['incidents:write', 'tasks:write'] })
     w.policy(ORG_A, AGENT, { autonomy_level: 2 })
-    await call(incidents.POST, { method: 'POST', path: '/incidents', key, body: { title: 'A', priority: 'low' }, idempotencyKey: 'k' })
+    const first = await call(incidents.POST, { method: 'POST', path: '/incidents', key, body: { title: 'A', priority: 'low' }, idempotencyKey: 'k' })
     const tasksBefore = w.db.count('tasks')
     const r = await call(tasks.POST, { method: 'POST', path: '/tasks', key, body: { title: 'B' }, idempotencyKey: 'k' })
-    expect(r.status).toBe(409)
-    expect(w.db.count('tasks')).toBe(tasksBefore)
+    expect(r.json).not.toEqual(first.json)
+    if (r.status === 409) expect(w.db.count('tasks')).toBe(tasksBefore)
+    else {
+      expect(r.status).toBe(200)
+      expect(w.db.rows('tasks', { id: r.json.data.id })[0]).toMatchObject({ title: 'B' })
+    }
   })
 
   it('una llave vencida (>24 h) se reutiliza: ejecuta de nuevo y reemplaza la caché', async () => {

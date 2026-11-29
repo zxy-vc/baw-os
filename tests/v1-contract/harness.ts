@@ -154,6 +154,10 @@ export const DEFAULT_DB_OPTIONS: FakeDbOptions = {
   // deliberadamente permisivo para que el resto del contrato de units sea ejercitable, y el
   // bug se prueba aparte con notNull/unique reales (ver units.test.ts).
   unique: { units: [['org_id', 'number']], idempotency_keys: [['org_id', 'agent_id', 'idempotency_key']] },
+  // PKs UUID: un id malformado en un filtro revienta con 22P02 en Postgres.
+  uuidCols: Object.fromEntries(
+    ['units', 'occupants', 'contracts', 'payments', 'incidents', 'tasks', 'reservations', 'agent_runs', 'agent_approvals', 'agent_interactions'].map((t) => [t, ['id']])
+  ),
   // Valores válidos según las migraciones: incidents (enums incident_status / incident_priority,
   // 20260328010000) y tasks (CHECK, 20260403050000).
   enums: {
@@ -290,14 +294,33 @@ export function snapshot(db: FakeDb): string {
 }
 
 
-/** Barrera: las primeras n llamadas esperan hasta que llegan las n; las siguientes pasan. */
-export function barrier(n: number): () => Promise<void> {
+/**
+ * Barrera: las primeras n llamadas esperan hasta que llegan las n; las siguientes pasan.
+ * Si una corrección serializa las requests (la 2ª no puede llegar mientras la 1ª espera),
+ * `fallbackMs` libera la barrera para no colgar el test: el escenario sigue siendo
+ * determinista para el bug (ambas llegan de inmediato) y la espera solo ocurre con una corrección.
+ */
+export function barrier(n: number, fallbackMs = 150): () => Promise<void> {
   let arrived = 0
   let release!: () => void
   const gate = new Promise<void>((r) => (release = r))
+  const timer = setTimeout(() => release(), fallbackMs)
   return () => {
     arrived++
-    if (arrived >= n) release()
+    if (arrived >= n) {
+      clearTimeout(timer)
+      release()
+    }
     return gate
   }
+}
+
+/**
+ * Credencial que resuelve aprobaciones (grant/deny) vía /v1/approvals/:id/{grant,deny}.
+ * Punto ÚNICO de acoplamiento con el scope `approvals:resolve` en credenciales de agente:
+ * el PR #187 (#175) lo prohíbe y mueve la resolución al camino humano; al integrarse,
+ * basta adaptar este helper y `resolve()` de abajo, no cada test.
+ */
+export function resolverKey(w: World, org: string = ORG_A): Promise<string> {
+  return w.key({ org, scopes: ['approvals:resolve'] })
 }

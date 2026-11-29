@@ -5,7 +5,7 @@ import { describe, it, expect, vi } from 'vitest'
 vi.mock('@/lib/supabase', async () => (await import('./harness')).supabaseMock)
 
 import * as route from '@/app/api/v1/incidents/route'
-import { call, ids, ORG_A } from './harness'
+import { call, ids, ORG_A, resolverKey } from './harness'
 import * as grantRoute from '@/app/api/v1/approvals/[id]/grant/route'
 import { useWorld, describeRead, describeWrite, describeForeignRefs, knownBug } from './contract'
 
@@ -156,7 +156,7 @@ describe('POST /v1/incidents', () => {
       const w = ctx.w
       // el solicitante es hugo-cos; quien resuelve es otra credencial (alicia-ops)
       const key = await w.key({ agent: 'hugo-cos', scopes: ['incidents:write'] })
-      const resolver = await w.key({ scopes: ['approvals:resolve'] })
+      const resolver = await resolverKey(w)
       const p = await call(route.POST, { method: 'POST', path: '/incidents', key, body: { title: 'Fuga', priority: 'high' } })
       const g = await call(grantRoute.POST, { method: 'POST', path: `/approvals/${p.json.data.approval_id}/grant`, key: resolver })
       return w.db.rows('incidents', { id: g.json.data.result.id })[0]

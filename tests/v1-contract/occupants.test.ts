@@ -30,6 +30,13 @@ describe('GET /v1/occupants', () => {
 })
 
 describe('POST /v1/occupants', () => {
+  // Observación (sin confirmar en producción): supabase/ci/bootstrap.sql crea occupants.type como
+  // enum occupant_type('tenant','guest','owner','staff') y la migración 20260330030000 lo "agrega"
+  // con ADD COLUMN IF NOT EXISTS (no-op sobre la columna del bootstrap). En una BD reconstruida
+  // desde el bootstrap, los valores que valida la API ('ltr'|'str'|'both', default 'both') no
+  // existirían en el enum. Los tests usan los valores de la API (ltr/str/both).
+  it.todo('occupants.type: confirmar en prod si es enum occupant_type o text CHECK (ltr|str|both); en el bootstrap de CI es el enum')
+
   describeWrite(ctx, {
     route: route.POST,
     path: '/occupants',

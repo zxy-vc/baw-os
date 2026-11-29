@@ -13,7 +13,7 @@ vi.mock('@/lib/agents/registry', async () => {
 
 import * as route from '@/app/api/v1/agents/[id]/run/route'
 import * as grantRoute from '@/app/api/v1/approvals/[id]/grant/route'
-import { call, runners, ORG_A, ORG_B } from './harness'
+import { call, newWorld, runners, ORG_A, ORG_B, resolverKey } from './harness'
 import { useWorld, describeAuth, knownBug } from './contract'
 
 const ctx = useWorld()
@@ -149,7 +149,7 @@ describe('POST /v1/agents/:id/run', () => {
       async () => {
         const w = ctx.w
         const key = await w.key(COBRANZA)
-        const resolver = await w.key({ scopes: ['approvals:resolve'] })
+        const resolver = await resolverKey(w)
         w.policy(ORG_A, 'cobranza', { autonomy_level: 2, per_action: { 'agent.run': 'REQUIRE_APPROVAL' } })
         const pending = await post(key, 'cobranza', { input: {} })
         const g = await call(grantRoute.POST, { method: 'POST', path: `/approvals/${pending.json.data.approval_id}/grant`, key: resolver })
@@ -165,6 +165,50 @@ describe('POST /v1/agents/:id/run', () => {
       ({ g, calls }) => {
         expect(g.status).toBe(200)
         expect(calls).toBe(1)
+      }
+    )
+
+    // BUG: el classifier descarta el `error` de la lectura de agent_policies y lo interpreta como
+    // "sin policy" (L1): con una policy L0 activa y un fallo transitorio de lectura, el agente
+    // deshabilitado ejecuta su runner (agent.run es LOG; L1 no lo eleva). Falla ABIERTO.
+    // Fuente: src/lib/agents/v1/classifier.ts:82 (`const { data: policy }` sin error) y :176.
+    knownBug(
+      'si falla la lectura de la policy, un agente en L0 ejecuta su runner (falla abierto)',
+      async () => {
+        const w = await newWorld({}, { failReads: new Set(['agent_policies']) })
+        runners.cobranza = { run } // newWorld reinicia el registry de runners
+        w.db.tables.agent_policies.push({ org_id: ORG_A, agent_id: 'cobranza', autonomy_level: 0, per_action: {}, active: true })
+        const key = await w.key(COBRANZA)
+        const r = await post(key, 'cobranza', {})
+        return { r, calls: run.mock.calls.length }
+      },
+      ({ r, calls }) => {
+        expect(r.status).toBe(200)
+        expect(calls).toBe(1)
+      },
+      ({ r, calls }) => {
+        expect(r.status).toBeGreaterThanOrEqual(400) // 403/500/503: cualquier cosa menos ejecutar
+        expect(calls).toBe(0)
+      }
+    )
+
+    // BUG: el body del run acepta un array (typeof [] === 'object') y lo trata como `{}`: el
+    // runner corre con input vacío. (null sí es válido a propósito: validate lo mapea a {}.)
+    // Fuente: src/app/api/v1/agents/[id]/run/route.ts:28-35.
+    knownBug(
+      'POST agents/:id/run con body array ejecuta el runner con input vacío',
+      async () => {
+        const key = await ctx.w.key(COBRANZA)
+        const r = await post(key, 'cobranza', [])
+        return { r, calls: run.mock.calls.length }
+      },
+      ({ r, calls }) => {
+        expect(r.status).toBe(200)
+        expect(calls).toBe(1)
+      },
+      ({ r, calls }) => {
+        expect(r.status).toBe(400)
+        expect(calls).toBe(0)
       }
     )
 

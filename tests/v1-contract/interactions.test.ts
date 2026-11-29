@@ -11,6 +11,10 @@ import { call, ids, ORG_A, ORG_B, AGENT, OTHER_AGENT } from './harness'
 import { useWorld, describeRead, describeAuth, knownBug } from './contract'
 
 const ctx = useWorld()
+const HUGO_INT = '00000000-0000-4000-8000-000000000401'
+const DONE_INT = '00000000-0000-4000-8000-000000000402'
+const NOORG_INT = '00000000-0000-4000-8000-000000000403'
+const MISSING_INT = '99999999-9999-4999-8999-999999999999'
 
 describe('GET /v1/interactions', () => {
   describeRead(ctx, {
@@ -31,11 +35,11 @@ describe('GET /v1/interactions', () => {
 
   it('por defecto solo devuelve deferred/processing (no cerradas)', async () => {
     const w = ctx.w
-    w.db.tables.agent_interactions.push({ id: 'done-1', agent_id: AGENT, org_id: ORG_A, status: 'completed', created_at: '2026-05-01T00:30:00.000Z' })
+    w.db.tables.agent_interactions.push({ id: DONE_INT, agent_id: AGENT, org_id: ORG_A, status: 'completed', created_at: '2026-05-01T00:30:00.000Z' })
     const r = await call(listRoute.GET, { path: '/interactions', key: await w.key({ scopes: ['interactions:read'] }) })
-    expect(r.json.data.map((x: { id: string }) => x.id)).not.toContain('done-1')
+    expect(r.json.data.map((x: { id: string }) => x.id)).not.toContain(DONE_INT)
     const closed = await call(listRoute.GET, { path: '/interactions', key: await w.key({ scopes: ['interactions:read'] }), query: { status: 'completed' } })
-    expect(closed.json.data.map((x: { id: string }) => x.id)).toEqual(['done-1'])
+    expect(closed.json.data.map((x: { id: string }) => x.id)).toEqual([DONE_INT])
   })
 
   it('status inválido → 400 invalid_status', async () => {
@@ -47,16 +51,16 @@ describe('GET /v1/interactions', () => {
 
   it('cada agente ve solo sus interacciones, aun dentro de la misma org', async () => {
     const w = ctx.w
-    w.db.tables.agent_interactions.push({ id: 'hugo-1', agent_id: OTHER_AGENT, org_id: ORG_A, status: 'deferred', payload: { text: 'de Hugo' }, created_at: '2026-05-01T00:30:00.000Z' })
+    w.db.tables.agent_interactions.push({ id: HUGO_INT, agent_id: OTHER_AGENT, org_id: ORG_A, status: 'deferred', payload: { text: 'de Hugo' }, created_at: '2026-05-01T00:30:00.000Z' })
     const alicia = await call(listRoute.GET, { path: '/interactions', key: await w.key({ scopes: ['interactions:read'] }) })
     const hugo = await call(listRoute.GET, { path: '/interactions', key: await w.key({ agent: OTHER_AGENT, scopes: ['interactions:read'] }) })
-    expect(alicia.json.data.map((x: { id: string }) => x.id)).not.toContain('hugo-1')
-    expect(hugo.json.data.map((x: { id: string }) => x.id)).toEqual(['hugo-1'])
+    expect(alicia.json.data.map((x: { id: string }) => x.id)).not.toContain(HUGO_INT)
+    expect(hugo.json.data.map((x: { id: string }) => x.id)).toEqual([HUGO_INT])
   })
 
   it('mismo agent_id con credencial en otra org NO ve las interacciones de A, ni las que no tienen org', async () => {
     const w = ctx.w
-    w.db.tables.agent_interactions.push({ id: 'sin-org', agent_id: AGENT, org_id: null, status: 'deferred', created_at: '2026-05-01T00:30:00.000Z' })
+    w.db.tables.agent_interactions.push({ id: NOORG_INT, agent_id: AGENT, org_id: null, status: 'deferred', created_at: '2026-05-01T00:30:00.000Z' })
     const r = await call(listRoute.GET, { path: '/interactions', key: await w.key({ org: ORG_B, scopes: ['interactions:read'] }) })
     expect(r.json.data.map((x: { id: string }) => x.id)).toEqual([ids.intB1])
   })
@@ -145,10 +149,10 @@ describe('PATCH /v1/interactions/:id', () => {
 
   it('la interacción de otro agente de la misma org → 404', async () => {
     const w = ctx.w
-    w.db.tables.agent_interactions.push({ id: 'hugo-1', agent_id: OTHER_AGENT, org_id: ORG_A, status: 'deferred', created_at: '2026-05-01T00:30:00.000Z' })
-    const r = await patch(await w.key({ scopes: ['interactions:write'] }), 'hugo-1', { status: 'completed' })
+    w.db.tables.agent_interactions.push({ id: HUGO_INT, agent_id: OTHER_AGENT, org_id: ORG_A, status: 'deferred', created_at: '2026-05-01T00:30:00.000Z' })
+    const r = await patch(await w.key({ scopes: ['interactions:write'] }), HUGO_INT, { status: 'completed' })
     expect(r.status).toBe(404)
-    expect(row('hugo-1').status).toBe('deferred')
+    expect(row(HUGO_INT).status).toBe('deferred')
   })
 
   it('no reabre ni sobrescribe una ya cerrada: el segundo PATCH → 404 y conserva la primera respuesta', async () => {
@@ -159,8 +163,22 @@ describe('PATCH /v1/interactions/:id', () => {
     expect(row(ids.intA1)).toMatchObject({ status: 'completed', response: { n: 1 }, error: null })
   })
 
-  it('id inexistente → 404', async () => {
+  it('id inexistente (uuid válido) → 404', async () => {
     const key = await ctx.w.key({ scopes: ['interactions:write'] })
-    expect((await patch(key, 'no-existe', { status: 'completed' })).status).toBe(404)
+    const r = await patch(key, MISSING_INT, { status: 'completed' })
+    expect(r.status).toBe(404)
+    expect(r.json.error.code).toBe('not_found')
   })
+
+  // BUG: id malformado → 22P02 de Postgres (PK uuid) → 500 query_error en vez de 404/400.
+  // Fuente: src/app/api/v1/interactions/[id]/route.ts:38-48.
+  knownBug(
+    'PATCH con un id que no es uuid responde 500 query_error',
+    async () => patch(await ctx.w.key({ scopes: ['interactions:write'] }), 'no-es-uuid', { status: 'completed' }),
+    (r) => {
+      expect(r.status).toBe(500)
+      expect(r.json.error.code).toBe('query_error')
+    },
+    (r) => expect([400, 404]).toContain(r.status)
+  )
 })

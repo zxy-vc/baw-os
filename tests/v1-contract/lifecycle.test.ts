@@ -8,7 +8,7 @@ vi.mock('@/lib/supabase', async () => (await import('./harness')).supabaseMock)
 
 import * as route from '@/app/api/v1/lifecycle/route'
 import * as grantRoute from '@/app/api/v1/approvals/[id]/grant/route'
-import { call, ids, ORG_A, ORG_B, AGENT } from './harness'
+import { call, ids, ORG_A, ORG_B, AGENT, resolverKey } from './harness'
 import { useWorld, describeAuth, knownBug } from './contract'
 
 const ctx = useWorld()
@@ -123,7 +123,7 @@ describe('POST /v1/lifecycle', () => {
     it('conceder archiva la unidad (archived_at) y audita; nunca borra', async () => {
       const w = ctx.w
       const key = await w.key({ scopes: ['lifecycle:archive'] })
-      const resolver = await w.key({ scopes: ['approvals:resolve'] })
+      const resolver = await resolverKey(w)
       const pending = await post(key, { entity: 'unit', id: ids.unitA1 })
       const units = w.db.count('units')
 
@@ -142,7 +142,7 @@ describe('POST /v1/lifecycle', () => {
     it('una unidad de OTRA org: se encola, pero conceder NO la archiva (dispatch_failed) y sigue pendiente', async () => {
       const w = ctx.w
       const key = await w.key({ scopes: ['lifecycle:archive'] })
-      const resolver = await w.key({ scopes: ['approvals:resolve'] })
+      const resolver = await resolverKey(w)
       const pending = await post(key, { entity: 'unit', id: ids.unitB1 })
       expect(pending.status).toBe(202)
 
@@ -158,7 +158,7 @@ describe('POST /v1/lifecycle', () => {
     it('la credencial de la org B no puede conceder la aprobación de A: 404 y no archiva', async () => {
       const w = ctx.w
       const key = await w.key({ scopes: ['lifecycle:archive'] })
-      const resolverB = await w.key({ org: ORG_B, scopes: ['approvals:resolve'] })
+      const resolverB = await resolverKey(w, ORG_B)
       const pending = await post(key, { entity: 'unit', id: ids.unitA1 })
       const g = await grant(resolverB, pending.json.data.approval_id)
       expect(g.status).toBe(404)
@@ -168,7 +168,7 @@ describe('POST /v1/lifecycle', () => {
     it('archivar un contrato y un inquilino de la org A funciona; un edificio inexistente falla sin efectos', async () => {
       const w = ctx.w
       const key = await w.key({ scopes: ['lifecycle:archive'] })
-      const resolver = await w.key({ scopes: ['approvals:resolve'] })
+      const resolver = await resolverKey(w)
       const c = await post(key, { entity: 'contract', id: ids.contractA2 })
       const o = await post(key, { entity: 'occupant', id: ids.occA2 })
       const b = await post(key, { entity: 'building', id: ids.unitA1 })
@@ -188,7 +188,7 @@ describe('POST /v1/lifecycle', () => {
       w.db.tables.buildings.push({ id: BLD, org_id: ORG_A, archived_at: null })
       w.db.rows('units', { id: ids.unitA1 })[0].building_id = BLD
       const key = await w.key({ scopes: ['lifecycle:archive'] })
-      const resolver = await w.key({ scopes: ['approvals:resolve'] })
+      const resolver = await resolverKey(w)
       const p = await post(key, { entity: 'building', id: BLD })
       expect((await grant(resolver, p.json.data.approval_id)).status).toBe(200)
       expect(w.db.rows('buildings', { id: BLD })[0].archived_at).toBeTruthy()
@@ -208,7 +208,7 @@ describe('POST /v1/lifecycle', () => {
         w.db.tables.buildings.push({ id: BLD, org_id: ORG_A, archived_at: null })
         w.db.rows('units', { id: ids.unitB1 })[0].building_id = BLD
         const key = await w.key({ scopes: ['lifecycle:archive'] })
-        const resolver = await w.key({ scopes: ['approvals:resolve'] })
+        const resolver = await resolverKey(w)
         const p = await post(key, { entity: 'building', id: BLD })
         const g = await grant(resolver, p.json.data.approval_id)
         return { g, unitB1: archivedAt(ids.unitB1) }

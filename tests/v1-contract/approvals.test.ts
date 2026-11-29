@@ -65,6 +65,54 @@ describe('GET /v1/approvals', () => {
   })
 })
 
+describe('bodies y ids mal formados en grant/deny', () => {
+  // BUG: grant/deny aceptan cualquier JSON como "body vacío": un array (o un string) pasa
+  // el parse y la aprobación se resuelve/ejecuta igual. El body debe ser un objeto.
+  // Fuente: src/app/api/v1/approvals/[id]/grant/route.ts:26-32 y deny/route.ts:19-25.
+  knownBug(
+    'grant con body array ejecuta la acción como si el body fuera válido',
+    async () => {
+      const w = ctx.w
+      const key = await w.key({ scopes: ['approvals:resolve'] })
+      const n = w.db.count('incidents')
+      const r = await grant(key, ids.apprA1, undefined, { rawBody: '[]' })
+      return { status: r.status, executed: w.db.count('incidents') - n }
+    },
+    (x) => expect(x).toEqual({ status: 200, executed: 1 }),
+    (x) => expect(x).toEqual({ status: 400, executed: 0 })
+  )
+
+  knownBug(
+    'deny con body array resuelve la aprobación como si el body fuera válido',
+    async () => {
+      const key = await ctx.w.key({ scopes: ['approvals:resolve'] })
+      const r = await deny(key, ids.apprA1, undefined, { rawBody: '[]' })
+      return { status: r.status, approval: appr(ids.apprA1).status }
+    },
+    (x) => expect(x).toEqual({ status: 200, approval: 'denied' }),
+    (x) => expect(x).toEqual({ status: 400, approval: 'pending' })
+  )
+
+  // BUG: el id de la ruta se pasa tal cual a `.eq('id', …)` sobre una PK uuid: un id malformado
+  // revienta en Postgres (22P02) y la API responde 500 query_error en vez de 404/400.
+  // Fuente: approvals/[id]/route.ts:30, grant/route.ts:38, deny/route.ts:35.
+  for (const [name, call_] of [
+    ['GET /v1/approvals/:id', (k: string) => call(itemRoute.GET, { path: '/approvals/no-es-uuid', key: k })],
+    ['POST /v1/approvals/:id/grant', (k: string) => grant(k, 'no-es-uuid')],
+    ['POST /v1/approvals/:id/deny', (k: string) => deny(k, 'no-es-uuid')],
+  ] as [string, (k: string) => Promise<{ status: number; json: { error?: { code: string } } }>][]) {
+    knownBug(
+      `${name} con un id que no es uuid responde 500 query_error`,
+      async () => call_(await ctx.w.key({ scopes: ['approvals:read', 'approvals:resolve'] })),
+      (r) => {
+        expect(r.status).toBe(500)
+        expect(r.json.error?.code).toBe('query_error')
+      },
+      (r) => expect([400, 404]).toContain(r.status)
+    )
+  }
+})
+
 describe('GET /v1/approvals/:id', () => {
   describeAuth(ctx, {
     route: itemRoute.GET, method: 'GET', path: `/approvals/${ids.apprA1}`, scope: 'approvals:read', wrongScope: 'approvals:resolve',
@@ -204,12 +252,12 @@ describe('POST /v1/approvals/:id/grant', () => {
     const key = await w.key({ scopes: ['approvals:resolve'] })
     for (const [i, action] of Array.from(['payment.charge', 'payment.refund', 'cfdi.emit', 'contract.sign', 'contract.terminate'].entries())) {
       w.db.tables.agent_approvals.push({
-        id: `irrev-${i}`, org_id: ORG_A, agent_id: AGENT, action_type: action, payload: {}, status: 'pending',
+        id: `00000000-0000-4000-8000-00000000031${i}`, org_id: ORG_A, agent_id: AGENT, action_type: action, payload: {}, status: 'pending',
         requested_at: '2026-05-02T00:00:00.000Z', expires_at: '2099-01-01T00:00:00.000Z',
       })
-      const r = await grant(key, `irrev-${i}`)
+      const r = await grant(key, `00000000-0000-4000-8000-00000000031${i}`)
       expect(r.status, action).toBe(500)
-      expect(appr(`irrev-${i}`).status).toBe('pending')
+      expect(appr(`00000000-0000-4000-8000-00000000031${i}`).status).toBe('pending')
     }
     expect(w.db.writesTo().map((x) => x.table)).not.toContain('payments')
   })
@@ -238,7 +286,7 @@ describe('POST /v1/approvals/:id/grant', () => {
       const key = await w.key({ scopes: ['approvals:resolve'] })
       const n = w.db.count('incidents')
       const r = await grant(key, ids.apprA1, undefined, { rawBody: 'null' }).catch(() => ({ status: 0 }))
-      return { status: r.status, executed: w.db.count('incidents') - n, approval: appr(ids.apprA1).status }
+      return { status: r.status, executed: w.db.count('incidents') - n, approval: w.db.rows('agent_approvals', { id: ids.apprA1 })[0].status }
     },
     (x) => expect(x).toEqual({ status: 0, executed: 1, approval: 'pending' }), // status 0 = la ruta lanzó
     (x) => expect(x).toEqual({ status: 400, executed: 0, approval: 'pending' })
@@ -278,10 +326,16 @@ describe('POST /v1/approvals/:id/grant', () => {
       const key = await w.key({ scopes: ['approvals:resolve'] })
       const n = w.db.count('incidents')
       const [a, b] = await Promise.all([grant(key, ids.apprA1), grant(key, ids.apprA1)])
-      return { statuses: [a.status, b.status].sort(), executed: w.db.count('incidents') - n }
+      return { statuses: [a.status, b.status].sort(), executed: w.db.count('incidents') - n, approval: w.db.rows('agent_approvals', { id: ids.apprA1 })[0].status }
     },
-    (x) => expect(x).toEqual({ statuses: [200, 200], executed: 2 }),
-    (x) => expect(x).toEqual({ statuses: [200, 409], executed: 1 })
+    (x) => expect(x).toEqual({ statuses: [200, 200], executed: 2, approval: 'granted' }),
+    // correcto: una gana (200) y ejecuta; la otra no ejecuta (409 invalid_state / conflicto)
+    (x) => {
+      expect(x.executed).toBe(1)
+      expect(x.approval).toBe('granted')
+      expect(x.statuses.filter((st) => st === 200)).toHaveLength(1)
+      expect(x.statuses.filter((st) => st !== 200).every((st) => st === 409)).toBe(true)
+    }
   )
 
   // BUG: mismo check-then-act entre grant y deny: ambos leen pending; la acción se ejecuta y
@@ -294,10 +348,17 @@ describe('POST /v1/approvals/:id/grant', () => {
       const key = await w.key({ scopes: ['approvals:resolve'] })
       const n = w.db.count('incidents')
       const [g, d] = await Promise.all([grant(key, ids.apprA1), deny(key, ids.apprA1)])
-      return { statuses: [g.status, d.status].sort(), executed: w.db.count('incidents') - n }
+      return { grant: g.status, deny: d.status, executed: w.db.count('incidents') - n, approval: w.db.rows('agent_approvals', { id: ids.apprA1 })[0].status }
     },
-    (x) => expect(x).toEqual({ statuses: [200, 200], executed: 1 }),
-    (x) => expect(x.statuses).toEqual([200, 409])
+    (x) => expect(x).toEqual({ grant: 200, deny: 200, executed: 1, approval: 'granted' }),
+    // correcto: gana exactamente una resolución y el estado persistido + la ejecución son coherentes
+    (x) => {
+      const grantWon = x.grant === 200
+      const denyWon = x.deny === 200
+      expect(grantWon !== denyWon).toBe(true)
+      if (grantWon) expect({ executed: x.executed, approval: x.approval, deny: x.deny }).toEqual({ executed: 1, approval: 'granted', deny: 409 })
+      else expect({ executed: x.executed, approval: x.approval, grant: x.grant }).toEqual({ executed: 0, approval: 'denied', grant: 409 })
+    }
   )
 })
 

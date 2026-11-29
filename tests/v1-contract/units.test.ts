@@ -6,7 +6,7 @@ vi.mock('@/lib/supabase', async () => (await import('./harness')).supabaseMock)
 
 import * as route from '@/app/api/v1/units/route'
 import * as grantRoute from '@/app/api/v1/approvals/[id]/grant/route'
-import { call, ids, newWorld, DEFAULT_DB_OPTIONS, ORG_A, ORG_B } from './harness'
+import { call, ids, newWorld, DEFAULT_DB_OPTIONS, ORG_A, ORG_B, resolverKey } from './harness'
 import { useWorld, describeRead, describeWrite, knownBug } from './contract'
 
 const ctx = useWorld()
@@ -35,6 +35,9 @@ describe('GET /v1/units', () => {
 })
 
 describe('POST /v1/units', () => {
+  // NOTA: los casos genéricos de describeWrite usan el doble permisivo (sin building_id). Cuando se
+  // corrija el bug de building_id (más abajo) y pase a ser obligatorio, `body/altBody/bodyB/altBodyB`
+  // deben incluir un building_id de la org correspondiente (BLD_A / BLD_B).
   describeWrite(ctx, {
     route: route.POST,
     path: '/units',
@@ -134,7 +137,7 @@ describe('POST /v1/units', () => {
     async () => {
       const w = await realSchemaWorld()
       const key = await w.key({ scopes: ['units:write'] })
-      const resolver = await w.key({ scopes: ['approvals:resolve'] })
+      const resolver = await resolverKey(w)
       const p = await call(route.POST, { method: 'POST', path: '/units', key, body: { number: 'NEW-9', building_id: BLD_A } })
       const g = await call(grantRoute.POST, { method: 'POST', path: `/approvals/${p.json.data.approval_id}/grant`, key: resolver })
       return { p, g, w }
@@ -150,6 +153,23 @@ describe('POST /v1/units', () => {
       expect(w.db.rows('units', { number: 'NEW-9' })[0]).toMatchObject({ org_id: ORG_A, building_id: BLD_A })
     }
   )
+
+  // Guarda para la corrección de arriba: si el dispatcher copia building_id del payload SIN
+  // verificar la org (la FK real solo comprueba que el edificio exista), conceder una aprobación
+  // con el edificio de B crearía una unidad de A colgando de un edificio de B. Hoy no se crea
+  // nada (por el NOT NULL); tras la corrección debe seguir sin crearse.
+  it('conceder una aprobación unit.create con un building_id de OTRA org NO crea la unidad', async () => {
+    const w = await realSchemaWorld()
+    const resolver = await resolverKey(w)
+    w.db.tables.agent_approvals.push({
+      id: '00000000-0000-4000-8000-000000000501', org_id: ORG_A, agent_id: 'alicia-ops', action_type: 'unit.create',
+      payload: { number: 'NEW-9', building_id: BLD_B }, status: 'pending',
+      requested_at: '2026-05-02T00:00:00.000Z', expires_at: '2099-01-01T00:00:00.000Z',
+    })
+    const g = await call(grantRoute.POST, { method: 'POST', path: '/approvals/00000000-0000-4000-8000-000000000501/grant', key: resolver })
+    expect(g.status).toBe(500)
+    expect(w.db.rows('units', { number: 'NEW-9' })).toHaveLength(0)
+  })
 
   it('la aprobación encolada por la credencial A queda en la org A (no en B)', async () => {
     const w = ctx.w

@@ -9,7 +9,7 @@ import { describe, it, expect, beforeEach } from 'vitest'
 import * as grantRoute from '@/app/api/v1/approvals/[id]/grant/route'
 import * as denyRoute from '@/app/api/v1/approvals/[id]/deny/route'
 import {
-  newWorld, call, ORG_A, ORG_B, AGENT, OTHER_AGENT,
+  newWorld, call, resolverKey, ORG_A, ORG_B, AGENT, OTHER_AGENT,
   type World, type RouteFn, type Policy, type Row,
 } from './harness'
 
@@ -141,11 +141,7 @@ export function describeAuth(ctx: Ctx, cfg: AuthCfg) {
       expect(cfg.okStatus ?? [200, 202]).toContain(r.status)
     })
 
-    it("el scope comodín '*' autentica (resultado exitoso, no 401/403/500)", async () => {
-      const key = await ctx.w.key({ scopes: ['*'] })
-      const r = await req(key)
-      expect(cfg.okStatus ?? [200, 202]).toContain(r.status)
-    })
+    // (Sin caso para el scope comodín '*': PR #187 (#175) lo prohíbe en credenciales de agente.)
   })
 }
 
@@ -566,6 +562,27 @@ export function describeWrite(ctx: Ctx, cfg: WriteCfg) {
       expect(w.db.rows('idempotency_keys').map((r) => r.org_id).sort()).toEqual([ORG_A, ORG_B])
     })
 
+    it('REQUIRE_APPROVAL: la caché del 202 también es por org (mismo agente, body y llave en A y B → cada una su approval_id)', async () => {
+      const w = ctx.w
+      const keyA = await w.key({ scopes: [cfg.scope] })
+      const keyB = await w.key({ org: ORG_B, scopes: [cfg.scope] })
+      const bodyA = cfg.body()
+      const bodyB = (cfg.bodyB ?? cfg.body)()
+      const a1 = await post(keyA, bodyA, { idempotencyKey: 'pend-compartida' })
+      const b1 = await post(keyB, bodyB, { idempotencyKey: 'pend-compartida' })
+      const a2 = await post(keyA, bodyA, { idempotencyKey: 'pend-compartida' })
+      const b2 = await post(keyB, bodyB, { idempotencyKey: 'pend-compartida' })
+
+      expect([a1.status, b1.status]).toEqual([202, 202])
+      expect(b1.json.data.approval_id).not.toBe(a1.json.data.approval_id)
+      expect(a2).toEqual(a1) // cada org recupera la suya
+      expect(b2).toEqual(b1)
+      expect(w.db.rows('agent_approvals', { id: a1.json.data.approval_id })[0].org_id).toBe(ORG_A)
+      expect(w.db.rows('agent_approvals', { id: b1.json.data.approval_id })[0].org_id).toBe(ORG_B)
+      expect(w.db.rows('idempotency_keys').map((r) => r.org_id).sort()).toEqual([ORG_A, ORG_B])
+      expect(w.db.rows('idempotency_keys').map((r) => r.response_status)).toEqual([202, 202])
+    })
+
     it('la caché de idempotencia es por agente dentro de la misma org', async () => {
       const w = ctx.w
       const keyAlicia = await w.key({ scopes: [cfg.scope] })
@@ -594,7 +611,7 @@ export function describeWrite(ctx: Ctx, cfg: WriteCfg) {
     it('conceder la aprobación ejecuta la acción UNA vez, en la org A, con audit', async () => {
       const w = ctx.w
       const key = await w.key({ scopes: [cfg.scope] })
-      const resolver = await w.key({ scopes: ['approvals:resolve'] })
+      const resolver = await resolverKey(w)
       const body = cfg.body()
       const pending = await post(key, body)
       expect(pending.status).toBe(202)
@@ -639,7 +656,7 @@ export function describeWrite(ctx: Ctx, cfg: WriteCfg) {
     it('denegar la aprobación NO ejecuta nada y la deja en denied', async () => {
       const w = ctx.w
       const key = await w.key({ scopes: [cfg.scope] })
-      const resolver = await w.key({ scopes: ['approvals:resolve'] })
+      const resolver = await resolverKey(w)
       const pending = await post(key, cfg.body())
       const approvalId = pending.json.data.approval_id
       const before = { entity: n(et), runs: n('agent_runs'), actions: n('agent_actions') }
@@ -665,7 +682,7 @@ export function describeWrite(ctx: Ctx, cfg: WriteCfg) {
     it('la credencial de otra org no puede conceder ni denegar la aprobación (404) y no se ejecuta nada', async () => {
       const w = ctx.w
       const key = await w.key({ scopes: [cfg.scope] })
-      const resolverB = await w.key({ org: ORG_B, scopes: ['approvals:resolve'] })
+      const resolverB = await resolverKey(w, ORG_B)
       const pending = await post(key, cfg.body())
       const approvalId = pending.json.data.approval_id
       const before = { entity: n(et), runs: n('agent_runs') }
@@ -764,7 +781,7 @@ export function describeForeignRefs(
       it(`${c.name}: encolada como aprobación, conceder NO la ejecuta (dispatch_failed) y sigue pendiente`, async () => {
         const w = ctx.w
         const key = await w.key({ scopes: [cfg.scope] })
-        const resolver = await w.key({ scopes: ['approvals:resolve'] })
+        const resolver = await resolverKey(w)
         const pending = await call(cfg.route, { method: 'POST', path: cfg.path, key, body: c.foreign() })
         expect(pending.status).toBe(202) // el encolado no valida refs; el dispatcher sí
         const approvalId = pending.json.data.approval_id

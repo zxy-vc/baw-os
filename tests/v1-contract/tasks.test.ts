@@ -4,7 +4,7 @@ import { describe, it, expect, vi } from 'vitest'
 vi.mock('@/lib/supabase', async () => (await import('./harness')).supabaseMock)
 
 import * as route from '@/app/api/v1/tasks/route'
-import { call, ids, ORG_A } from './harness'
+import { call, ids, ORG_A, resolverKey } from './harness'
 import * as grantRoute from '@/app/api/v1/approvals/[id]/grant/route'
 import { useWorld, describeRead, describeWrite, describeForeignRefs, knownBug } from './contract'
 
@@ -132,7 +132,7 @@ describe('POST /v1/tasks', () => {
       const direct = await call(route.POST, { method: 'POST', path: '/tasks', key: await w.key({ scopes: ['tasks:write'] }), body: { title: 'directa' } })
       const hugo = await w.key({ agent: 'hugo-cos', scopes: ['tasks:write'] })
       const p = await call(route.POST, { method: 'POST', path: '/tasks', key: hugo, body: { title: 'aprobada' } })
-      const g = await call(grantRoute.POST, { method: 'POST', path: `/approvals/${p.json.data.approval_id}/grant`, key: await w.key({ scopes: ['approvals:resolve'] }) })
+      const g = await call(grantRoute.POST, { method: 'POST', path: `/approvals/${p.json.data.approval_id}/grant`, key: await resolverKey(w) })
       return {
         direct: w.db.rows('tasks', { id: direct.json.data.id })[0],
         approved: w.db.rows('tasks', { id: g.json.data.result.id })[0],

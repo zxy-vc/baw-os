@@ -34,6 +34,11 @@ export interface FakeDbOptions {
   notNull?: Record<string, string[]>
   /** Valores permitidos por columna (ENUM / CHECK IN): un insert/update fuera de la lista → 23514. */
   enums?: Record<string, Record<string, string[]>>
+  /**
+   * Columnas de tipo UUID por tabla: un eq/in con un valor que no es UUID devuelve 22P02
+   * ("invalid input syntax for type uuid"), como Postgres.
+   */
+  uuidCols?: Record<string, string[]>
   /** Hace fallar cualquier lectura (select) a estas tablas, como un error de PostgREST. */
   failReads?: Set<string>
   /** Defaults por tabla (además de id / created_at). */
@@ -78,13 +83,16 @@ const CONSTRAINT_START = /^(primary|unique|check|constraint|foreign|exclude|like
 export function loadSchema(): Map<string, Set<string>> {
   if (schemaCache) return schemaCache
   const dir = path.resolve(__dirname, '../../supabase/migrations')
-  const files = fs.readdirSync(dir).filter((f) => f.endsWith('.sql')).sort()
+  // supabase/ci/bootstrap.sql reconstruye las tablas base (units, contracts, occupants, payments…)
+  // que nacieron fuera de las migraciones; las migraciones posteriores la alteran.
+  const bootstrap = path.resolve(__dirname, '../../supabase/ci/bootstrap.sql')
+  const files = [bootstrap, ...fs.readdirSync(dir).filter((f) => f.endsWith('.sql')).sort().map((f) => path.join(dir, f))]
   const schema = new Map<string, Set<string>>()
   const ident = '"?([a-z_][a-z0-9_]*)"?'
 
   for (const file of files) {
     const sql = fs
-      .readFileSync(path.join(dir, file), 'utf8')
+      .readFileSync(file, 'utf8')
       .replace(/--[^\n]*/g, '')
       .replace(/\/\*[\s\S]*?\*\//g, '')
 
@@ -230,6 +238,7 @@ export function makeFakeDb(tables: Tables, opts: FakeDbOptions = {}): FakeDb {
       wantCount: false,
       filters: [] as Filter[],
       filterCols: [] as string[],
+      eqs: [] as { col: string; val: unknown }[],
       orders: [] as { col: string; asc: boolean }[],
       limit: null as number | null,
       range: null as [number, number] | null,
@@ -253,6 +262,15 @@ export function makeFakeDb(tables: Tables, opts: FakeDbOptions = {}): FakeDb {
         const payloadRows = st.payload ? (Array.isArray(st.payload) ? st.payload : [st.payload]) : []
         for (const p of payloadRows) used.push(...Object.keys(p))
         for (const c of used) if (!known.has(c.toLowerCase())) return colError(table, c)
+      }
+      const uuidCols = opts.uuidCols?.[table]
+      if (uuidCols) {
+        const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+        for (const { col, val } of st.eqs) {
+          if (uuidCols.includes(col) && !(typeof val === 'string' && UUID.test(val))) {
+            return { data: null, error: { code: '22P02', message: `invalid input syntax for type uuid: "${String(val)}"` } }
+          }
+        }
       }
       if (st.cols && /[()]/.test(st.cols)) {
         return { data: null, error: { message: `fake db: embed no soportado en ${table}: ${st.cols}` } }
@@ -382,7 +400,10 @@ export function makeFakeDb(tables: Tables, opts: FakeDbOptions = {}): FakeDb {
         if (o?.count) st.wantCount = true
         return b
       },
-      eq: (c: string, v: unknown) => addFilter(c, (r) => r[c] === v),
+      eq: (c: string, v: unknown) => {
+        st.eqs.push({ col: c, val: v })
+        return addFilter(c, (r) => r[c] === v)
+      },
       neq: (c: string, v: unknown) => addFilter(c, (r) => r[c] !== v),
       or: (expr: string) => {
         const cols: string[] = []
