@@ -10,12 +10,16 @@ import { useToast } from '@/components/Toast'
 import { ActorAvatar } from '@/components/ui/status'
 import { noResponseMessage } from '@/lib/agents/chat-status'
 
+// Mismo texto que MCP_ONLY_MESSAGE (chat-agents.ts, módulo de servidor): el
+// servidor lo manda en chat_unavailable_reason; este es el respaldo.
+const MCP_ONLY_FALLBACK = 'Solo opera desde su propia app (MCP). Háblale ahí.'
+
 const STALE_MS = 45000 // si el agente no responde en 45s, lo marcamos como sin respuesta
 // No hay indicador de "conectado": que exista credencial no dice si el conector
 // está encendido. Solo reportamos lo observable: esperando / respondió / no respondió.
 
-interface AgentLite { id: string; display_name: string; full_name: string; role_label?: string | null; domain?: string | null }
-interface Conversation { id: string; agent_id: string; agent_name?: string; agent_short_name?: string; agent_role?: string | null; title: string | null; last_message_at: string }
+interface AgentLite { id: string; display_name: string; full_name: string; role_label?: string | null; domain?: string | null; chateable?: boolean; chat_unavailable_reason?: string | null }
+interface Conversation { id: string; agent_id: string; agent_name?: string; agent_short_name?: string; agent_role?: string | null; agent_chateable?: boolean; title: string | null; last_message_at: string }
 interface Message { id: string; user_text: string; agent_text: string | null; status: string; error?: string | null; created_at: string }
 
 function palette(dark: boolean) {
@@ -117,9 +121,10 @@ export default function ChatPanel({ dark = false, onClose }: { dark?: boolean; o
     if (!text || !selectedId || sending) return
     setSending(true)
     setInput('')
+    const tmpId = `tmp-${Date.now()}`
     setMessages((prev) => [
       ...prev,
-      { id: `tmp-${Date.now()}`, user_text: text, agent_text: null, status: 'deferred', created_at: new Date().toISOString() },
+      { id: tmpId, user_text: text, agent_text: null, status: 'deferred', created_at: new Date().toISOString() },
     ])
     try {
       const res = await fetch(`/api/chat/conversations/${selectedId}/messages`, {
@@ -128,9 +133,13 @@ export default function ChatPanel({ dark = false, onClose }: { dark?: boolean; o
         body: JSON.stringify({ text }),
       })
       const json = await res.json()
-      if (!json.success) toast.error(json.error || 'No se pudo enviar')
-      else loadThread(selectedId)
+      if (!json.success) {
+        // El servidor lo rechazó (p.ej. agente solo-MCP): no dejamos un mensaje fantasma "esperando".
+        setMessages((prev) => prev.filter((m) => m.id !== tmpId))
+        toast.error(json.error || 'No se pudo enviar')
+      } else loadThread(selectedId)
     } catch {
+      setMessages((prev) => prev.filter((m) => m.id !== tmpId))
       toast.error('Error de red')
     } finally {
       setSending(false)
@@ -138,6 +147,7 @@ export default function ChatPanel({ dark = false, onClose }: { dark?: boolean; o
   }
 
   const selectedConv = conversations.find((cv) => cv.id === selectedId)
+  const selectedUnavailable = !!selectedConv && selectedConv.agent_chateable === false
   const noAgents = !loadingList && agents.length === 0
   const agentShort = selectedConv?.agent_short_name || selectedConv?.agent_name || 'El agente'
 
@@ -178,15 +188,30 @@ export default function ChatPanel({ dark = false, onClose }: { dark?: boolean; o
           {picking && (
             <div className="p-2 space-y-1" style={{ borderBottom: `1px solid ${c.border}` }}>
               <p className="text-[11px] px-1 mb-1" style={{ color: c.muted }}>Chatear con:</p>
-              {agents.map((a) => (
-                <button key={a.id} onClick={() => startConversation(a.id)} className="w-full flex items-center gap-2 px-2 py-1.5 rounded text-left" style={{ backgroundColor: c.elevated }}>
-                  <ActorAvatar type="agent" name={a.full_name || a.display_name} size={24} />
-                  <span className="min-w-0">
-                    <span className="block text-[13px] truncate">{a.full_name || a.display_name}</span>
-                    {(a.role_label || a.domain) && <span className="block text-[11px] truncate" style={{ color: c.muted }}>{a.role_label || a.domain}</span>}
-                  </span>
-                </button>
-              ))}
+              {agents.map((a) => {
+                const unavailable = a.chateable === false
+                return (
+                  <button
+                    key={a.id}
+                    onClick={() => startConversation(a.id)}
+                    disabled={unavailable}
+                    className={`w-full flex items-center gap-2 px-2 py-1.5 rounded text-left ${unavailable ? 'cursor-not-allowed' : ''}`}
+                    style={{ backgroundColor: c.elevated }}
+                  >
+                    <span className="shrink-0" style={{ opacity: unavailable ? 0.5 : 1 }}>
+                      <ActorAvatar type="agent" name={a.full_name || a.display_name} size={24} />
+                    </span>
+                    <span className="min-w-0" style={{ opacity: unavailable ? 0.7 : 1 }}>
+                      <span className="block text-[13px] truncate">{a.full_name || a.display_name}</span>
+                      {unavailable ? (
+                        <span className="block text-[11px] whitespace-normal" style={{ color: c.muted }}>{a.chat_unavailable_reason || MCP_ONLY_FALLBACK}</span>
+                      ) : (
+                        (a.role_label || a.domain) && <span className="block text-[11px] truncate" style={{ color: c.muted }}>{a.role_label || a.domain}</span>
+                      )}
+                    </span>
+                  </button>
+                )
+              })}
             </div>
           )}
           {loadingList ? (
@@ -238,7 +263,11 @@ export default function ChatPanel({ dark = false, onClose }: { dark?: boolean; o
               })
             )}
           </div>
-          {!canSend ? (
+          {selectedUnavailable ? (
+            <p className="shrink-0 p-3 text-[12px]" style={{ borderTop: `1px solid ${c.border}`, color: c.muted }}>
+              {MCP_ONLY_FALLBACK}
+            </p>
+          ) : !canSend ? (
             <p className="shrink-0 p-3 text-[12px]" style={{ borderTop: `1px solid ${c.border}`, color: c.muted }}>
               Solo owners y admins de la organización pueden pedirle cosas a los agentes.
             </p>

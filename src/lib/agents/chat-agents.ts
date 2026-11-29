@@ -1,6 +1,9 @@
 // BaW OS — Chat in-app: quién puede chatear y con qué agentes (BAW-26).
-// Chateable = agente con credencial activa en la org (mismo criterio que antes).
-// Tener credencial NO significa que el conector del agente esté encendido.
+// Se LISTAN los agentes con credencial activa en la org, pero solo es CHATEABLE
+// el que puede recoger mensajes: una credencial activa con `interactions:read`
+// (la que exige GET /v1/interactions). Un agente solo-MCP (p.ej. grok-bot) se
+// lista deshabilitado: nadie recogería sus mensajes (#179).
+// Tener credencial con el scope NO significa que el conector esté encendido.
 
 import type { createServiceClient } from '@/lib/supabase'
 import { ORG_ADMIN_ROLES } from '@/lib/admin-auth'
@@ -20,28 +23,63 @@ export function canCommandAgents(caller: { isPlatformAdmin: boolean; role: strin
 export const COMMAND_FORBIDDEN_MESSAGE =
   'Solo owners y admins de la organización pueden pedirle cosas a los agentes.'
 
+/** Scope que permite al agente recoger los mensajes del chat (GET /v1/interactions). */
+export const CHAT_SCOPE = 'interactions:read'
+
+/** Texto para agentes con credencial pero sin forma de recoger mensajes. */
+export const MCP_ONLY_MESSAGE = 'Solo opera desde su propia app (MCP). Háblale ahí.'
+
 export interface AgentLite {
   id: string
   display_name: string
   full_name: string
   role_label: string | null
   domain: string | null
+  /** true si tiene una credencial activa con `interactions:read` en esta org. */
+  chateable: boolean
+  /** Motivo por el que no se puede chatear (null si es chateable). */
+  chat_unavailable_reason: string | null
+}
+
+interface CredentialRow {
+  agent_id: string
+  scopes: string[] | null
+  expires_at: string | null
+}
+
+/**
+ * ¿Esta credencial permite recoger mensajes? Mismo criterio que
+ * authenticateAgentRequest: scope exacto o comodín '*', y no vencida.
+ */
+function canPollInteractions(cred: CredentialRow, now: number): boolean {
+  if (cred.expires_at && now > new Date(cred.expires_at).getTime()) return false
+  const scopes = cred.scopes || []
+  return scopes.includes(CHAT_SCOPE) || scopes.includes('*')
 }
 
 type DB = ReturnType<typeof createServiceClient>
 
-/** Agentes con credencial activa en la org. */
+/**
+ * Agentes con credencial activa en la org (solo de ESA org), cada uno marcado
+ * como chateable o no según tenga alguna credencial activa con `interactions:read`.
+ */
 export async function connectedAgents(db: DB, orgId: string): Promise<AgentLite[]> {
   const { data: creds } = await db
     .from('agent_credentials')
-    .select('agent_id')
+    .select('agent_id, scopes, expires_at')
     .eq('org_id', orgId)
     .eq('status', 'active')
-  const ids = Array.from(new Set((creds || []).map((c) => c.agent_id as string)))
+  const rows = (creds || []) as CredentialRow[]
+  const ids = Array.from(new Set(rows.map((c) => c.agent_id)))
   if (ids.length === 0) return []
+  const now = Date.now()
+  const chateableIds = new Set(rows.filter((c) => canPollInteractions(c, now)).map((c) => c.agent_id))
   const { data: agents } = await db
     .from('agents')
     .select('id, display_name, full_name, role_label, domain')
     .in('id', ids)
-  return (agents || []) as AgentLite[]
+  return ((agents || []) as Omit<AgentLite, 'chateable' | 'chat_unavailable_reason'>[]).map((a) => {
+    const chateable = chateableIds.has(a.id)
+    return { ...a, chateable, chat_unavailable_reason: chateable ? null : MCP_ONLY_MESSAGE }
+  })
 }

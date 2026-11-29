@@ -4,13 +4,14 @@
 // Crea una interacción channel='app' status='deferred' que el agente recoge por
 // su long-poll (GET /v1/interactions) y responde (PATCH response + completed).
 // Solo owners/admins pueden escribir (canCommandAgents). Si el agente ya no
-// tiene credencial activa en la org, se rechaza con un mensaje claro en vez de
-// dejar la interacción esperando a un conector que no puede recogerla.
+// tiene credencial activa en la org, o es solo-MCP (sin `interactions:read`), se
+// rechaza con un mensaje claro en vez de dejar una interacción `deferred`
+// huérfana esperando a un conector que no puede recogerla (#179).
 
 import { NextRequest, NextResponse } from 'next/server'
 import { createServiceClient } from '@/lib/supabase'
 import { requireMemberCaller } from '@/lib/admin-auth'
-import { COMMAND_FORBIDDEN_MESSAGE, canCommandAgents, connectedAgents } from '@/lib/agents/chat-agents'
+import { COMMAND_FORBIDDEN_MESSAGE, MCP_ONLY_MESSAGE, canCommandAgents, connectedAgents } from '@/lib/agents/chat-agents'
 
 export const dynamic = 'force-dynamic'
 
@@ -49,9 +50,16 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
 
   const agentId = (conv as { agent_id: string }).agent_id
   const agents = await connectedAgents(db, auth.orgId)
-  if (!agents.some((a) => a.id === agentId)) {
+  const agent = agents.find((a) => a.id === agentId)
+  if (!agent) {
     return NextResponse.json(
       { success: false, error: 'Ese agente ya no tiene una credencial activa en esta organización.' },
+      { status: 409 }
+    )
+  }
+  if (!agent.chateable) {
+    return NextResponse.json(
+      { success: false, error: agent.chat_unavailable_reason || MCP_ONLY_MESSAGE },
       { status: 409 }
     )
   }
