@@ -61,6 +61,38 @@ jobs:
             exit 1
           fi
 
+      # BAW-1 · aislamiento RLS con dos orgs sintéticas (tests/rls/README.md).
+      # Corre sobre la base recién reconstruida: datos inventados, roles
+      # authenticated/anon + request.jwt.claims, nunca service_role.
+      - name: BAW-1 · aislamiento RLS (cadena actual)
+        run: bash tests/rls/run.sh "$RUNNER_TEMP/rls/1-cadena-actual"
+
+      # La propuesta de arreglo vive en docs/audits/ (no es migración). Se aplica
+      # solo en esta base efímera para demostrar que cierra sus huecos sin
+      # cambiar ningún resultado positivo.
+      - name: BAW-1 · aislamiento RLS (cadena + propuesta 20261129030000)
+        if: hashFiles('docs/audits/BAW-1-20261129030000_rls_aislamiento_propuesta.sql') != ''
+        run: |
+          bash tests/rls/run.sh --with-proposal \
+            docs/audits/BAW-1-20261129030000_rls_aislamiento_propuesta.sql \
+            "$RUNNER_TEMP/rls/2-con-propuesta"
+
+      - name: BAW-1 · resumen RLS
+        if: always()
+        run: |
+          for f in "$RUNNER_TEMP"/rls/*/rls-summary.md; do
+            [ -f "$f" ] && cat "$f" >> "$GITHUB_STEP_SUMMARY"
+          done
+          exit 0
+
+      - name: BAW-1 · artefacto RLS (actor, org, operación, resultado)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: baw1-rls-aislamiento
+          path: ${{ runner.temp }}/rls/
+          if-no-files-found: ignore
+
       - name: Stop
         if: always()
         run: supabase stop --no-backup
