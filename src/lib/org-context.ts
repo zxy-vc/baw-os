@@ -1,8 +1,9 @@
 // BaW OS — Multi-tenant Org Context Resolver (Sprint 4 / S4-1)
 //
 // Proporciona la fuente única de verdad para "¿de qué PM Company es esta request?".
-// Reemplaza los hardcodes ORG_ID = 'ed4308c7...' (legacy Mateos) y el getOrgId()
-// monoinquilino que retornaba "la primera organización disponible".
+// Reemplazó los hardcodes ORG_ID = 'ed4308c7...' (legacy Mateos) y el shim
+// monoinquilino de api-auth.ts que retornaba "la primera organización
+// disponible" (eliminado en BAW-2, issue #72).
 //
 // Reglas:
 //  - Server Components / Server Actions: usar `resolveOrgId()` con la sesión del usuario.
@@ -172,9 +173,11 @@ export async function resolveOrgIdFromRequest(
 /**
  * Resuelve el org_id para webhooks externos / cron jobs sin sesión.
  *
- * Sprint 5 / fix #22: reemplaza el shim deprecated `getOrgIdAsync()` que
- * silenciosamente devolvía la primera org por created_at — comportamiento
- * que rompe en cuanto hay 2+ tenants.
+ * Sprint 5 / fix #22: reemplazó al shim de api-auth.ts que silenciosamente
+ * devolvía la primera org por created_at — comportamiento que rompe en cuanto
+ * hay 2+ tenants (shim eliminado en BAW-2, issue #72). Para los endpoints
+ * legacy con API key ver `requireIntegrationCaller()` en integration-auth.ts,
+ * que es estricto: no prueba fuentes en orden ni cae a null.
  *
  * Orden de resolución:
  *   1. Header `x-baw-org-id` (UUID) — uso recomendado en integraciones

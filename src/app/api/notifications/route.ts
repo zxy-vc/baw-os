@@ -1,12 +1,18 @@
 // BaW OS — Notifications API
+//
+// BAW-2 (#72): solo integración. API key + org explícita validada por request
+// (antes: `getOrgId()`, la org cacheada en el proceso). La bandeja de la UI lee
+// `webhook_events` con el cliente de Supabase del navegador, no esta ruta.
 import { NextRequest } from 'next/server'
-import { createServiceClient, validateApiKey, unauthorized, apiError, apiOk, getOrgId } from '@/lib/api-auth'
+import { createServiceClient, apiError, apiOk } from '@/lib/api-auth'
+import { requireIntegrationCaller } from '@/lib/integration-auth'
 
 export async function GET(request: NextRequest) {
-  if (!validateApiKey(request)) return unauthorized()
+  const caller = await requireIntegrationCaller(request)
+  if (!caller.ok) return caller.response
+  const { orgId } = caller
 
   const supabase = createServiceClient()
-  const orgId = getOrgId()
   const { searchParams } = new URL(request.url)
   const page = parseInt(searchParams.get('page') || '1', 10)
   const limit = parseInt(searchParams.get('limit') || '20', 10)

@@ -1,6 +1,11 @@
 // BaW OS — WhatsApp Notifications API
+//
+// BAW-2 (#72): solo integración. API key + org explícita validada por request
+// (antes: `getOrgId()`, la org cacheada en el proceso). El ocupante debe ser de
+// esa org y el registro del mensaje se crea y se actualiza dentro de ella.
 import { NextRequest } from 'next/server'
-import { createServiceClient, validateApiKey, unauthorized, apiError, apiOk, getOrgId } from '@/lib/api-auth'
+import { createServiceClient, apiError, apiOk } from '@/lib/api-auth'
+import { requireIntegrationCaller } from '@/lib/integration-auth'
 
 const MESSAGE_TEMPLATES: Record<string, (name: string) => string> = {
   mora: (name) => `Hola ${name}, tu pago del mes está pendiente. Por favor realiza tu transferencia a la brevedad. BaW.`,
@@ -9,11 +14,12 @@ const MESSAGE_TEMPLATES: Record<string, (name: string) => string> = {
 }
 
 export async function POST(request: NextRequest) {
-  if (!validateApiKey(request)) return unauthorized()
+  const caller = await requireIntegrationCaller(request, { withBody: true })
+  if (!caller.ok) return caller.response
+  const { orgId } = caller
+  const body = caller.body as { occupant_id?: string; message_type?: string; custom_message?: string }
 
   const supabase = createServiceClient()
-  const orgId = getOrgId()
-  const body = await request.json()
 
   const { occupant_id, message_type, custom_message } = body
   if (!occupant_id || !message_type) {
@@ -26,9 +32,10 @@ export async function POST(request: NextRequest) {
     .select('name, phone')
     .eq('id', occupant_id)
     .eq('org_id', orgId) // audit 2026-06-12: sin esto, cross-tenant lookup
-    .single()
+    .maybeSingle()
 
-  if (occErr || !occupant) return apiError('Occupant not found', 404)
+  if (occErr) return apiError(`No se pudo leer de la base de datos; no se guardó nada: ${occErr.message}`, 500)
+  if (!occupant) return apiError('Occupant not found', 404)
   if (!occupant.phone) return apiError('Occupant has no phone number')
 
   const message = message_type === 'custom'
@@ -72,6 +79,7 @@ export async function POST(request: NextRequest) {
       .from('whatsapp_notifications')
       .update({ status, sent_at: status === 'sent' ? new Date().toISOString() : null })
       .eq('id', notification.id)
+      .eq('org_id', orgId)
   }
 
   return apiOk({ ...notification, status, message: status === 'sent' ? 'Mensaje enviado' : status === 'failed' ? 'Error al enviar' : 'Mensaje en cola' })

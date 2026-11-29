@@ -1,14 +1,18 @@
 import { NextRequest } from 'next/server'
-import { createServiceClient, validateApiKey, unauthorized, apiOk, apiError, getOrgId } from '@/lib/api-auth'
+import { createServiceClient, apiOk, apiError } from '@/lib/api-auth'
 import { requireMemberCaller } from '@/lib/admin-auth'
+import { requireIntegrationCaller } from '@/lib/integration-auth'
 import { canFinance } from '@/lib/finance-permissions'
 import { isVoidCharge } from '@/lib/billing'
 
+// BAW-2 (#72): el GET es de integración. API key + org explícita validada por
+// request (antes: `getOrgId()`, la org cacheada en el proceso).
 export async function GET(request: NextRequest) {
-  if (!validateApiKey(request)) return unauthorized()
+  const caller = await requireIntegrationCaller(request)
+  if (!caller.ok) return caller.response
+  const { orgId } = caller
 
   const supabase = createServiceClient()
-  const orgId = getOrgId()
   const { searchParams } = new URL(request.url)
 
   const contractId = searchParams.get('contract_id')

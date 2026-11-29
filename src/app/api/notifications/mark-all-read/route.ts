@@ -1,12 +1,17 @@
 // BaW OS — Mark All Notifications as Read
+//
+// BAW-2 (#72): solo integración. API key + org explícita validada por request:
+// marca como leídos SOLO los eventos de esa org.
 import { NextRequest } from 'next/server'
-import { createServiceClient, validateApiKey, unauthorized, apiError, apiOk, getOrgId } from '@/lib/api-auth'
+import { createServiceClient, apiError, apiOk } from '@/lib/api-auth'
+import { requireIntegrationCaller } from '@/lib/integration-auth'
 
 export async function POST(request: NextRequest) {
-  if (!validateApiKey(request)) return unauthorized()
+  const caller = await requireIntegrationCaller(request)
+  if (!caller.ok) return caller.response
+  const { orgId } = caller
 
   const supabase = createServiceClient()
-  const orgId = getOrgId()
 
   const { error } = await supabase
     .from('webhook_events')

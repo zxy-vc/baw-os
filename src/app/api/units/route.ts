@@ -1,12 +1,19 @@
 // BaW OS — Units API (Tier 2 Agent Interface)
+//
+// BAW-2 (#72): solo integración. API key + org explícita validada por request
+// (antes: `getOrgId()`, la org cacheada en el proceso). El POST usa lista blanca
+// de campos y valida que `building_id` sea de la org.
 import { NextRequest } from 'next/server'
-import { createServiceClient, validateApiKey, unauthorized, apiError, apiOk, getOrgId } from '@/lib/api-auth'
+import { createServiceClient, apiError, apiOk } from '@/lib/api-auth'
+import { requireIntegrationCaller, pickAllowedFields, rejectForeignRefs } from '@/lib/integration-auth'
+import { UNIT_FIELDS } from '@/lib/legacy-fields'
 
 export async function GET(request: NextRequest) {
-  if (!validateApiKey(request)) return unauthorized()
+  const caller = await requireIntegrationCaller(request)
+  if (!caller.ok) return caller.response
+  const { orgId } = caller
 
   const supabase = createServiceClient()
-  const orgId = getOrgId()
   const { searchParams } = new URL(request.url)
   const status = searchParams.get('status')
   const type = searchParams.get('type')
@@ -21,15 +28,23 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
-  if (!validateApiKey(request)) return unauthorized()
+  const caller = await requireIntegrationCaller(request, { withBody: true })
+  if (!caller.ok) return caller.response
+  const { orgId } = caller
+
+  const picked = pickAllowedFields(caller.body, UNIT_FIELDS)
+  if (!picked.ok) return picked.response
+  const values = picked.values
 
   const supabase = createServiceClient()
-  const orgId = getOrgId()
-  const body = await request.json()
+  const rejected = await rejectForeignRefs(supabase, orgId, [
+    { table: 'buildings', id: values.building_id as string | undefined, field: 'building_id' },
+  ])
+  if (rejected) return rejected
 
   const { data, error } = await supabase
     .from('units')
-    .insert({ ...body, org_id: orgId })
+    .insert({ ...values, org_id: orgId })
     .select()
     .single()
 

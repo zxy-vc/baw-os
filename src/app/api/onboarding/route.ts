@@ -3,7 +3,7 @@
 // en un único request. Usa service-role para bypass de RLS y se hace best-effort de rollback.
 
 import { NextRequest } from 'next/server'
-import { createServiceClient, apiOk, apiError, setActiveOrgId, unauthorized } from '@/lib/api-auth'
+import { createServiceClient, apiOk, apiError, unauthorized } from '@/lib/api-auth'
 import { createSupabaseServer } from '@/lib/supabase-server'
 
 interface UnitInput {
@@ -41,9 +41,9 @@ export async function POST(request: NextRequest) {
   let createdOrgId: string | null = null
   try {
     // Audit 2026-06-12: este endpoint era público y aceptaba cualquier
-    // user_id en el body — cualquiera podía crear orgs a nombre de otro y
-    // envenenar el cache de org activa. Ahora exige sesión y fuerza que la
-    // org se cree para el usuario autenticado.
+    // user_id en el body — cualquiera podía crear orgs a nombre de otro.
+    // Ahora exige sesión y fuerza que la org se cree para el usuario
+    // autenticado.
     const authClient = createSupabaseServer()
     const {
       data: { user },
@@ -79,7 +79,6 @@ export async function POST(request: NextRequest) {
       const orgRef = Array.isArray(existingMember.organizations)
         ? existingMember.organizations[0]
         : existingMember.organizations
-      setActiveOrgId(existingMember.org_id)
       return apiOk({
         org_id: existingMember.org_id,
         already_onboarded: true,
@@ -111,10 +110,9 @@ export async function POST(request: NextRequest) {
       return apiError(msg, 400)
     }
     createdOrgId = org.id
-    // Sprint 3 / S6: caliente el cache de org_id legacy para que las APIs
-    // existentes (que usan getOrgId() síncrono) operen contra la org recién
-    // creada sin necesidad de un refresh manual.
-    setActiveOrgId(org.id)
+    // BAW-2 (#72): aquí se "calentaba" un cache global de org para las APIs
+    // legacy. Ya no existe: cada request resuelve su org (sesión o integración),
+    // así que crear una org no cambia la org de ningún otro request.
 
     // 2) org_member del usuario actual como pm_owner
     const { error: memberErr } = await supabase.from('org_members').insert({

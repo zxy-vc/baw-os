@@ -1,24 +1,32 @@
 // BaW OS — Ancillary Assets API (Tier 2 Agent Interface)
 // Activos accesorios discretos: espectaculares, bodegas, antenas.
+//
+// BAW-2 (#72): GET y POST son de integración. API key + org explícita validada
+// por request (antes: `getOrgId()`, la org cacheada en el proceso). El edificio
+// se lee dentro de la org (sin embed). El POST usa lista blanca de campos y
+// valida que `building_id` sea de la org.
 import { NextRequest } from 'next/server'
-import { createServiceClient, validateApiKey, unauthorized, apiError, apiOk, getOrgId } from '@/lib/api-auth'
+import { createServiceClient, apiError, apiOk } from '@/lib/api-auth'
 import { requireAdminCaller } from '@/lib/admin-auth'
+import { requireIntegrationCaller, pickAllowedFields, rejectForeignRefs, readError } from '@/lib/integration-auth'
+import { attachInOrg, prepareEmbeds, type OrgEmbed } from '@/lib/org-scoped-embed'
+import { ANCILLARY_ASSET_FIELDS } from '@/lib/legacy-fields'
 import { logEvent } from '@/lib/webhooks'
 
+const BUILDING_EMBED: OrgEmbed[] = [{ as: 'building', fk: 'building_id', table: 'buildings' }]
+
 export async function GET(request: NextRequest) {
-  if (!validateApiKey(request)) return unauthorized()
+  const caller = await requireIntegrationCaller(request)
+  if (!caller.ok) return caller.response
+  const { orgId } = caller
 
   const supabase = createServiceClient()
-  const orgId = getOrgId()
   const { searchParams } = new URL(request.url)
   const buildingId = searchParams.get('building_id')
   const kind = searchParams.get('kind')
   const status = searchParams.get('status')
 
-  let query = supabase
-    .from('ancillary_assets')
-    .select('*, building:buildings(*)')
-    .eq('org_id', orgId)
+  let query = supabase.from('ancillary_assets').select('*').eq('org_id', orgId)
 
   if (buildingId) query = query.eq('building_id', buildingId)
   if (kind) query = query.eq('kind', kind)
@@ -27,33 +35,58 @@ export async function GET(request: NextRequest) {
   const { data, error } = await query.order('created_at', { ascending: false })
   if (error) return apiError(error.message, 500)
 
-  return apiOk(data)
+  try {
+    return apiOk(await attachInOrg(supabase, orgId, data || [], BUILDING_EMBED))
+  } catch (e) {
+    return apiError(e instanceof Error ? e.message : 'Error', 500)
+  }
 }
 
 export async function POST(request: NextRequest) {
-  if (!validateApiKey(request)) return unauthorized()
+  const caller = await requireIntegrationCaller(request, { withBody: true })
+  if (!caller.ok) return caller.response
+  const { orgId } = caller
+
+  const picked = pickAllowedFields(caller.body, ANCILLARY_ASSET_FIELDS)
+  if (!picked.ok) return picked.response
+  const values = picked.values
+
+  if (!values.label) return apiError('label is required')
 
   const supabase = createServiceClient()
-  const orgId = getOrgId()
-  const body = await request.json()
+  const rejected = await rejectForeignRefs(supabase, orgId, [
+    { table: 'buildings', id: values.building_id as string | undefined, field: 'building_id' },
+  ])
+  if (rejected) return rejected
 
-  if (!body.label) return apiError('label is required')
+  // El edificio se lee ANTES de insertar (ver prepareEmbeds).
+  let withChildren: Awaited<ReturnType<typeof prepareEmbeds>>
+  try {
+    withChildren = await prepareEmbeds(supabase, orgId, values, BUILDING_EMBED)
+  } catch (e) {
+    return readError(e)
+  }
 
   const { data, error } = await supabase
     .from('ancillary_assets')
-    .insert({ ...body, org_id: orgId })
-    .select('*, building:buildings(*)')
+    .insert({ ...values, org_id: orgId })
+    .select('*')
     .single()
 
   if (error) return apiError(error.message, 500)
 
-  await logEvent('ancillary_asset.created', {
-    asset_id: data.id,
-    kind: data.kind,
-    building_id: data.building_id,
-  })
+  await logEvent(
+    'ancillary_asset.created',
+    {
+      asset_id: data.id,
+      kind: data.kind,
+      building_id: data.building_id,
+    },
+    'api',
+    orgId,
+  )
 
-  return apiOk(data)
+  return apiOk(withChildren(data))
 }
 
 // BAW-2: DELETE solo con sesión owner/admin de la org activa y acotado a esa

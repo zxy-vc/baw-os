@@ -1,17 +1,23 @@
 // BaW OS — Overdue Contracts API (Tier 2 Agent Interface)
+//
+// BAW-2 (#72): solo integración. API key + org explícita validada por request.
+// La unidad y el ocupante se leen dentro de la org (sin embed).
 import { NextRequest } from 'next/server'
-import { createServiceClient, validateApiKey, unauthorized, apiError, apiOk, getOrgId } from '@/lib/api-auth'
+import { createServiceClient, apiError, apiOk } from '@/lib/api-auth'
+import { requireIntegrationCaller } from '@/lib/integration-auth'
+import { attachInOrg, CONTRACT_EMBEDS } from '@/lib/org-scoped-embed'
 
 export async function GET(request: NextRequest) {
-  if (!validateApiKey(request)) return unauthorized()
+  const caller = await requireIntegrationCaller(request)
+  if (!caller.ok) return caller.response
+  const { orgId } = caller
 
   const supabase = createServiceClient()
-  const orgId = getOrgId()
 
   // Get all active contracts
   const { data: contracts, error: cErr } = await supabase
     .from('contracts')
-    .select('*, unit:units(*), occupant:occupants(*)')
+    .select('*')
     .eq('org_id', orgId)
     .eq('status', 'active')
 
@@ -43,5 +49,9 @@ export async function GET(request: NextRequest) {
       c.payment_day <= currentDay && !paidContractIds.has(c.id)
   )
 
-  return apiOk(overdue)
+  try {
+    return apiOk(await attachInOrg(supabase, orgId, overdue, CONTRACT_EMBEDS))
+  } catch (e) {
+    return apiError(e instanceof Error ? e.message : 'Error', 500)
+  }
 }

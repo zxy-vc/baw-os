@@ -1,16 +1,18 @@
 // BaW OS — Tasks PATCH API
+//
+// BAW-2 (#72): solo integración. API key + org explícita validada por request.
+// Una tarea de otra org responde 404.
 import { NextRequest } from 'next/server'
-import { createServiceClient, validateApiKey, unauthorized, apiError, apiOk, getOrgId } from '@/lib/api-auth'
+import { createServiceClient, apiError, apiOk } from '@/lib/api-auth'
+import { requireIntegrationCaller } from '@/lib/integration-auth'
 
 export async function PATCH(
   request: NextRequest,
   { params }: { params: { id: string } }
 ) {
-  if (!validateApiKey(request)) return unauthorized()
-
-  const supabase = createServiceClient()
-  const orgId = getOrgId()
-  const body = await request.json()
+  const caller = await requireIntegrationCaller(request, { withBody: true })
+  if (!caller.ok) return caller.response
+  const { orgId, body } = caller
   const id = params.id
 
   // Only allow specific fields to be updated
@@ -26,14 +28,16 @@ export async function PATCH(
     return apiError('No valid fields to update')
   }
 
+  const supabase = createServiceClient()
   const { data, error } = await supabase
     .from('tasks')
     .update(allowed)
     .eq('id', id)
     .eq('org_id', orgId)
     .select()
-    .single()
+    .maybeSingle()
 
   if (error) return apiError(error.message, 500)
+  if (!data) return apiError('Task not found', 404)
   return apiOk(data)
 }
