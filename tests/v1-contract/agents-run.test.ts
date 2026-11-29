@@ -1,0 +1,244 @@
+// Contrato de POST /api/v1/agents/:id/run (agents:run → agent.run).
+// El registry de runners es un DOBLE: el runner real de cobranza/renovaciones tocaría
+// WhatsApp/Stripe y datos reales. Aquí se afirma el contrato del endpoint (scopes,
+// clasificación, auditoría, idempotencia, org), no la lógica de los runners.
+// agent.run es LOG por defecto (se ejecuta sin aprobación); REQUIRE_APPROVAL solo con override.
+import { describe, it, expect, vi, beforeEach } from 'vitest'
+
+vi.mock('@/lib/supabase', async () => (await import('./harness')).supabaseMock)
+vi.mock('@/lib/agents/registry', async () => {
+  const h = await import('./harness')
+  return { getAgentRunner: (id: string) => h.runners[id] ?? null, listImplementedAgents: () => Object.keys(h.runners) }
+})
+
+import * as route from '@/app/api/v1/agents/[id]/run/route'
+import * as grantRoute from '@/app/api/v1/approvals/[id]/grant/route'
+import { call, runners, ORG_A, ORG_B } from './harness'
+import { useWorld, describeAuth } from './contract'
+
+const ctx = useWorld()
+const run = vi.fn()
+
+beforeEach(() => {
+  run.mockReset()
+  run.mockImplementation(async (c: { recordAction: (a: unknown) => Promise<void> }) => {
+    await c.recordAction({ action_type: 'mora.notify', entity_type: 'payment', entity_id: 'p-1', status: 'ok', payload: { x: 1 }, result: { sent: true } })
+    return { output: { notified: 1 }, metrics: { actions_ok: 1, actions_failed: 0 } }
+  })
+  runners.cobranza = { run }
+  runners.renovaciones = { run: vi.fn() }
+})
+
+const COBRANZA = { agent: 'cobranza', scopes: ['agents:run'] }
+const post = (key: string | undefined, slug: string, body?: unknown, extra: Record<string, unknown> = {}) =>
+  call(route.POST, { method: 'POST', path: `/agents/${slug}/run`, key, body, ...extra })
+
+describe('POST /v1/agents/:id/run', () => {
+  describeAuth(ctx, {
+    route: route.POST, method: 'POST', path: '/agents/alicia-ops/run', scope: 'agents:run',
+    wrongScope: 'agents:read', body: { input: {} },
+  })
+
+  describe('AUTO (LOG) → 200 + filas en agent_runs y agent_actions', () => {
+    it('ejecuta el runner UNA vez con la org de la credencial, dry_run=true por defecto, y audita run formal + run sintético', async () => {
+      const w = ctx.w
+      const key = await w.key(COBRANZA)
+      const runs = w.db.count('agent_runs')
+      const actions = w.db.count('agent_actions')
+
+      const r = await post(key, 'cobranza', { input: { mes: '2026-06' } })
+
+      expect(r.status).toBe(200)
+      expect(r.json.data).toMatchObject({
+        agent_id: 'cobranza', status: 'succeeded', metrics: { actions_ok: 1, actions_failed: 0 }, output: { notified: 1 },
+      })
+      expect(run).toHaveBeenCalledTimes(1)
+      expect(run).toHaveBeenCalledWith(expect.objectContaining({
+        runId: r.json.data.run_id, orgId: ORG_A, agentId: 'cobranza', triggeredBy: 'agent',
+        input: { mes: '2026-06', dry_run: true },
+      }))
+
+      // agent_runs: el run formal (del runner) + el sintético del wrapper
+      expect(w.db.count('agent_runs')).toBe(runs + 2)
+      const formal = w.db.rows('agent_runs', { id: r.json.data.run_id })[0]
+      expect(formal).toMatchObject({
+        org_id: ORG_A, agent_id: 'cobranza', triggered_by: 'agent', status: 'succeeded',
+        input: { mes: '2026-06' }, output: { notified: 1 }, error: null,
+      })
+      expect(typeof formal.duration_ms).toBe('number')
+      expect(formal.finished_at).toBeTruthy()
+      const synthetic = w.db.rows('agent_runs').find((x) => (x.input as { endpoint?: string }).endpoint === '/v1/agents/:id/run')!
+      expect(synthetic).toMatchObject({ org_id: ORG_A, status: 'succeeded', input: { action_type: 'agent.run' } })
+
+      // agent_actions: la del runner (ligada al run formal) + agent.run (ligada al sintético)
+      expect(w.db.count('agent_actions')).toBe(actions + 2)
+      expect(w.db.rows('agent_actions', { run_id: formal.id })).toHaveLength(1)
+      expect(w.db.rows('agent_actions', { run_id: formal.id })[0]).toMatchObject({ org_id: ORG_A, agent_id: 'cobranza', action_type: 'mora.notify', status: 'ok' })
+      expect(w.db.rows('agent_actions', { run_id: synthetic.id })[0]).toMatchObject({
+        org_id: ORG_A, action_type: 'agent.run', entity_type: 'agent_run', entity_id: formal.id, status: 'ok',
+      })
+      expect(w.db.count('agent_approvals')).toBe(4)
+    })
+
+    it('dry_run explícito false se respeta; un valor no booleano cae a true (seguro por defecto)', async () => {
+      const key = await ctx.w.key(COBRANZA)
+      await post(key, 'cobranza', { dry_run: false })
+      await post(key, 'cobranza', { dry_run: 'no' })
+      await post(key, 'cobranza', {})
+      expect(run.mock.calls.map((c) => c[0].input.dry_run)).toEqual([false, true, true])
+    })
+
+    it('un runner que lanza deja el run en failed con el error y la acción agent.run en failed', async () => {
+      const w = ctx.w
+      run.mockRejectedValueOnce(new Error('kaput'))
+      const key = await w.key(COBRANZA)
+      const r = await post(key, 'cobranza', {})
+      expect(r.status).toBe(200) // el endpoint reporta el fallo del runner en data.status
+      expect(r.json.data.status).toBe('failed')
+      expect(w.db.rows('agent_runs', { id: r.json.data.run_id })[0]).toMatchObject({ status: 'failed', error: 'kaput' })
+      expect(w.db.rows('agent_actions').at(-1)).toMatchObject({ action_type: 'agent.run', status: 'failed', error: 'kaput' })
+    })
+
+    it('métricas con ok y failed mezclados → partial; solo failed → failed', async () => {
+      const key = await ctx.w.key(COBRANZA)
+      run.mockResolvedValueOnce({ output: {}, metrics: { actions_ok: 2, actions_failed: 1 } })
+      expect((await post(key, 'cobranza', {})).json.data.status).toBe('partial')
+      run.mockResolvedValueOnce({ output: {}, metrics: { actions_ok: 0, actions_failed: 3 } })
+      expect((await post(key, 'cobranza', {})).json.data.status).toBe('failed')
+    })
+  })
+
+  describe('REQUIRE_APPROVAL → 202 + fila en agent_approvals, sin ejecutar', () => {
+    it('con per_action agent.run=REQUIRE_APPROVAL encola la aprobación y NO invoca al runner', async () => {
+      const w = ctx.w
+      const key = await w.key(COBRANZA)
+      w.policy(ORG_A, 'cobranza', { autonomy_level: 2, per_action: { 'agent.run': 'REQUIRE_APPROVAL' } })
+      const runs = w.db.count('agent_runs')
+
+      const r = await post(key, 'cobranza', { input: { mes: '2026-06' }, dry_run: false })
+
+      expect(r.status).toBe(202)
+      expect(r.json.data.status).toBe('pending_approval')
+      expect(w.db.rows('agent_approvals', { id: r.json.data.approval_id })[0]).toMatchObject({
+        org_id: ORG_A, agent_id: 'cobranza', action_type: 'agent.run', resource_type: 'agent', status: 'pending',
+        payload: { input: { mes: '2026-06' }, dry_run: false },
+      })
+      expect(run).not.toHaveBeenCalled()
+      expect(w.db.count('agent_runs')).toBe(runs)
+      expect(w.db.count('agent_actions')).toBe(0)
+    })
+
+    it('autonomía L0 → 403 agent_disabled y el runner no corre', async () => {
+      const w = ctx.w
+      const key = await w.key(COBRANZA)
+      w.policy(ORG_A, 'cobranza', { autonomy_level: 0 })
+      const r = await post(key, 'cobranza', {})
+      expect(r.status).toBe(403)
+      expect(r.json.error.code).toBe('agent_disabled')
+      expect(run).not.toHaveBeenCalled()
+      expect(w.db.writesTo()).toEqual([])
+    })
+
+    // BUG (ver descripción del PR): agent.run se puede encolar como REQUIRE_APPROVAL
+    // (override por org), pero el dispatcher no tiene case 'agent.run': conceder la
+    // aprobación falla con "No dispatcher registered" y la aprobación queda colgada
+    // en pending para siempre. Fuente: src/lib/agents/v1/dispatcher.ts:297 (el switch cae a `default` para 'agent.run').
+    it.fails('BUG: conceder una aprobación agent.run ejecuta el runner', async () => {
+      const w = ctx.w
+      const key = await w.key(COBRANZA)
+      const resolver = await w.key({ scopes: ['approvals:resolve'] })
+      w.policy(ORG_A, 'cobranza', { autonomy_level: 2, per_action: { 'agent.run': 'REQUIRE_APPROVAL' } })
+      const pending = await post(key, 'cobranza', { input: {} })
+      const g = await call(grantRoute.POST, { method: 'POST', path: `/approvals/${pending.json.data.approval_id}/grant`, key: resolver })
+      expect(g.status).toBe(200)
+      expect(run).toHaveBeenCalledTimes(1)
+    })
+  })
+
+  describe('restricciones del endpoint', () => {
+    it('un agente no puede correr a otro: 403 forbidden_agent, sin runs ni ejecución', async () => {
+      const w = ctx.w
+      const key = await w.key(COBRANZA)
+      const r = await post(key, 'renovaciones', {})
+      expect(r.status).toBe(403)
+      expect(r.json.error.code).toBe('forbidden_agent')
+      expect(runners.renovaciones.run).not.toHaveBeenCalled()
+      expect(w.db.writesTo()).toEqual([])
+    })
+
+    it('agente sin runner implementado → 501 runner_not_implemented, sin runs', async () => {
+      const w = ctx.w
+      const key = await w.key({ agent: 'alicia-ops', scopes: ['agents:run'] })
+      const r = await post(key, 'alicia-ops', {})
+      expect(r.status).toBe(501)
+      expect(r.json.error.code).toBe('runner_not_implemented')
+      expect(w.db.writesTo()).toEqual([])
+    })
+
+    it('body inválido → 400 sin ejecutar', async () => {
+      const w = ctx.w
+      const key = await w.key(COBRANZA)
+      const bad = await post(key, 'cobranza', 'texto')
+      expect(bad.status).toBe(400)
+      expect(bad.json.error.code).toBe('invalid_body')
+      const notJson = await post(key, 'cobranza', undefined, { rawBody: '{' })
+      expect(notJson.status).toBe(400)
+      expect(notJson.json.error.code).toBe('invalid_json')
+      expect(run).not.toHaveBeenCalled()
+      expect(w.db.writesTo()).toEqual([])
+    })
+  })
+
+  describe('Idempotency-Key', () => {
+    it('la misma llave dos veces → misma respuesta y el runner corre UNA vez', async () => {
+      const w = ctx.w
+      const key = await w.key(COBRANZA)
+      const runs = w.db.count('agent_runs')
+      const a = await post(key, 'cobranza', { input: { a: 1 } }, { idempotencyKey: 'run-1' })
+      const b = await post(key, 'cobranza', { input: { a: 1 } }, { idempotencyKey: 'run-1' })
+      expect(a.status).toBe(200)
+      expect(b).toEqual(a)
+      expect(run).toHaveBeenCalledTimes(1)
+      expect(w.db.count('agent_runs')).toBe(runs + 2) // formal + sintético, no el doble
+    })
+
+    it('misma llave con otro body → 409 y no corre otra vez', async () => {
+      const key = await ctx.w.key(COBRANZA)
+      await post(key, 'cobranza', { input: { a: 1 } }, { idempotencyKey: 'run-2' })
+      const r = await post(key, 'cobranza', { input: { a: 2 } }, { idempotencyKey: 'run-2' })
+      expect(r.status).toBe(409)
+      expect(run).toHaveBeenCalledTimes(1)
+    })
+
+    it('REQUIRE_APPROVAL: misma llave → mismo approval_id, una sola fila', async () => {
+      const w = ctx.w
+      const key = await w.key(COBRANZA)
+      w.policy(ORG_A, 'cobranza', { autonomy_level: 2, per_action: { 'agent.run': 'REQUIRE_APPROVAL' } })
+      const n = w.db.count('agent_approvals')
+      const a = await post(key, 'cobranza', {}, { idempotencyKey: 'run-3' })
+      const b = await post(key, 'cobranza', {}, { idempotencyKey: 'run-3' })
+      expect(a.status).toBe(202)
+      expect(b).toEqual(a)
+      expect(w.db.count('agent_approvals')).toBe(n + 1)
+    })
+  })
+
+  describe('aislamiento por org', () => {
+    it('la credencial de la org B corre con orgId B y sus runs quedan en B', async () => {
+      const w = ctx.w
+      const keyB = await w.key({ org: ORG_B, ...COBRANZA })
+      const r = await post(keyB, 'cobranza', {})
+      expect(r.status).toBe(200)
+      expect(run).toHaveBeenCalledWith(expect.objectContaining({ orgId: ORG_B }))
+      expect(w.db.rows('agent_runs', { id: r.json.data.run_id })[0].org_id).toBe(ORG_B)
+      expect(w.db.rows('agent_actions').every((a) => a.org_id === ORG_B)).toBe(true)
+    })
+
+    it('la policy de A (override a aprobación) no cambia a B: B sigue ejecutando', async () => {
+      const w = ctx.w
+      w.policy(ORG_A, 'cobranza', { autonomy_level: 2, per_action: { 'agent.run': 'REQUIRE_APPROVAL' } })
+      const r = await post(await w.key({ org: ORG_B, ...COBRANZA }), 'cobranza', {})
+      expect(r.status).toBe(200)
+    })
+  })
+})
