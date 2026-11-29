@@ -6,7 +6,13 @@
 // un join no filtra los hijos por org — cada salto debe ser su propia query.
 export type Row = Record<string, unknown>
 
-export function makeFakeSupabase(tables: Record<string, Row[]>) {
+// `unique` (opcional): una clave única (compuesta) por tabla, p.ej.
+// { idempotency_keys: ['org_id', 'agent_id', 'idempotency_key'] }. Un insert
+// (no upsert) con los mismos valores falla con error 23505 y no inserta.
+export function makeFakeSupabase(
+  tables: Record<string, Row[]>,
+  opts: { unique?: Record<string, string[]> } = {}
+) {
   function from(table: string) {
     const state = {
       op: 'select' as 'select' | 'insert' | 'update' | 'delete',
@@ -15,6 +21,7 @@ export function makeFakeSupabase(tables: Record<string, Row[]>) {
       payload: null as Row | null,
       single: null as null | 'single' | 'maybeSingle',
       countOnly: false,
+      upsert: false,
     }
     const exec = () => {
       const all = tables[table] ?? []
@@ -24,6 +31,12 @@ export function makeFakeSupabase(tables: Record<string, Row[]>) {
           state.inFilters.every(([k, vs]) => vs.includes(r[k]))
       )
       if (state.op === 'insert') {
+        const cols = opts.unique?.[table]
+        const dup =
+          !state.upsert &&
+          cols &&
+          all.some((r) => cols.every((c) => state.payload?.[c] != null && r[c] === state.payload?.[c]))
+        if (dup) return { data: null, error: { code: '23505', message: `duplicate key value (${cols.join(', ')})` } }
         const row = { id: `new-${table}`, ...state.payload }
         tables[table] = [...all, row]
         rows = [row]
@@ -68,6 +81,7 @@ export function makeFakeSupabase(tables: Record<string, Row[]>) {
       // Basta para los usos actuales (cache de idempotencia): se comporta como insert.
       upsert: (p: Row) => {
         state.op = 'insert'
+        state.upsert = true
         state.payload = p
         return b
       },

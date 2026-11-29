@@ -41,3 +41,30 @@ export function unknownScopes(scopes: readonly string[]): string[] {
   return scopes.filter((s) => !allowed.has(s))
 }
 
+
+/**
+ * Scopes que una credencial de agente NUNCA puede tener (#175): el comodín `*`
+ * (lo daría todo, incluida la resolución de aprobaciones) y `approvals:resolve`
+ * (resolver aprobaciones es de Fran; los humanos lo hacen por
+ * /api/admin/approvals con su sesión). La emisión ya los rechazaba (BAW-26);
+ * ahora la autenticación rechaza la credencial entera si los trae (filas
+ * viejas o escritas directo en la BD), y la migración 20261129010000 los
+ * prohíbe con un CHECK sobre agent_credentials.scopes.
+ */
+export const FORBIDDEN_AGENT_SCOPES = ['*', 'approvals:resolve'] as const
+
+/**
+ * Lo que invalida los scopes de una credencial (vacío = nada): los scopes
+ * prohibidos, y cualquier elemento que no sea un string plano (p.ej. un arreglo
+ * multidimensional escrito directo en la BD). Falla cerrado.
+ */
+export function forbiddenAgentScopes(scopes: unknown): string[] {
+  if (!Array.isArray(scopes)) return ['<scopes no es una lista>']
+  const forbidden = new Set<string>(FORBIDDEN_AGENT_SCOPES)
+  const bad: string[] = []
+  for (const s of scopes) {
+    if (typeof s !== 'string') bad.push(`<no plano: ${JSON.stringify(s)}>`)
+    else if (forbidden.has(s)) bad.push(s)
+  }
+  return bad
+}

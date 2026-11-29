@@ -1,4 +1,6 @@
 // BaW OS v1 — POST /v1/approvals/:id/deny
+// Exige 'approvals:resolve', que ninguna credencial de agente puede tener desde
+// #175: ningún agente resuelve aprobaciones. Humanos: /api/admin/approvals.
 import { NextRequest, NextResponse } from 'next/server'
 import { v1Ok, v1Error } from '@/lib/agents/v1/responses'
 import { createServiceClient } from '@/lib/supabase'
