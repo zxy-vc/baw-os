@@ -99,6 +99,11 @@ export async function prepareEmbeds(
   return (row) => ({ ...row, ...children })
 }
 
+/** aplicación → unidad, con las columnas que devolvía su embed (#194). */
+export const APPLICATION_UNIT_EMBED: OrgEmbed[] = [
+  { as: 'unit', fk: 'unit_id', table: 'units', columns: 'id, number, floor, type' },
+]
+
 /** contrato → unidad + ocupante (la forma que devolvían los embeds legacy). */
 export const CONTRACT_EMBEDS: OrgEmbed[] = [
   { as: 'unit', fk: 'unit_id', table: 'units' },

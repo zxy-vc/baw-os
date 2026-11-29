@@ -49,7 +49,7 @@ export function seedTables(): Tables {
       { id: 'bld-b', org_id: ORG_B, name: 'ZZ-B Torre' },
     ],
     units: [
-      { id: 'unit-a', org_id: ORG_A, number: 'A-101', type: 'LTR', status: 'occupied', building_id: 'bld-a' },
+      { id: 'unit-a', org_id: ORG_A, number: 'A-101', floor: 1, type: 'LTR', status: 'occupied', building_id: 'bld-a' },
       { id: 'unit-a2', org_id: ORG_A, number: 'A-102', type: 'STR', status: 'available', building_id: 'bld-a' },
       { id: 'unit-b', org_id: ORG_B, number: 'ZZ-B-201', type: 'LTR', status: 'occupied', building_id: 'bld-b' },
     ],
@@ -111,6 +111,12 @@ export function seedTables(): Tables {
       { id: 'ev-a2', org_id: ORG_A, event_type: 'incident.opened', payload: {}, read: false },
       { id: 'ev-a-read', org_id: ORG_A, event_type: 'incident.opened', payload: {}, read: true },
       { id: 'ev-b', org_id: ORG_B, event_type: 'payment.received', payload: { note: 'ZZ-B evento' }, read: false },
+    ],
+    tenant_applications: [
+      { id: 'app-a', org_id: ORG_A, unit_id: 'unit-a', status: 'pending', token: 'tok-a', notes: null },
+      { id: 'app-b', org_id: ORG_B, unit_id: 'unit-b', status: 'pending', token: 'tok-b', notes: 'ZZ-B expediente' },
+      // Aplicación de A ligada a una unidad de B (lo que el POST dejaba crear).
+      { id: 'app-a-xunit', org_id: ORG_A, unit_id: 'unit-b', status: 'submitted', token: 'tok-ax', notes: null },
     ],
     audit_log: [],
     whatsapp_notifications: [],

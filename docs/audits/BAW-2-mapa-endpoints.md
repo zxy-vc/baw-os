@@ -140,8 +140,8 @@ Rutas de la lista del issue #72 que ya resolvían la org por sesión cuando empe
 
 | Endpoint | Quién lo llama | Resolver | Notas |
 |---|---|---|---|
-| `GET/POST /api/applications` | **UI** (`src/app/applications/page.tsx:55,84`). | SES (`requireMemberCaller`, desde `e0d1d7b`) | Pendiente aparte: `unit_id` del POST no se valida contra la org, y las lecturas traen la unidad por embed (`unit:units(...)`), sin filtro de org en el hijo. |
-| `GET/PATCH /api/applications/[id]` | **UI** (`src/app/applications/[id]/page.tsx:48,71,95`). | SES | Mismo pendiente. |
+| `GET/POST /api/applications` | **UI** (`src/app/applications/page.tsx:55,84`). | SES (`requireMemberCaller`, desde `e0d1d7b`) | Resuelto en #194: el POST valida `unit_id` contra la org y las lecturas traen la unidad con su propio filtro de org (sin embed). |
+| `GET/PATCH /api/applications/[id]` | **UI** (`src/app/applications/[id]/page.tsx:48,71,95`). | SES | Igual (#194). |
 | `DELETE /api/contracts`, `/api/contacts`, `/api/incidents`, `/api/ancillary-assets` | **UI** (`maintenance/page.tsx:108`, `ancillary-assets/page.tsx:167`). | SES owner/admin (#166) | |
 | `POST /api/ledger` | — | SES con `finance.record_receipt` (#166) | |
 
@@ -185,7 +185,7 @@ Las rutas de reservas y el conteo de `GET /api/contacts` ya usaban `organization
 - **La llave global sigue siendo una credencial de plataforma**, no una por tenant. Este PR le quita la ambigüedad (la org ya no depende del estado del proceso) y la ata a una lista: `BAWOS_API_KEY_ORG_IDS`. Está cerrada por defecto: sin esa variable, los endpoints de este mapa responden 403 a la llave. Dos límites: con varias orgs en la lista, quien tenga la llave elige cualquiera de ellas en cada request; y `/api/mora` no consulta la lista (siguiente punto). El paso final del plan de BAW-2 sigue siendo retirar la llave y dejar solo `/api/v1`.
 - **`/api/mora`** tiene su propio camino legacy (`validateLegacyApiKey` + `?org_id=` obligatorio, `src/app/api/mora/route.ts:22-41`). No usa el cache global y no está en este PR. Con la misma llave lee la mora de la org que se le indique, sin pasar por `BAWOS_API_KEY_ORG_IDS`.
 - **Datos de pago de una reserva confirmada por Stripe**: resuelto en #195. `PATCH /api/reservations` responde 409 si intenta cambiar `payment_status` o `amount_paid` de una reserva con `stripe_checkout_session_id`. La captura manual sigue en las reservas sin checkout. No cubre `total_price` ni `price_per_night`, ni las ediciones que la UI hace por el cliente de Supabase.
-- **`applications`**: ver «Ya migrados» en la sección 4.
+- **`applications`**: resuelto en #194; ver «Ya migrados» en la sección 4.
 - **Sin transacciones.** Las comprobaciones previas y la escritura no son atómicas. El update condicionado cubre que la reserva o el pago cambien de unidad o de contrato en medio; no cubre que una unidad cambie de org entre la validación y la escritura (estas rutas no permiten cambiar `org_id`). Una garantía completa necesita una RPC transaccional o FKs compuestas `(org_id, id)`, igual que #169.
 - **Borrado físico de `ancillary_charges`** (`DELETE /api/ancillary-charges`): `payments.ancillary_charge_id` lo referencia con `ON DELETE SET NULL`. Es la misma clase de problema que #169 y necesita la misma solución de fondo (migración). Aquí solo queda acotado a la org del caller.
 - **`/api-docs`** describe campos que no existen en el esquema (`base_rent`, `rent`, `deposit`, `concept`, `vendor`). Este PR solo corrige la sección de autenticación.
