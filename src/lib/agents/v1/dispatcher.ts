@@ -12,6 +12,7 @@ import { checkTaskEntity, findForeignRef } from './org-refs'
 import { resolveResourceApproval, type PatchApproval, type PatchResolution } from './resource-approval'
 import { assignIncident, resolveIncident, updateIncidentStatus } from './incident-writes'
 import { assignTask, completeTask, updateTask } from './task-writes'
+import { updateUnitMetadata, updateUnitPricing, updateUnitStatus } from './unit-writes'
 
 export interface DispatchContext {
   approvalId: string
@@ -46,6 +47,13 @@ function resourceAction(actionType: string) {
       return assignTask
     case 'task.complete':
       return completeTask
+
+    case 'unit.update_metadata':
+      return updateUnitMetadata
+    case 'unit.update_status':
+      return updateUnitStatus
+    case 'unit.update_pricing':
+      return updateUnitPricing
 
   }
 }
