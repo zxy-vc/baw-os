@@ -73,3 +73,11 @@ export const CONTRACT_EMBEDS: OrgEmbed[] = [
   { as: 'unit', fk: 'unit_id', table: 'units' },
   { as: 'occupant', fk: 'occupant_id', table: 'occupants' },
 ]
+
+/** pago / cargo → contrato → unidad + ocupante. */
+export const CONTRACT_CHAIN_EMBED: OrgEmbed = {
+  as: 'contract',
+  fk: 'contract_id',
+  table: 'contracts',
+  nested: CONTRACT_EMBEDS,
+}
