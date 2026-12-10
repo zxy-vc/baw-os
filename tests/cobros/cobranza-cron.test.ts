@@ -50,6 +50,9 @@ beforeEach(() => {
       { id: 'contract-2', org_id: orgId, occupant_id: 'occupant-test' },
     ],
     occupants: [{ id: 'occupant-test', name: 'Inquilino de prueba', phone: '15550100100' }],
+    audit_log: [],
+    whatsapp_notifications: [],
+    webhook_events: [],
   }
   const db = makeFakeSupabase(tables)
   createServiceClient.mockReturnValue({
@@ -68,7 +71,37 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
+function expectRunRecords(sent: boolean) {
+  expect(tables.payments).toHaveLength(2)
+  expect(tables.payments[0]).toMatchObject({
+    id: 'overdue',
+    late_fee_amount: 50,
+    late_fee_level: 'warning',
+    late_fee_updated_at: '2026-07-10T12:00:00.000Z',
+  })
+  expect(tables.payments[1]).not.toHaveProperty('late_fee_amount')
+  expect(tables.agent_runs).toMatchObject([{
+    output: { late_fee_sync: { attempted: 1, updated: 1, failed: 0 }, sent_count: sent ? 2 : 0 },
+  }])
+
+  expect(tables.agent_actions).toHaveLength(3)
+  expect(tables.agent_actions.find((row) => row.action_type === 'mora.sync_late_fees')).toMatchObject({
+    status: 'ok', result: { updated: 1, failed: 0 },
+  })
+  for (const actionType of ['cobranza.notify', 'cobranza.reminder']) {
+    expect(tables.agent_actions.filter((row) => row.action_type === actionType)).toMatchObject([{
+      status: sent ? 'ok' : 'skipped',
+      payload: { sent },
+      result: { message: sent ? 'WhatsApp enviado' : 'dry-run: no enviado' },
+    }])
+  }
+  expect(tables.whatsapp_notifications).toEqual([])
+  expect(tables.webhook_events).toEqual([])
+  expect(fetch).not.toHaveBeenCalled()
+}
+
 it.each([
+  ['false', '', 'whatsapp_disabled'],
   ['false', '?dry_run=false', 'whatsapp_disabled'],
   [undefined, '?dry_run=false', 'whatsapp_disabled'],
   ['TRUE', '?dry_run=false', 'whatsapp_disabled'],
@@ -86,11 +119,15 @@ it.each([
     runs: [{ status: 'succeeded' }],
   })
   expect(sendWhatsAppTemplate).not.toHaveBeenCalled()
-  expect(tables.payments[0]).toMatchObject({ late_fee_amount: 50, late_fee_level: 'warning' })
-  expect(tables.agent_actions).toEqual(expect.arrayContaining([
-    expect.objectContaining({ action_type: 'cobranza.notify', status: 'skipped' }),
-    expect.objectContaining({ action_type: 'cobranza.reminder', status: 'skipped' }),
-  ]))
+  expectRunRecords(false)
+  expect(tables.audit_log).toEqual([])
+})
+
+// Las dos acciones constan como skipped, pero el resumen actual suma 3 ok y 0 skipped.
+it.fails('cuenta el aviso y el recordatorio omitidos como skipped en las métricas del run', async () => {
+  vi.stubEnv('COBRANZA_WHATSAPP_ENABLED', 'false')
+  await GET(request('', `Bearer ${secret}`))
+  expect(tables.agent_runs[0].metrics).toMatchObject({ actions_ok: 1, actions_skipped: 2 })
 })
 
 it('usa el cliente simulado para aviso y recordatorio con el flag encendido y sin query', async () => {
@@ -106,6 +143,11 @@ it('usa el cliente simulado para aviso y recordatorio con el flag encendido y si
   expect(sendWhatsAppTemplate).toHaveBeenCalledTimes(2)
   expect(sendWhatsAppTemplate).toHaveBeenCalledWith('15550100100', expect.objectContaining({ name: 'test-mora' }))
   expect(sendWhatsAppTemplate).toHaveBeenCalledWith('15550100100', expect.objectContaining({ name: 'test-recordatorio' }))
+  expectRunRecords(true)
+  expect(tables.audit_log.map((row) => row.action).sort()).toEqual([
+    'cobranza.recordatorio_enviado',
+    'mora.notificacion_enviada',
+  ])
 })
 
 it('reporta simulación cuando el flag está encendido y faltan credenciales', async () => {
