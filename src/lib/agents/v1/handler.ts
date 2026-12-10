@@ -114,10 +114,20 @@ function asV1Route(
  */
 export function v1Read(opts: {
   scopes: string[]
+  actionType?: string
   handler: (ctx: V1HandlerCtx) => Promise<NextResponse>
 }): V1Route {
   return asV1Route(opts.scopes, async (auth, req) => {
     try {
+      if (opts.actionType) {
+        const { classification } = await resolveActionClassification(
+          auth.orgId, auth.agentId, opts.actionType, 'auto', { requirePolicyLookup: true },
+        )
+        if (classification === 'DISABLED') return v1Disabled()
+        if (classification === 'REQUIRE_APPROVAL') {
+          return v1Error('approval_required', 'La política de la organización restringe esta lectura', 403)
+        }
+      }
       return await opts.handler({ auth, req })
     } catch (e) {
       const msg = e instanceof Error ? e.message : 'unknown error'

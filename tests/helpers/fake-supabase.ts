@@ -1,7 +1,4 @@
-// Supabase en memoria para tests de org scoping. Solo aplica filtros .eq(),
-// .in() e .is(); el resto de modificadores (order, gt, gte, lt, lte, limit, range) son
-// no-op. Basta para verificar que una query acotada a otra org no encuentra la
-// fila.
+// Supabase en memoria para tests de org scoping, disponibilidad e idempotencia.
 // No resuelve embeds (`x:tabla(...)`): pedir uno lanza, porque con service-role
 // un join no filtra los hijos por org — cada salto debe ser su propia query.
 export type Row = Record<string, unknown>
@@ -10,7 +7,7 @@ export type Row = Record<string, unknown>
 // { idempotency_keys: ['org_id', 'agent_id', 'idempotency_key'] }. Un insert
 // (no upsert) con los mismos valores falla con error 23505 y no inserta.
 // `evalRange` (opcional): gt/gte/lt/lte filtran de verdad (comparación directa,
-// sirve para timestamps ISO). Por defecto siguen siendo no-op.
+// sirve para timestamps ISO). Sin esta opción solo se evalúa gt para cadenas.
 export function makeFakeSupabase(
   tables: Record<string, Row[]>,
   opts: { unique?: Record<string, string[]>; evalRange?: boolean } = {}
@@ -29,6 +26,8 @@ export function makeFakeSupabase(
       // .select() (Prefer: return=representation); sin él, data es null.
       returning: false,
       upsert: false,
+      range: null as [number, number] | null,
+      alternatives: [] as Array<Array<(row: Row) => boolean>>,
     }
     const exec = () => {
       const all = tables[table] ?? []
@@ -37,8 +36,10 @@ export function makeFakeSupabase(
           state.filters.every(([k, v]) => r[k] === v) &&
           state.inFilters.every(([k, vs]) => vs.includes(r[k])) &&
           state.isFilters.every(([k, v]) => r[k] === v) &&
+          state.alternatives.every((clauses) => clauses.some((matches) => matches(r))) &&
           state.rangeFilters.every(([k, op, v]) => {
             const a = r[k] as string | number
+            if (!opts.evalRange && typeof a !== 'string') return false
             const b = v as string | number
             return op === 'gt' ? a > b : op === 'gte' ? a >= b : op === 'lt' ? a < b : a <= b
           })
@@ -58,6 +59,8 @@ export function makeFakeSupabase(
       if (state.op === 'delete') tables[table] = all.filter((r) => !rows.includes(r))
       if (state.countOnly) return { data: null, count: rows.length, error: null }
       if (state.op !== 'select' && !state.returning) return { data: null, error: null }
+      const count = rows.length
+      if (state.range) rows = rows.slice(state.range[0], state.range[1] + 1)
       if (state.single === 'single') {
         return rows.length
           ? { data: rows[0], error: null }
@@ -65,10 +68,10 @@ export function makeFakeSupabase(
       }
       if (state.single === 'maybeSingle') return { data: rows[0] ?? null, error: null }
       // `count` acompaña a las filas para select('*', { count: 'exact' }) sin head.
-      return { data: rows, count: rows.length, error: null }
+      return { data: rows, count, error: null }
     }
     const range = (k: string, op: 'gt' | 'gte' | 'lt' | 'lte', v: unknown) => {
-      if (opts.evalRange) state.rangeFilters.push([k, op, v])
+      if (opts.evalRange || op === 'gt') state.rangeFilters.push([k, op, v])
       return b
     }
     const b = {
@@ -98,9 +101,23 @@ export function makeFakeSupabase(
       lt: (k: string, v: unknown) => range(k, 'lt', v),
       lte: (k: string, v: unknown) => range(k, 'lte', v),
       limit: () => b,
-      range: () => b,
-      // .or(...) (búsqueda por texto): no-op; no acota por org.
-      or: () => b,
+      range: (start: number, end: number) => {
+        state.range = [start, end]
+        return b
+      },
+      or: (expression: string) => {
+        // Las consultas legacy de contactos solo comprueban el aislamiento por org.
+        if (table === 'contacts' || table === 'reservations' && expression.startsWith('guest_name.in.')) return b
+        const clauses = expression.split(',').map((clause) => {
+          const [field, operator, value] = clause.split('.')
+          if (operator === 'is' && value === 'null') return (row: Row) => row[field] === null
+          if (operator === 'eq') return (row: Row) => row[field] === value
+          if (operator === 'gte') return (row: Row) => typeof row[field] === 'string' && row[field] >= value
+          throw new Error(`fake supabase: filtro OR no soportado en ${table}: ${clause}`)
+        })
+        state.alternatives.push(clauses)
+        return b
+      },
       insert: (p: Row) => {
         state.op = 'insert'
         state.payload = p

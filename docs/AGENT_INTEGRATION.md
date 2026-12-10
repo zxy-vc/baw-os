@@ -289,6 +289,18 @@ curl -H "Authorization: Bearer $BAW_API_KEY" \
   "$BASE_URL/api/v1/insights/summary"
 ```
 
+### Disponibilidad de unidades
+
+`GET /api/v1/units/:id/availability?from=YYYY-MM-DD&to=YYYY-MM-DD` usa `units:read`.
+El rango incluye `from` y excluye `to`. En `data` devuelve `available` y,
+si hay una ventana posterior de la misma duración, `next_available_from`.
+
+El fin de contratos y bloqueos es inclusivo. El checkout queda libre el
+día de salida. Los apartados y las cotizaciones tentativas bloquean mientras
+están vigentes. Un contrato sin fin o en renovación puede dejar la unidad
+sin una siguiente fecha libre. Como en el calendario, los contratos
+archivados quedan fuera.
+
 ### Writes (con idempotency)
 
 Todos los POST requieren header `Idempotency-Key` (UUID v4 recomendado). Mismo key + mismo body = misma respuesta cacheada. Mismo key + body distinto = 409 Conflict.
