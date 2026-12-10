@@ -1,14 +1,23 @@
-// BaW OS — Motor de ciclo de vida (Archivar / Restaurar / Eliminar / Force-delete)
+// BaW OS — Motor de ciclo de vida (Archivar / Restaurar)
 //
 // Modelo (decisión de Fran):
 //   - Archivar  → reversible, conserva todo. Marca `archived_at`. Acción principal.
-//   - Eliminar  → permanente, SOLO si la entidad está "limpia" (sin historia ligada).
-//   - Force-delete → para casos extremos, borra en cascada lo dependiente, PERO
-//     nunca cruza el "piso duro": si hay PAGOS ligados, se rechaza siempre
-//     (la historia financiera no se destruye jamás, ni con force).
+//   - Restaurar → deshace el archivado.
 //
-// Este módulo centraliza el conocimiento de las llaves foráneas (ver el mapa en
-// supabase/migrations) para que la UI y la API no lo dupliquen.
+// BAW-2 (#169): el borrado físico (`delete` / `force_delete`) está DESHABILITADO
+// y su código se quitó de este módulo. Las FKs son por id (no por (org_id, id)),
+// así que borrar una fila propia podía borrar o modificar filas de otra org por
+// cascada (también transitiva y en carrera con inserciones concurrentes). No
+// vuelve sin una migración que lo haga atómico (FKs compuestas o RPC
+// transaccional) y acuerdo con Fran.
+//
+// BAW-2 (#177): archivar y restaurar exigen la org del caller y filtran por
+// ella en CADA escritura; este módulo nunca escribe por id a secas.
+//
+// El preflight del borrado (`checkBlockers`, GET /api/lifecycle) también se
+// quitó: contaba dependientes por FK sin filtro de org (revelaba actividad de
+// otras orgs) y anunciaba `canDelete` / `canForce` para un borrado que el
+// servidor ya no ejecuta.
 
 import type { SupabaseClient } from '@supabase/supabase-js'
 
@@ -31,212 +40,102 @@ export const ENTITY_LABEL: Record<LifecycleEntity, string> = {
   occupant: 'inquilino',
 }
 
-export interface Blocker {
-  key: string
-  label: string // legible para el usuario (ej. "2 contratos")
-  count: number
-  hardFloor: boolean // true = ni siquiera force-delete puede pasarlo (pagos)
+// ── pertenencia a la org ─────────────────────────────────────────────────────
+
+/** La entidad no existe en la org indicada (o no existe en absoluto). */
+export class LifecycleNotFoundError extends Error {
+  constructor(entity: LifecycleEntity) {
+    super(`${ENTITY_LABEL[entity]} no encontrado en esta organización`)
+    this.name = 'LifecycleNotFoundError'
+  }
 }
 
-export interface DeletePreflight {
-  canDelete: boolean // sin bloqueadores → eliminar directo
-  canForce: boolean // hay bloqueadores pero ninguno es piso duro → force posible
-  blockers: Blocker[]
-}
-
-// ── helpers de conteo ────────────────────────────────────────────────────────
-
-async function countWhere(db: DB, table: string, col: string, val: string): Promise<number> {
-  const { count } = await db.from(table).select('id', { count: 'exact', head: true }).eq(col, val)
-  return count ?? 0
-}
-
-async function contractIdsForUnit(db: DB, unitId: string): Promise<string[]> {
-  const { data } = await db.from('contracts').select('id').eq('unit_id', unitId)
-  return (data || []).map((r: { id: string }) => r.id)
-}
-
-async function contractIdsForOccupant(db: DB, occupantId: string): Promise<string[]> {
-  const { data } = await db.from('contracts').select('id').eq('occupant_id', occupantId)
-  return (data || []).map((r: { id: string }) => r.id)
-}
-
-async function countPaymentsForContracts(db: DB, contractIds: string[]): Promise<number> {
-  if (contractIds.length === 0) return 0
-  const { count } = await db
-    .from('payments')
-    .select('id', { count: 'exact', head: true })
-    .in('contract_id', contractIds)
-  return count ?? 0
-}
-
-function plural(n: number, singular: string, plural_: string): string {
-  return `${n} ${n === 1 ? singular : plural_}`
-}
-
-// ── preflight: qué bloquea el borrado ────────────────────────────────────────
-
-export async function checkBlockers(
+/**
+ * true si la entidad existe Y es de `orgId`. Es el chequeo único que usan la
+ * API de la UI, el handler v1 y el dispatcher de aprobaciones: una entidad de
+ * otra org se trata igual que una inexistente (no se revela que existe).
+ */
+export async function entityBelongsToOrg(
   db: DB,
   entity: LifecycleEntity,
-  id: string
-): Promise<DeletePreflight> {
-  const blockers: Blocker[] = []
-
-  if (entity === 'building') {
-    const units = await countWhere(db, 'units', 'building_id', id)
-    if (units > 0) blockers.push({ key: 'units', label: plural(units, 'unidad', 'unidades'), count: units, hardFloor: false })
-  } else if (entity === 'unit') {
-    const [contracts, reservations, incidents] = await Promise.all([
-      countWhere(db, 'contracts', 'unit_id', id),
-      countWhere(db, 'reservations', 'unit_id', id),
-      countWhere(db, 'incidents', 'unit_id', id),
-    ])
-    const contractIds = await contractIdsForUnit(db, id)
-    const payments = await countPaymentsForContracts(db, contractIds)
-    if (payments > 0) blockers.push({ key: 'payments', label: plural(payments, 'pago', 'pagos'), count: payments, hardFloor: true })
-    if (contracts > 0) blockers.push({ key: 'contracts', label: plural(contracts, 'contrato', 'contratos'), count: contracts, hardFloor: false })
-    if (reservations > 0) blockers.push({ key: 'reservations', label: plural(reservations, 'reserva', 'reservas'), count: reservations, hardFloor: false })
-    if (incidents > 0) blockers.push({ key: 'incidents', label: plural(incidents, 'incidencia', 'incidencias'), count: incidents, hardFloor: false })
-  } else if (entity === 'contract') {
-    const payments = await countPaymentsForContracts(db, [id])
-    if (payments > 0) blockers.push({ key: 'payments', label: plural(payments, 'pago', 'pagos'), count: payments, hardFloor: true })
-  } else if (entity === 'occupant') {
-    const [contracts, reservations, incidents] = await Promise.all([
-      countWhere(db, 'contracts', 'occupant_id', id),
-      countWhere(db, 'reservations', 'guest_id', id),
-      countWhere(db, 'incidents', 'reported_by', id),
-    ])
-    const contractIds = await contractIdsForOccupant(db, id)
-    const payments = await countPaymentsForContracts(db, contractIds)
-    if (payments > 0) blockers.push({ key: 'payments', label: plural(payments, 'pago', 'pagos'), count: payments, hardFloor: true })
-    if (contracts > 0) blockers.push({ key: 'contracts', label: plural(contracts, 'contrato', 'contratos'), count: contracts, hardFloor: false })
-    if (reservations > 0) blockers.push({ key: 'reservations', label: plural(reservations, 'reserva', 'reservas'), count: reservations, hardFloor: false })
-    if (incidents > 0) blockers.push({ key: 'incidents', label: plural(incidents, 'incidencia', 'incidencias'), count: incidents, hardFloor: false })
-  }
-
-  const hasHardFloor = blockers.some((b) => b.hardFloor)
-  return {
-    canDelete: blockers.length === 0,
-    canForce: blockers.length > 0 && !hasHardFloor,
-    blockers,
-  }
+  id: string,
+  orgId: string
+): Promise<boolean> {
+  if (!orgId) return false
+  const { data, error } = await db
+    .from(ENTITY_TABLE[entity])
+    .select('id')
+    .eq('id', id)
+    .eq('org_id', orgId)
+    .maybeSingle()
+  if (error) throw new Error(error.message)
+  return !!data
 }
 
 // ── archivar / restaurar ─────────────────────────────────────────────────────
 
-export async function archiveEntity(db: DB, entity: LifecycleEntity, id: string): Promise<void> {
+// Escribe `archived_at` en la entidad SOLO dentro de `orgId`. Si el filtro no
+// alcanza ninguna fila (id de otra org, o inexistente) lanza y no toca nada más.
+async function setArchivedAt(
+  db: DB,
+  entity: LifecycleEntity,
+  id: string,
+  orgId: string,
+  archivedAt: string | null
+): Promise<void> {
+  if (!orgId) throw new LifecycleNotFoundError(entity)
+  const { data, error } = await db
+    .from(ENTITY_TABLE[entity])
+    .update({ archived_at: archivedAt })
+    .eq('id', id)
+    .eq('org_id', orgId)
+    .select('id')
+  if (error) throw new Error(error.message)
+  if (!data || data.length === 0) throw new LifecycleNotFoundError(entity)
+}
+
+export async function archiveEntity(
+  db: DB,
+  entity: LifecycleEntity,
+  id: string,
+  orgId: string
+): Promise<void> {
   const now = new Date().toISOString()
-  const { error } = await db.from(ENTITY_TABLE[entity]).update({ archived_at: now }).eq('id', id)
-  if (error) throw new Error(error.message)
-  // Archivar un edificio archiva en cascada sus unidades.
+  await setArchivedAt(db, entity, id, orgId, now)
+  // Archivar un edificio archiva en cascada sus unidades (solo las de la org:
+  // una unidad de otra org colgada de este edificio por FK no se toca). Las ya
+  // archivadas conservan su fecha.
   if (entity === 'building') {
-    await db.from('units').update({ archived_at: now }).eq('building_id', id).is('archived_at', null)
+    const { error } = await db
+      .from('units')
+      .update({ archived_at: now })
+      .eq('building_id', id)
+      .eq('org_id', orgId)
+      .is('archived_at', null)
+    if (error) throw cascadeError('archivó', error.message)
   }
 }
 
-export async function restoreEntity(db: DB, entity: LifecycleEntity, id: string): Promise<void> {
-  const { error } = await db.from(ENTITY_TABLE[entity]).update({ archived_at: null }).eq('id', id)
-  if (error) throw new Error(error.message)
+export async function restoreEntity(
+  db: DB,
+  entity: LifecycleEntity,
+  id: string,
+  orgId: string
+): Promise<void> {
+  await setArchivedAt(db, entity, id, orgId, null)
   if (entity === 'building') {
-    await db.from('units').update({ archived_at: null }).eq('building_id', id)
+    const { error } = await db
+      .from('units')
+      .update({ archived_at: null })
+      .eq('building_id', id)
+      .eq('org_id', orgId)
+    if (error) throw cascadeError('restauró', error.message)
   }
 }
 
-// ── eliminar (limpio) ────────────────────────────────────────────────────────
-
-export class LifecycleError extends Error {
-  constructor(message: string, public blockers?: Blocker[]) {
-    super(message)
-  }
-}
-
-/** Borra una entidad SOLO si está limpia. Lanza LifecycleError con blockers si no. */
-export async function deleteClean(db: DB, entity: LifecycleEntity, id: string): Promise<void> {
-  const pre = await checkBlockers(db, entity, id)
-  if (!pre.canDelete) {
-    throw new LifecycleError(`La ${ENTITY_LABEL[entity]} tiene registros ligados`, pre.blockers)
-  }
-  await hardDelete(db, entity, id)
-}
-
-async function hardDelete(db: DB, entity: LifecycleEntity, id: string): Promise<void> {
-  if (entity === 'building') {
-    // ownership_stakes es CASCADE en DB, pero lo limpiamos explícito por claridad.
-    await db.from('ownership_stakes').delete().eq('building_id', id)
-  }
-  const { error } = await db.from(ENTITY_TABLE[entity]).delete().eq('id', id)
-  if (error) throw new LifecycleError(error.message)
-}
-
-// ── force-delete (cascada, con piso duro en pagos) ───────────────────────────
-
-/**
- * Borra en cascada para casos extremos. Rechaza SIEMPRE si hay pagos ligados
- * (piso duro: la historia financiera no se destruye). Borra explícitamente los
- * dependientes operativos (reservas, incidencias, contratos sin pagos, etc.).
- */
-export async function forceDelete(db: DB, entity: LifecycleEntity, id: string): Promise<void> {
-  if (entity === 'contract') {
-    if ((await countPaymentsForContracts(db, [id])) > 0) {
-      throw new LifecycleError('No se puede eliminar: el contrato tiene pagos registrados (historia financiera).')
-    }
-    await forceDeleteContract(db, id)
-    return
-  }
-
-  if (entity === 'unit') {
-    const contractIds = await contractIdsForUnit(db, id)
-    if ((await countPaymentsForContracts(db, contractIds)) > 0) {
-      throw new LifecycleError('No se puede eliminar: la unidad tiene pagos ligados a sus contratos.')
-    }
-    for (const cid of contractIds) await forceDeleteContract(db, cid)
-    await db.from('reservations').delete().eq('unit_id', id)
-    await db.from('incidents').delete().eq('unit_id', id)
-    // units: CASCADE limpia unit_spaces/media_assets/booking; SET NULL en expenses/crm/ancillary
-    const { error } = await db.from('units').delete().eq('id', id)
-    if (error) throw new LifecycleError(error.message)
-    return
-  }
-
-  if (entity === 'occupant') {
-    const contractIds = await contractIdsForOccupant(db, id)
-    if ((await countPaymentsForContracts(db, contractIds)) > 0) {
-      throw new LifecycleError('No se puede eliminar: el inquilino tiene pagos ligados a sus contratos.')
-    }
-    for (const cid of contractIds) await forceDeleteContract(db, cid)
-    await db.from('reservations').delete().eq('guest_id', id)
-    await db.from('incidents').delete().eq('reported_by', id)
-    await db.from('whatsapp_notifications').delete().eq('occupant_id', id)
-    const { error } = await db.from('occupants').delete().eq('id', id)
-    if (error) throw new LifecycleError(error.message)
-    return
-  }
-
-  if (entity === 'building') {
-    const { data: units } = await db.from('units').select('id').eq('building_id', id)
-    const unitIds = (units || []).map((u: { id: string }) => u.id)
-    // Pre-chequeo de piso duro en TODAS las unidades antes de borrar nada.
-    for (const uid of unitIds) {
-      const cids = await contractIdsForUnit(db, uid)
-      if ((await countPaymentsForContracts(db, cids)) > 0) {
-        throw new LifecycleError('No se puede eliminar: una unidad del edificio tiene pagos registrados.')
-      }
-    }
-    for (const uid of unitIds) await forceDelete(db, 'unit', uid)
-    await db.from('ownership_stakes').delete().eq('building_id', id)
-    const { error } = await db.from('buildings').delete().eq('id', id)
-    if (error) throw new LifecycleError(error.message)
-    return
-  }
-}
-
-// Contrato sin pagos: limpia dependientes con FK NO ACTION antes de borrar.
-async function forceDeleteContract(db: DB, contractId: string): Promise<void> {
-  await db.from('invoices').delete().eq('contract_id', contractId)
-  await db.from('payment_ledger').delete().eq('contract_id', contractId)
-  await db.from('whatsapp_notifications').delete().eq('contract_id', contractId)
-  // ancillary_charges es CASCADE; el contrato se borra al final.
-  const { error } = await db.from('contracts').delete().eq('id', contractId)
-  if (error) throw new LifecycleError(error.message)
+// Las dos escrituras (edificio, luego unidades) no son una transacción: si la
+// segunda falla, el edificio ya cambió. El error se propaga para que la UI y el
+// dispatcher NO reporten éxito; reintentar la misma acción completa la cascada.
+function cascadeError(verb: string, detail: string): Error {
+  return new Error(`El edificio se ${verb}, pero sus unidades no: ${detail}. Reintenta la acción.`)
 }

@@ -2,10 +2,11 @@
 
 import { useEffect, useState } from 'react'
 import { useParams, useRouter } from 'next/navigation'
-import { ArrowLeft, AlertTriangle, Trash2, Check, ExternalLink, RefreshCw, Copy, Send, PenTool, Loader2, CheckCircle2, Clock, X } from 'lucide-react'
+import { ArrowLeft, AlertTriangle, Archive, Check, ExternalLink, RefreshCw, Copy, Send, PenTool, Loader2, CheckCircle2, Clock, X } from 'lucide-react'
 import { supabase } from '@/lib/supabase'
 import { formatCurrency, formatDate, daysUntil } from '@/lib/utils'
 import { useToast } from '@/components/Toast'
+import { ArchivedBadge } from '@/components/LifecycleActions'
 import Breadcrumbs from '@/components/Breadcrumbs'
 import { SkeletonDashboard } from '@/components/Skeleton'
 import StayOccupants from '@/components/StayOccupants'
@@ -22,7 +23,7 @@ export default function ContractDetailPage() {
   // sin FK (evita ambigüedad de embeds en PostgREST).
   const [payer, setPayer] = useState<{ name: string; phone: string | null; email: string | null; kind: string | null } | null>(null)
   const [loading, setLoading] = useState(true)
-  const [deleteOccupantTarget, setDeleteOccupantTarget] = useState(false)
+  const [archiveOccupantTarget, setArchiveOccupantTarget] = useState(false)
   const [saving, setSaving] = useState(false)
   const [driveFolderUrl, setDriveFolderUrl] = useState('')
   const [savingDrive, setSavingDrive] = useState(false)
@@ -41,7 +42,7 @@ export default function ContractDetailPage() {
     const [contractRes, paymentsRes] = await Promise.all([
       supabase
         .from('contracts')
-        .select('*, portal_token, portal_enabled, mifiel_document_id, signature_status, unit:units(number, floor, type), occupant:occupants(name, phone, email, rfc, razon_social, regimen_fiscal, cp_fiscal, email_factura, requiere_factura)')
+        .select('*, portal_token, portal_enabled, mifiel_document_id, signature_status, unit:units(number, floor, type), occupant:occupants(name, phone, email, rfc, razon_social, regimen_fiscal, cp_fiscal, email_factura, requiere_factura, archived_at)')
         .eq('id', contractId)
         .single(),
       supabase
@@ -118,13 +119,31 @@ export default function ContractDetailPage() {
     }
   }, [contract?.mifiel_document_id])
 
-  async function handleDeleteOccupant() {
+  // BAW-2 (#169): sin borrado físico. Antes esto hacía DELETE de `occupants`
+  // desde el navegador e ignoraba el error; ahora archiva vía /api/lifecycle
+  // (reversible, owner/admin) y solo sale de la ficha si el servidor confirmó.
+  async function handleArchiveOccupant() {
     if (!contract) return
     setSaving(true)
-    await supabase.from('occupants').delete().eq('id', contract.occupant_id)
-    setDeleteOccupantTarget(false)
-    setSaving(false)
-    router.push('/contracts')
+    try {
+      const res = await fetch('/api/lifecycle', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ entity: 'occupant', id: contract.occupant_id, action: 'archive' }),
+      })
+      const json = await res.json().catch(() => null)
+      if (!res.ok || !json?.success) {
+        toast.error(json?.error || `No se pudo archivar (${res.status})`)
+        return
+      }
+      toast.success('Inquilino archivado')
+      setArchiveOccupantTarget(false)
+      router.push('/contracts')
+    } catch {
+      toast.error('Error de red — intenta de nuevo')
+    } finally {
+      setSaving(false)
+    }
   }
 
   async function handleTogglePortal() {
@@ -147,7 +166,7 @@ export default function ContractDetailPage() {
   if (!contract) return <div className="text-gray-400 dark:text-gray-500">Contrato no encontrado.</div>
 
   const unit = contract.unit as { number: string; floor: number; type: string } | null
-  const occupant = contract.occupant as { name: string; phone?: string; email?: string; rfc?: string; razon_social?: string; regimen_fiscal?: string; cp_fiscal?: string; email_factura?: string; requiere_factura?: boolean } | null
+  const occupant = contract.occupant as { name: string; phone?: string; email?: string; rfc?: string; razon_social?: string; regimen_fiscal?: string; cp_fiscal?: string; email_factura?: string; requiere_factura?: boolean; archived_at?: string | null } | null
   const days = contract.end_date ? daysUntil(contract.end_date) : null
   const alertLevel = ['active', 'en_renovacion'].includes(contract.status)
     ? getAlertLevel(contract.end_date)
@@ -262,13 +281,18 @@ export default function ContractDetailPage() {
             <h3 className="text-sm font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
               Inquilino
             </h3>
-            <button
-              onClick={() => setDeleteOccupantTarget(true)}
-              title="Eliminar inquilino"
-              className="p-1.5 rounded-lg hover:bg-red-100 dark:hover:bg-red-900/30 text-red-600 dark:text-red-400 transition-colors"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-            </button>
+            {/* Ya archivado: no se ofrece archivar de nuevo (pisaría la fecha original). */}
+            {occupant?.archived_at ? (
+              <ArchivedBadge />
+            ) : (
+              <button
+                onClick={() => setArchiveOccupantTarget(true)}
+                title="Archivar inquilino"
+                className="p-1.5 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-800 text-gray-500 dark:text-gray-400 transition-colors"
+              >
+                <Archive className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
           <p className="text-gray-900 dark:text-white font-medium">{occupant?.name || '—'}</p>
           {occupant?.phone && <p className="text-sm text-gray-500 dark:text-gray-400">{occupant.phone}</p>}
@@ -767,27 +791,27 @@ export default function ContractDetailPage() {
       </div>
 
       {/* Delete Occupant Confirmation */}
-      {deleteOccupantTarget && (
+      {archiveOccupantTarget && (
         <div className="modal-wrap">
           <div className="card modal-panel w-full max-w-md">
-            <h2 className="text-lg font-bold text-gray-900 dark:text-white mb-2">Eliminar inquilino</h2>
+            <h2 className="text-lg font-bold text-gray-900 dark:text-white mb-2">Archivar inquilino</h2>
             <p className="text-sm text-gray-500 dark:text-gray-400 mb-6">
-              ¿Eliminar a <strong className="text-gray-900 dark:text-white">{occupant?.name || '—'}</strong>? Esta acción no se puede deshacer y también eliminará contratos asociados.
+              ¿Archivar a <strong className="text-gray-900 dark:text-white">{occupant?.name || '—'}</strong>? Se ocultará de la operación pero conserva su historial, sus contratos y sus pagos. Puedes restaurarlo desde Contactos.
             </p>
             <div className="flex justify-end gap-3">
               <button
-                onClick={() => setDeleteOccupantTarget(false)}
+                onClick={() => setArchiveOccupantTarget(false)}
                 className="px-4 py-2 text-sm text-gray-400 hover:text-gray-200 transition-colors"
               >
                 Cancelar
               </button>
               <button
-                onClick={handleDeleteOccupant}
+                onClick={handleArchiveOccupant}
                 disabled={saving}
-                className="flex items-center gap-2 px-4 py-2 bg-red-600 hover:bg-red-700 text-white rounded-lg text-sm font-medium transition-colors disabled:opacity-50"
+                className="btn-primary flex items-center gap-2 px-4 py-2 text-sm disabled:opacity-50"
               >
-                <Trash2 className="w-4 h-4" />
-                Eliminar
+                <Archive className="w-4 h-4" />
+                {saving ? 'Archivando…' : 'Archivar'}
               </button>
             </div>
           </div>
