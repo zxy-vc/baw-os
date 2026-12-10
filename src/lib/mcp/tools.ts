@@ -381,9 +381,9 @@ export const MCP_TOOLS: McpToolDef[] = [
   },
 ]
 
-/** Misma regla que authenticateAgentRequest: el scope exacto o el comodín '*'. */
+/** Misma regla que authenticateAgentRequest: el scope exacto ('*' no es comodín, #175). */
 export function hasScope(granted: string[], scope: string): boolean {
-  return granted.includes(scope) || granted.includes('*')
+  return granted.includes(scope)
 }
 
 export function toolsForScopes(granted: string[]): McpToolDef[] {

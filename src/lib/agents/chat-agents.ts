@@ -7,11 +7,13 @@ import { ORG_ADMIN_ROLES } from '@/lib/admin-auth'
 
 /**
  * Quién puede DARLE ÓRDENES a un agente por chat. El conector relaya el chat
- * como instrucción humana (`x-baw-trigger: human`), así que lo reversible se
- * ejecuta sin aprobación con los scopes del agente (pagos, contratos,
- * inquilinos…). Si cualquier miembro pudiera escribir, un pm_viewer o un client
- * escalaría privilegios a través del agente. Por eso: solo owners/admins de la
- * org y platform admin. El resto de los miembros puede leer el historial.
+ * como instrucción humana (`x-baw-trigger: human` + `x-baw-interaction-id`),
+ * así que lo reversible se ejecuta sin aprobación con los scopes del agente
+ * (pagos, contratos, inquilinos…). Si cualquier miembro pudiera escribir, un
+ * pm_viewer o un client escalaría privilegios a través del agente. Por eso:
+ * solo owners/admins de la org y platform admin. El resto de los miembros puede
+ * leer el historial. La misma regla la revalida el servidor al aceptar la
+ * prueba humana de una escritura v1 (src/lib/agents/v1/human-proof.ts, #174).
  */
 export function canCommandAgents(caller: { isPlatformAdmin: boolean; role: string | null }): boolean {
   return caller.isPlatformAdmin || (!!caller.role && ORG_ADMIN_ROLES.includes(caller.role))

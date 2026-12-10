@@ -5,6 +5,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createServiceClient } from '@/lib/supabase'
 import { hashApiKey } from '@/lib/agents/auth'
+import { HUMAN_PROOF_CLAIM_PREFIX } from './human-proof'
 
 export interface IdempotencyContext {
   orgId: string
@@ -34,9 +35,12 @@ export async function checkIdempotency(
   req: NextRequest,
   ctx: IdempotencyContext,
   rawBody: string
-): Promise<IdempotencyHit | IdempotencyMiss | { conflict: true }> {
+): Promise<IdempotencyHit | IdempotencyMiss | { conflict: true } | { reserved: true }> {
   const key = req.headers.get('idempotency-key')?.trim()
   if (!key) return { hit: false, key: null, bodyHash: null }
+  // Prefijo reservado para los reclamos de prueba humana (#174): un cliente no
+  // puede leerlos, ocuparlos ni sobrescribirlos con su Idempotency-Key.
+  if (key.toLowerCase().startsWith(HUMAN_PROOF_CLAIM_PREFIX)) return { reserved: true }
 
   const bodyHash = await hashApiKey(rawBody) // SHA-256 helper reutilizado
 

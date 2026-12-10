@@ -9,7 +9,9 @@
 // probar que la petición la hizo Fran (un prompt inyectado podría decir que
 // sí), así que las escrituras reversibles quedan en REQUIRE_APPROVAL salvo que
 // la política del agente (agent_policies) diga otra cosa. Cuando llegue OAuth
-// (slice 2) se podrá distinguir a Fran y marcar 'human'.
+// (slice 2) se podrá distinguir a Fran y marcar 'human'. Aun así, v1Write
+// nunca acepta 'human' sin prueba verificable (x-baw-interaction-id, #174):
+// como el puente usa el mismo núcleo (withAuth), hereda esa regla.
 
 import { NextRequest } from 'next/server'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'

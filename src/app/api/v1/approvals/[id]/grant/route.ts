@@ -1,10 +1,10 @@
 // BaW OS v1 — POST /v1/approvals/:id/grant
 // Otorga aprobación humana a una acción pendiente y la ejecuta vía dispatcher.
-// Importante: este endpoint es para HUMANOS (autenticación supabase user, no
-// API key de agente). Lo exponemos también bajo /v1 para que herramientas de
-// admin lo invoquen con permisos elevados. Si se llama con API key de agente,
-// requerimos scope 'approvals:resolve' que solo se otorga a credenciales de
-// admin/supervisor.
+// Importante: exige 'approvals:resolve', y desde #175 ninguna credencial de
+// agente puede tenerlo (authenticateAgentRequest rechaza la credencial entera
+// y la migración 20261129010000 lo prohíbe en la BD). O sea: ningún agente
+// resuelve aprobaciones por aquí. Los humanos usan /api/admin/approvals/:id/*
+// con su sesión, o el botón de Discord.
 import { NextRequest, NextResponse } from 'next/server'
 import { v1Ok, v1Error } from '@/lib/agents/v1/responses'
 import { createServiceClient } from '@/lib/supabase'
