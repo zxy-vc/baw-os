@@ -424,6 +424,11 @@ BEGIN
   ) pk ON true
   WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p');
 
+  -- La PK de discord_approvers es compuesta. Cada ID de Discord sintético
+  -- identifica una sola fila de la fixture, incluso entre organizaciones.
+  UPDATE rls_test.tables SET pk_col = 'discord_user_id', pk_type = 'text'
+  WHERE tbl = 'discord_approvers' AND pk_col IS NULL;
+
   -- Alcance HEREDADO: tablas sin org ni FK a auth.users pero con una FK
   -- (obligatoria u opcional) a una tabla tenant (p.ej. solo unit_id → units).
   -- Exenciones explícitas: ninguna hoy (agrégalas aquí con su razón). Se repite
@@ -603,7 +608,9 @@ BEGIN
         v_expr := rls_test.scope_literal(p_tbl, p_org);
         IF v_expr IS NULL THEN sql := NULL; RETURN; END IF;   -- padre de alcance aún no sembrado
       ELSIF col.attname = t.pk_col THEN
-        pk := CASE WHEN t.pk_type = 'uuid' THEN gen_random_uuid()::text
+        pk := CASE WHEN p_tbl = 'discord_approvers' THEN
+                     ((CASE p_org WHEN 'A' THEN 100000 ELSE 200000 END) + p_variant)::text
+                   WHEN t.pk_type = 'uuid' THEN gen_random_uuid()::text
                    ELSE format('rls-%s-%s-%s', p_tbl, p_org, p_variant) END;
         v_expr := quote_literal(pk) || '::' || col.ftype;
       ELSIF col.fk_table IS NOT NULL
