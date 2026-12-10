@@ -30,7 +30,8 @@ const endpoints: Endpoint[] = [
     description: 'Verificar estado del sistema. Devuelve status y timestamp.',
     group: 'Sistema',
     curl: `curl -X GET "${BASE_URL}/api/health" \\
-  -H "x-api-key: YOUR_API_KEY"`,
+  -H "x-api-key: YOUR_API_KEY" \\
+  -H "x-baw-org-id: YOUR_ORG_UUID"`,
     response: `{
   "success": true,
   "data": {
@@ -49,7 +50,8 @@ const endpoints: Endpoint[] = [
       { name: 'type', type: 'string', required: false, description: 'Filtrar por tipo: apartment, studio, commercial, parking' },
     ],
     curl: `curl -X GET "${BASE_URL}/api/units?status=available" \\
-  -H "x-api-key: YOUR_API_KEY"`,
+  -H "x-api-key: YOUR_API_KEY" \\
+  -H "x-baw-org-id: YOUR_ORG_UUID"`,
     response: `{
   "success": true,
   "data": [
@@ -74,7 +76,8 @@ const endpoints: Endpoint[] = [
     description: 'Obtener detalle completo de una unidad por su ID, incluyendo contrato activo e inquilino.',
     group: 'Unidades',
     curl: `curl -X GET "${BASE_URL}/api/units/UUID_HERE" \\
-  -H "x-api-key: YOUR_API_KEY"`,
+  -H "x-api-key: YOUR_API_KEY" \\
+  -H "x-baw-org-id: YOUR_ORG_UUID"`,
     response: `{
   "success": true,
   "data": {
@@ -103,6 +106,7 @@ const endpoints: Endpoint[] = [
     ],
     curl: `curl -X POST "${BASE_URL}/api/units" \\
   -H "x-api-key: YOUR_API_KEY" \\
+  -H "x-baw-org-id: YOUR_ORG_UUID" \\
   -H "Content-Type: application/json" \\
   -d '{
     "number": "201",
@@ -135,7 +139,8 @@ const endpoints: Endpoint[] = [
       { name: 'status', type: 'string', required: false, description: 'Filtrar: active, overdue, expired, cancelled' },
     ],
     curl: `curl -X GET "${BASE_URL}/api/contracts?status=active" \\
-  -H "x-api-key: YOUR_API_KEY"`,
+  -H "x-api-key: YOUR_API_KEY" \\
+  -H "x-baw-org-id: YOUR_ORG_UUID"`,
     response: `{
   "success": true,
   "data": [
@@ -168,6 +173,7 @@ const endpoints: Endpoint[] = [
     ],
     curl: `curl -X POST "${BASE_URL}/api/contracts" \\
   -H "x-api-key: YOUR_API_KEY" \\
+  -H "x-baw-org-id: YOUR_ORG_UUID" \\
   -H "Content-Type: application/json" \\
   -d '{
     "unit_id": "uuid",
@@ -194,7 +200,8 @@ const endpoints: Endpoint[] = [
     description: 'Listar contratos activos en mora (pago vencido para el mes actual).',
     group: 'Contratos',
     curl: `curl -X GET "${BASE_URL}/api/contracts/overdue" \\
-  -H "x-api-key: YOUR_API_KEY"`,
+  -H "x-api-key: YOUR_API_KEY" \\
+  -H "x-baw-org-id: YOUR_ORG_UUID"`,
     response: `{
   "success": true,
   "data": [
@@ -215,7 +222,8 @@ const endpoints: Endpoint[] = [
     description: 'Obtener todos los pagos del mes actual, con detalle de contrato, unidad e inquilino.',
     group: 'Pagos',
     curl: `curl -X GET "${BASE_URL}/api/payments" \\
-  -H "x-api-key: YOUR_API_KEY"`,
+  -H "x-api-key: YOUR_API_KEY" \\
+  -H "x-baw-org-id: YOUR_ORG_UUID"`,
     response: `{
   "success": true,
   "data": [
@@ -249,6 +257,7 @@ const endpoints: Endpoint[] = [
     ],
     curl: `curl -X POST "${BASE_URL}/api/payments" \\
   -H "x-api-key: YOUR_API_KEY" \\
+  -H "x-baw-org-id: YOUR_ORG_UUID" \\
   -H "Content-Type: application/json" \\
   -d '{
     "contract_id": "uuid",
@@ -277,7 +286,8 @@ const endpoints: Endpoint[] = [
       { name: 'search', type: 'string', required: false, description: 'Buscar por nombre, email o teléfono' },
     ],
     curl: `curl -X GET "${BASE_URL}/api/contacts?search=juan" \\
-  -H "x-api-key: YOUR_API_KEY"`,
+  -H "x-api-key: YOUR_API_KEY" \\
+  -H "x-baw-org-id: YOUR_ORG_UUID"`,
     response: `{
   "success": true,
   "data": [
@@ -304,6 +314,7 @@ const endpoints: Endpoint[] = [
     ],
     curl: `curl -X POST "${BASE_URL}/api/contacts" \\
   -H "x-api-key: YOUR_API_KEY" \\
+  -H "x-baw-org-id: YOUR_ORG_UUID" \\
   -H "Content-Type: application/json" \\
   -d '{
     "name": "María López",
@@ -327,7 +338,8 @@ const endpoints: Endpoint[] = [
     description: 'Listar todas las reservaciones de amenidades.',
     group: 'Reservaciones',
     curl: `curl -X GET "${BASE_URL}/api/reservations" \\
-  -H "x-api-key: YOUR_API_KEY"`,
+  -H "x-api-key: YOUR_API_KEY" \\
+  -H "x-baw-org-id: YOUR_ORG_UUID"`,
     response: `{
   "success": true,
   "data": [
@@ -357,6 +369,7 @@ const endpoints: Endpoint[] = [
     ],
     curl: `curl -X POST "${BASE_URL}/api/reservations" \\
   -H "x-api-key: YOUR_API_KEY" \\
+  -H "x-baw-org-id: YOUR_ORG_UUID" \\
   -H "Content-Type: application/json" \\
   -d '{
     "occupant_id": "uuid",
@@ -385,7 +398,8 @@ const endpoints: Endpoint[] = [
       { name: 'priority', type: 'string', required: false, description: 'Filtrar: low, medium, high, critical' },
     ],
     curl: `curl -X GET "${BASE_URL}/api/incidents?status=open&priority=high" \\
-  -H "x-api-key: YOUR_API_KEY"`,
+  -H "x-api-key: YOUR_API_KEY" \\
+  -H "x-baw-org-id: YOUR_ORG_UUID"`,
     response: `{
   "success": true,
   "data": [
@@ -415,6 +429,7 @@ const endpoints: Endpoint[] = [
     ],
     curl: `curl -X POST "${BASE_URL}/api/incidents" \\
   -H "x-api-key: YOUR_API_KEY" \\
+  -H "x-baw-org-id: YOUR_ORG_UUID" \\
   -H "Content-Type: application/json" \\
   -d '{
     "title": "Fuga de agua en baño",
@@ -439,7 +454,8 @@ const endpoints: Endpoint[] = [
     description: 'Obtener gastos operativos del mes actual.',
     group: 'Gastos',
     curl: `curl -X GET "${BASE_URL}/api/gastos" \\
-  -H "x-api-key: YOUR_API_KEY"`,
+  -H "x-api-key: YOUR_API_KEY" \\
+  -H "x-baw-org-id: YOUR_ORG_UUID"`,
     response: `{
   "success": true,
   "data": [
@@ -469,6 +485,7 @@ const endpoints: Endpoint[] = [
     ],
     curl: `curl -X POST "${BASE_URL}/api/gastos" \\
   -H "x-api-key: YOUR_API_KEY" \\
+  -H "x-baw-org-id: YOUR_ORG_UUID" \\
   -H "Content-Type: application/json" \\
   -d '{
     "concept": "Servicio de limpieza",
@@ -639,11 +656,12 @@ export default function ApiDocsPage() {
           <h2 className="text-sm font-semibold text-amber-400">Autenticación</h2>
         </div>
         <p className="text-sm text-gray-400 [html.light_&]:text-gray-600">
-          Todos los endpoints requieren un API Key enviado en el header <code className="px-1.5 py-0.5 rounded bg-gray-800 [html.light_&]:bg-gray-100 font-mono text-xs text-amber-300 [html.light_&]:text-amber-700">x-api-key</code>.
+          Todos los endpoints requieren un API Key enviado en el header <code className="px-1.5 py-0.5 rounded bg-gray-800 [html.light_&]:bg-gray-100 font-mono text-xs text-amber-300 [html.light_&]:text-amber-700">x-api-key</code> y la organización sobre la que actúan en el header <code className="px-1.5 py-0.5 rounded bg-gray-800 [html.light_&]:bg-gray-100 font-mono text-xs text-amber-300 [html.light_&]:text-amber-700">x-baw-org-id</code> (UUID) o <code className="px-1.5 py-0.5 rounded bg-gray-800 [html.light_&]:bg-gray-100 font-mono text-xs text-amber-300 [html.light_&]:text-amber-700">x-baw-org-slug</code>. Sin organización explícita la respuesta es 400. La organización debe estar habilitada para el API Key; si no lo está, la respuesta es 403.
         </p>
         <div className="mt-3 rounded-lg bg-gray-950 [html.light_&]:bg-gray-50 p-3">
           <pre className="text-xs font-mono text-gray-300 [html.light_&]:text-gray-700">
 {`curl -H "x-api-key: YOUR_API_KEY" \\
+     -H "x-baw-org-id: YOUR_ORG_UUID" \\
      ${BASE_URL}/api/health`}
           </pre>
         </div>

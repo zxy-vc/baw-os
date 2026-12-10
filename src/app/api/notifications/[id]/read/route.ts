@@ -1,15 +1,20 @@
 // BaW OS — Mark Notification as Read
+//
+// BAW-2 (#72): solo integración. API key + org explícita validada por request.
+// Un evento de otra org responde 404.
 import { NextRequest } from 'next/server'
-import { createServiceClient, validateApiKey, unauthorized, apiError, apiOk, getOrgId } from '@/lib/api-auth'
+import { createServiceClient, apiError, apiOk } from '@/lib/api-auth'
+import { requireIntegrationCaller } from '@/lib/integration-auth'
 
 export async function PATCH(
   request: NextRequest,
   { params }: { params: { id: string } }
 ) {
-  if (!validateApiKey(request)) return unauthorized()
+  const caller = await requireIntegrationCaller(request)
+  if (!caller.ok) return caller.response
+  const { orgId } = caller
 
   const supabase = createServiceClient()
-  const orgId = getOrgId()
 
   const { data, error } = await supabase
     .from('webhook_events')
@@ -17,8 +22,9 @@ export async function PATCH(
     .eq('id', params.id)
     .eq('org_id', orgId)
     .select()
-    .single()
+    .maybeSingle()
 
   if (error) return apiError(error.message, 500)
+  if (!data) return apiError('Notification not found', 404)
   return apiOk(data)
 }

@@ -1,20 +1,26 @@
+// BaW OS — Gastos API
+//
+// BAW-2 (#72): GET y POST son de integración (API key + org explícita validada
+// por request). El DELETE lo usan la página /gastos (sesión de un miembro) y las
+// integraciones: con API key ya no cae a "la org más antigua"
+// (`getOrgIdAsync()`), exige org explícita. El POST usa lista blanca de campos.
 import { NextRequest } from 'next/server'
+import { createServiceClient, apiError, apiOk } from '@/lib/api-auth'
 import {
-  validateApiKey,
-  createServiceClient,
-  unauthorized,
-  apiError,
-  apiOk,
-  getOrgId,
-  getOrgIdAsync,
-} from '@/lib/api-auth'
-import { requireMemberCaller } from '@/lib/admin-auth'
+  requireIntegrationCaller,
+  requireSessionOrIntegrationCaller,
+  pickAllowedFields,
+  rejectForeignRefs,
+} from '@/lib/integration-auth'
+import { EXPENSE_FIELDS } from '@/lib/legacy-fields'
 import { logEvent } from '@/lib/webhooks'
 
 export async function GET(request: NextRequest) {
-  if (!validateApiKey(request)) return unauthorized()
+  const caller = await requireIntegrationCaller(request)
+  if (!caller.ok) return caller.response
+  const { orgId } = caller
+
   const supabase = createServiceClient()
-  const orgId = getOrgId()
   const { searchParams } = new URL(request.url)
 
   const now = new Date()
@@ -45,14 +51,23 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
-  if (!validateApiKey(request)) return unauthorized()
+  const caller = await requireIntegrationCaller(request, { withBody: true })
+  if (!caller.ok) return caller.response
+  const { orgId } = caller
+
+  const picked = pickAllowedFields(caller.body, EXPENSE_FIELDS)
+  if (!picked.ok) return picked.response
+  const values = picked.values
+
   const supabase = createServiceClient()
-  const orgId = getOrgId()
-  const body = await request.json()
+  const rejected = await rejectForeignRefs(supabase, orgId, [
+    { table: 'units', id: values.unit_id as string | undefined, field: 'unit_id' },
+  ])
+  if (rejected) return rejected
 
   const { data, error } = await supabase
     .from('expenses')
-    .insert({ ...body, org_id: orgId })
+    .insert({ ...values, org_id: orgId })
     .select()
     .single()
 
@@ -61,18 +76,12 @@ export async function POST(request: NextRequest) {
 }
 
 export async function DELETE(request: NextRequest) {
-  // Doble plano de auth (mismo patrón que PR #134): API key (agentes/legacy)
-  // o sesión de un miembro de la org (la página /gastos llama sin API key —
-  // antes este DELETE siempre devolvía 401 desde la UI). En ambos casos el
-  // delete queda acotado a la org del caller (antes borraba cross-org por id).
-  let orgId: string
-  if (validateApiKey(request)) {
-    orgId = await getOrgIdAsync()
-  } else {
-    const caller = await requireMemberCaller()
-    if (!caller.ok) return unauthorized(caller.message)
-    orgId = caller.orgId
-  }
+  // Doble plano de auth: sesión de un miembro de la org (la página /gastos) o
+  // API key + org explícita. En ambos casos el delete queda acotado a la org
+  // del caller.
+  const caller = await requireSessionOrIntegrationCaller(request)
+  if (!caller.ok) return caller.response
+  const { orgId } = caller
 
   const supabase = createServiceClient()
   const { searchParams } = new URL(request.url)
@@ -80,15 +89,18 @@ export async function DELETE(request: NextRequest) {
   const id = searchParams.get('id')
   if (!id) return apiError('id query param is required')
 
-  const { error } = await supabase
+  const { data: deleted, error } = await supabase
     .from('expenses')
     .delete()
     .eq('id', id)
     .eq('org_id', orgId)
+    .select('id')
 
   if (error) return apiError(error.message, 500)
+  // Antes respondía "deleted" aunque el id no existiera o fuera de otra org.
+  if (!deleted?.length) return apiError('Expense not found', 404)
 
-  await logEvent('expense.deleted', { expense_id: id })
+  await logEvent('expense.deleted', { expense_id: id }, 'api', orgId)
 
   return apiOk({ deleted: id })
 }

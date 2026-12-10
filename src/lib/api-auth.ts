@@ -21,26 +21,21 @@ export function createServiceClient() {
 }
 
 // ────────────────────────────────────────────────────────────────────────────
-// Sprint 4 / S4-1: getOrgId() y getOrgIdAsync() están DEPRECATED.
+// BAW-2 (#72): aquí YA NO hay resolución de org.
 //
-// La nueva fuente única de verdad para resolver org_id es `resolveOrgId()` en
-// `src/lib/org-context.ts`, que lee la sesión del usuario y devuelve la org
-// activa según membership + cookie `baw_active_org_id`.
+// Este módulo tenía `getOrgId()`, `getOrgIdAsync()` y `setActiveOrgId()`: un
+// cache global en memoria del proceso ("la última org vista", o la más antigua,
+// o `BAW_FALLBACK_ORG_ID`). Con 2+ tenants el request de una org podía operar
+// sobre otra. Se eliminó al migrar su último uso.
 //
-// Las funciones aquí permanecen como **shim de compatibilidad** mientras se
-// migran las ~43 APIs legacy. Cualquier código nuevo debe importar de
-// `@/lib/org-context` en su lugar.
-//
-// Comportamiento legacy (mantener exacto para no romper APIs en producción):
-//  - getOrgId() sync: cache TTL → fallback env
-//  - getOrgIdAsync(): primera org por created_at
-//  - setActiveOrgId(): inyección manual desde flow de onboarding
+// La org de un request se resuelve SIEMPRE por request:
+//  - sesión de usuario → `resolveOrgId()` (`src/lib/org-context.ts`) o
+//    `requireMemberCaller()` / `requireAdminCaller()` (`src/lib/admin-auth.ts`);
+//  - integración con API key → `requireIntegrationCaller()`
+//    (`src/lib/integration-auth.ts`): org explícita validada, obligatoria;
+//  - agentes → la org de su credencial (`src/lib/agents/auth.ts`).
+// No reintroducir estado de org a nivel de módulo.
 // ────────────────────────────────────────────────────────────────────────────
-
-const FALLBACK_ORG_ID = process.env.BAW_FALLBACK_ORG_ID || ''
-let cachedOrgId: string | null = null
-let cachedAt = 0
-const CACHE_TTL_MS = 60_000
 
 export function unauthorized(message = 'Unauthorized') {
   return NextResponse.json(
@@ -60,57 +55,14 @@ export function apiOk<T>(data: T) {
   return NextResponse.json({ success: true, data })
 }
 
+/**
+ * ¿El request trae la API key global (`BAWOS_API_KEY`)? Es una credencial de
+ * plataforma: NO identifica tenant. Las rutas no la usan directo; pasan por
+ * `requireIntegrationCaller()`, que además exige una org explícita.
+ */
 export function validateApiKey(request: NextRequest): boolean {
   const apiKey = request.headers.get('x-api-key')
   const expected = process.env.BAWOS_API_KEY
   if (!expected || !apiKey) return false
   return timingSafeEqualStr(apiKey, expected)
-}
-
-/**
- * Sync getter usado por las APIs legacy.  Devuelve el último org_id
- * resuelto en cache, o el fallback de env si está vacío.  La primera vez
- * que el proceso arranca regresa el fallback hasta que getOrgIdAsync()
- * caliente el cache.
- */
-export function getOrgId(): string {
-  if (cachedOrgId && Date.now() - cachedAt < CACHE_TTL_MS) {
-    return cachedOrgId
-  }
-  return FALLBACK_ORG_ID
-}
-
-/**
- * Async getter que resuelve dinámicamente la primera organization
- * disponible usando service-role.  Las nuevas APIs deben usar esta versión.
- * Las APIs legacy pueden llamarla puntualmente para calentar el cache.
- */
-export async function getOrgIdAsync(): Promise<string> {
-  if (cachedOrgId && Date.now() - cachedAt < CACHE_TTL_MS) {
-    return cachedOrgId
-  }
-  try {
-    const supabase = createServiceClient()
-    const { data, error } = await supabase
-      .from('organizations')
-      .select('id')
-      .order('created_at', { ascending: true })
-      .limit(1)
-      .maybeSingle()
-    if (error || !data?.id) return FALLBACK_ORG_ID
-    cachedOrgId = data.id
-    cachedAt = Date.now()
-    return data.id
-  } catch {
-    return FALLBACK_ORG_ID
-  }
-}
-
-/**
- * Permite que el flow de onboarding inyecte el org_id recién creado al
- * cache para que las APIs legacy lo recojan inmediatamente.
- */
-export function setActiveOrgId(orgId: string) {
-  cachedOrgId = orgId
-  cachedAt = Date.now()
 }

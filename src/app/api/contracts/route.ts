@@ -1,21 +1,27 @@
 // BaW OS — Contracts API (Tier 2 Agent Interface)
+//
+// BAW-2 (#72): GET y POST son de integración. API key + org explícita validada
+// por request (antes: `getOrgId()`, la org cacheada en el proceso). La unidad y
+// el ocupante se leen dentro de la org (sin embed). El POST usa lista blanca de
+// campos y valida que las referencias sean de la org.
 import { NextRequest } from 'next/server'
-import { createServiceClient, validateApiKey, unauthorized, apiError, apiOk, getOrgId } from '@/lib/api-auth'
+import { createServiceClient, apiError, apiOk } from '@/lib/api-auth'
 import { requireAdminCaller } from '@/lib/admin-auth'
+import { requireIntegrationCaller, pickAllowedFields, rejectForeignRefs, readError } from '@/lib/integration-auth'
+import { attachInOrg, prepareEmbeds, CONTRACT_EMBEDS } from '@/lib/org-scoped-embed'
+import { CONTRACT_FIELDS } from '@/lib/legacy-fields'
 import { logEvent } from '@/lib/webhooks'
 
 export async function GET(request: NextRequest) {
-  if (!validateApiKey(request)) return unauthorized()
+  const caller = await requireIntegrationCaller(request)
+  if (!caller.ok) return caller.response
+  const { orgId } = caller
 
   const supabase = createServiceClient()
-  const orgId = getOrgId()
   const { searchParams } = new URL(request.url)
   const status = searchParams.get('status')
 
-  let query = supabase
-    .from('contracts')
-    .select('*, unit:units(*), occupant:occupants(*)')
-    .eq('org_id', orgId)
+  let query = supabase.from('contracts').select('*').eq('org_id', orgId)
 
   if (status === 'active') {
     query = query.eq('status', 'active')
@@ -29,39 +35,67 @@ export async function GET(request: NextRequest) {
   const { data, error } = await query.order('created_at', { ascending: false })
   if (error) return apiError(error.message, 500)
 
+  let contracts = data || []
   if (status === 'overdue') {
-    const now = new Date()
-    const currentDay = now.getDate()
-    const overdue = (data || []).filter((c: { payment_day: number }) => c.payment_day < currentDay)
-    return apiOk(overdue)
+    const currentDay = new Date().getDate()
+    contracts = contracts.filter((c: { payment_day: number }) => c.payment_day < currentDay)
   }
 
-  return apiOk(data)
+  try {
+    return apiOk(await attachInOrg(supabase, orgId, contracts, CONTRACT_EMBEDS))
+  } catch (e) {
+    return apiError(e instanceof Error ? e.message : 'Error', 500)
+  }
 }
 
 export async function POST(request: NextRequest) {
-  if (!validateApiKey(request)) return unauthorized()
+  const caller = await requireIntegrationCaller(request, { withBody: true })
+  if (!caller.ok) return caller.response
+  const { orgId } = caller
+
+  const picked = pickAllowedFields(caller.body, CONTRACT_FIELDS)
+  if (!picked.ok) return picked.response
+  const values = picked.values
 
   const supabase = createServiceClient()
-  const orgId = getOrgId()
-  const body = await request.json()
+  const rejected = await rejectForeignRefs(supabase, orgId, [
+    { table: 'units', id: values.unit_id as string | undefined, field: 'unit_id' },
+    { table: 'occupants', id: values.occupant_id as string | undefined, field: 'occupant_id' },
+    { table: 'occupants', id: values.payer_occupant_id as string | undefined, field: 'payer_occupant_id' },
+  ])
+  if (rejected) return rejected
+
+  // Unidad y ocupante se leen ANTES de insertar: tras el insert no queda
+  // ninguna lectura que pueda convertir un contrato ya creado en un 500.
+  let withChildren: Awaited<ReturnType<typeof prepareEmbeds>>
+  try {
+    withChildren = await prepareEmbeds(supabase, orgId, values, CONTRACT_EMBEDS)
+  } catch (e) {
+    return readError(e)
+  }
 
   const { data, error } = await supabase
     .from('contracts')
-    .insert({ ...body, org_id: orgId })
-    .select('*, unit:units(*), occupant:occupants(*)')
+    .insert({ ...values, org_id: orgId })
+    .select('*')
     .single()
 
   if (error) return apiError(error.message, 500)
 
-  await logEvent('contract.created', {
-    contract_id: data.id,
-    unit_id: body.unit_id,
-    occupant_id: body.occupant_id,
-    rent: body.rent,
-  })
+  await logEvent(
+    'contract.created',
+    {
+      contract_id: data.id,
+      unit_id: data.unit_id ?? null,
+      occupant_id: data.occupant_id ?? null,
+      // `rent` es la llave que lee la bandeja de notificaciones.
+      rent: data.monthly_amount ?? null,
+    },
+    'api',
+    orgId,
+  )
 
-  return apiOk(data)
+  return apiOk(withChildren(data))
 }
 
 // BAW-2: DELETE solo con sesión owner/admin de la org activa y acotado a esa

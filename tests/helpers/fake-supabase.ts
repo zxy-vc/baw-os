@@ -43,7 +43,8 @@ export function makeFakeSupabase(tables: Record<string, Row[]>) {
           : { data: null, error: { message: 'not found' } }
       }
       if (state.single === 'maybeSingle') return { data: rows[0] ?? null, error: null }
-      return { data: rows, error: null }
+      // `count` acompaña a las filas para select('*', { count: 'exact' }) sin head.
+      return { data: rows, count: rows.length, error: null }
     }
     const b = {
       select: (cols?: string, opts?: { count?: string; head?: boolean }) => {
@@ -73,6 +74,8 @@ export function makeFakeSupabase(tables: Record<string, Row[]>) {
       lte: () => b,
       limit: () => b,
       range: () => b,
+      // .or(...) (búsqueda por texto): no-op; no acota por org.
+      or: () => b,
       insert: (p: Row) => {
         state.op = 'insert'
         state.payload = p
