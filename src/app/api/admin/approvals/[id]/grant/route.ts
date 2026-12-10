@@ -4,7 +4,8 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createServiceClient } from '@/lib/supabase'
 import { requireAdminCaller } from '@/lib/admin-auth'
-import { dispatchApprovedAction } from '@/lib/agents/v1/dispatcher'
+import { dispatchApprovedAction, resolvePatchApproval } from '@/lib/agents/v1/dispatcher'
+import { patchApprovalColumns } from '@/lib/agents/v1/resource-approval'
 
 interface RouteContext {
   params: Promise<{ id: string }>
@@ -41,7 +42,7 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
   const supabase = createServiceClient()
   const { data: approval, error } = await supabase
     .from('agent_approvals')
-    .select('id, org_id, agent_id, action_type, payload, status, expires_at')
+    .select(patchApprovalColumns)
     .eq('id', id)
     .eq('org_id', auth.orgId)
     .maybeSingle()
@@ -58,6 +59,22 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
       { status: 404 }
     )
   }
+  const patch = resolvePatchApproval(supabase, approval, {
+    decision: 'grant', userId: auth.userId, note: body.resolution_note,
+  })
+  if (patch) {
+    const resolved = await patch
+    if (!resolved.ok) {
+      return NextResponse.json({
+        success: false, error: { code: 'resolution_failed', message: resolved.error },
+      }, { status: resolved.errorStatus ?? 500 })
+    }
+    return NextResponse.json({
+      success: true,
+      data: { approval_id: id, status: 'granted', action_type: approval.action_type, result: resolved.result },
+    })
+  }
+
   if (approval.status !== 'pending') {
     return NextResponse.json(
       {
