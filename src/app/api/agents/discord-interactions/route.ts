@@ -18,6 +18,8 @@ import { NextRequest, NextResponse } from 'next/server'
 import { createServiceClient } from '@/lib/supabase'
 import { verifyDiscordRequest } from '@/lib/agents/discord-verify'
 import { getAgentDisplayName } from '@/lib/agents/attribution'
+import { isPatchApprovalAction, resolvePatchApproval } from '@/lib/agents/v1/dispatcher'
+import { patchApprovalColumns } from '@/lib/agents/v1/resource-approval'
 import { denyPendingApproval, executeApprovalGrant } from '@/lib/agents/v1/approval-execution'
 
 export const runtime = 'nodejs'
@@ -279,7 +281,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
 
         const { data: approval, error: loadError } = await supabase
           .from('agent_approvals')
-          .select('org_id')
+          .select(patchApprovalColumns)
           .eq('id', approvalId)
           .maybeSingle()
 
@@ -299,6 +301,22 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
           return ephemeralMessage(unauthorized)
         }
         if (!approver) return ephemeralMessage(unauthorized)
+
+        if (isPatchApprovalAction(approval.action_type)) {
+          const defaultOrgId = process.env.DISCORD_DEFAULT_ORG_ID
+          if (orgId !== defaultOrgId || approval.agent_id !== resolveAgentId(interaction)) {
+            return ephemeralMessage('⚠️ Aprobación no encontrada.')
+          }
+          const dispatch = await resolvePatchApproval(supabase, approval, { decision: action, discordUserId })
+          if (!dispatch?.ok) return ephemeralMessage(`⚠️ ${dispatch?.error ?? 'No se pudo resolver la aprobación.'}`)
+          return NextResponse.json({
+            type: InteractionResponseType.UPDATE_MESSAGE,
+            data: {
+              content: action === 'grant' ? '✅ Solicitud **aprobada** y ejecutada.' : '❌ Solicitud **denegada**.',
+              components: [],
+            },
+          })
+        }
 
         if (action === 'deny') {
           // Solo si sigue pendiente (#182): previene doble-click y no pisa un

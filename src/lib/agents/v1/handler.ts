@@ -27,6 +27,8 @@ import {
   idempotencyInProgressResponse,
   persistIdempotency,
   releaseIdempotency,
+  runIdempotentWrite,
+  type ResourceWriteGuard,
   type IdempotencyMiss,
 } from './idempotency'
 import {
@@ -47,6 +49,7 @@ export interface V1HandlerCtx {
 export interface V1WriteHandlerCtx<TBody = unknown> extends V1HandlerCtx {
   body: TBody
   classification: ResolvedClassification
+  markWriteStarted?: ResourceWriteGuard['markStarted']
   /**
    * Cuando classification === 'AUTO' y la acción es exitosa, llamar a
    * recordAction para auditar. Si is REQUIRE_APPROVAL, la acción se difiere
@@ -141,20 +144,22 @@ export function v1Read(opts: {
  */
 export function v1Write<TBody = Record<string, unknown>>(opts: {
   scopes: string[]
-  actionType: string
+  actionType: string | ((body: TBody) => string)
   endpoint: string // p.ej. '/v1/incidents'
   method?: 'POST' | 'PATCH' | 'PUT' | 'DELETE'
   /**
    * Validador opcional del body. Lanza v1Error si inválido.
    */
-  validate?: (body: unknown) => TBody
+  validate?: (body: unknown, req: NextRequest) => TBody
+  beforeApproval?: (ctx: V1HandlerCtx & { body: TBody }) => Promise<NextResponse | null>
+  guardIdempotency?: boolean
   /**
    * Handler que ejecuta la acción cuando ya está autorizada (AUTO o approval granted).
    */
   handler: (ctx: V1WriteHandlerCtx<TBody>) => Promise<NextResponse>
 }): V1Route {
   const method = opts.method || 'POST'
-  return asV1Route(opts.scopes, async (auth, req) => {
+  const run = async (auth: AgentAuthResult, req: NextRequest, guard?: ResourceWriteGuard) => {
     // Parse body
     let rawBody = ''
     let parsed: unknown = {}
@@ -167,12 +172,14 @@ export function v1Write<TBody = Record<string, unknown>>(opts: {
 
     let body: TBody
     try {
-      body = opts.validate ? opts.validate(parsed) : (parsed as TBody)
+      body = opts.validate ? opts.validate(parsed, req) : (parsed as TBody)
     } catch (e) {
-      const msg = e instanceof Error ? e.message : 'invalid body'
+      const msg = guard ? 'El cuerpo contiene campos o valores fuera del contrato del PATCH'
+        : e instanceof Error ? e.message : 'invalid body'
       return v1Error('invalid_body', msg, 400)
     }
 
+    const actionType = typeof opts.actionType === 'function' ? opts.actionType(body) : opts.actionType
     const idCtx = {
       orgId: auth.orgId,
       agentId: auth.agentId,
@@ -188,7 +195,9 @@ export function v1Write<TBody = Record<string, unknown>>(opts: {
     }
 
     // Idempotency: reserva atómica de la clave ANTES de cualquier efecto (#190).
-    const idem = await checkIdempotency(req, idCtx, rawBody)
+    const idem = guard
+      ? { hit: false as const, key: null, bodyHash: null, reservationId: null }
+      : await checkIdempotency(req, idCtx, rawBody)
     if ('conflict' in idem) return idempotencyConflictResponse()
     if ('reserved' in idem) {
       return v1Error('invalid_idempotency_key', 'Idempotency-Key uses a reserved prefix', 400)
@@ -249,16 +258,27 @@ export function v1Write<TBody = Record<string, unknown>>(opts: {
       const runInput = () =>
         ({
           endpoint: opts.endpoint,
-          action_type: opts.actionType,
+          action_type: actionType,
           trigger_source: triggerSource,
           ...(humanInteractionId ? { human_interaction_id: humanInteractionId } : {}),
         }) as Record<string, unknown>
 
+      const approvalScope = {
+        id: guard?.id, org_id: auth.orgId, agent_id: auth.agentId,
+        credential_id: auth.credentialId, action_type: actionType,
+      }
+      const readApproval = async () => {
+        const { data, error } = await createServiceClient().from('agent_approvals')
+          .select('id, expires_at, status').match(approvalScope).maybeSingle()
+        if (error) throw error
+        return data
+      }
+      let approval = guard?.resumingApproval ? await readApproval() : null
       // Classifier
-      let classification = await resolveActionClassification(
+      let classification = approval ? null : await resolveActionClassification(
         auth.orgId,
         auth.agentId,
-        opts.actionType,
+        actionType,
         triggerSource
       )
 
@@ -268,7 +288,7 @@ export function v1Write<TBody = Record<string, unknown>>(opts: {
       // verificación y el reclamo). Si algo falla, la acción vuelve a lo que era
       // antes de la excepción humana —REQUIRE_APPROVAL, la única clasificación
       // que esa excepción baja— sin volver a consultar la política.
-      if (classification.source === 'human_initiated' && humanProof) {
+      if (!guard?.resumingApproval && classification?.source === 'human_initiated' && humanProof) {
         const claimed = await claimHumanProof(idCtx, humanProof)
         const recheck = claimed ? await verifyHumanTrigger(auth, req) : null
         if (!claimed || !recheck?.ok || recheck.claimKey !== humanProof.claimKey) {
@@ -282,33 +302,69 @@ export function v1Write<TBody = Record<string, unknown>>(opts: {
         }
       }
 
-      if (classification.classification === 'DISABLED') {
+      if (classification?.classification === 'DISABLED') {
         return finish(v1Disabled(), false)
       }
 
-      // REQUIRE_APPROVAL → encolar y devolver 202
-      if (classification.classification === 'REQUIRE_APPROVAL') {
+      // REQUIRE_APPROVAL → encolar y devolver 202. Un reintento retoma el encolado previo.
+      if (!classification || classification.classification === 'REQUIRE_APPROVAL' || guard?.resumingApproval) {
         const supabase = createServiceClient()
-        effectStarted = true
-        const { data: approval, error: insertErr } = await supabase
-          .from('agent_approvals')
-          .insert({
-            org_id: auth.orgId,
-            agent_id: auth.agentId,
-            credential_id: auth.credentialId,
-            action_type: opts.actionType,
-            resource_type: opts.actionType.split('.')[0],
-            payload: body as object,
-            reason: (req.headers.get('x-baw-reason') || '').slice(0, 500) || null,
-          })
-          .select('id, expires_at')
-          .single()
-        if (insertErr || !approval) {
-          return finish(
-            v1Error('approval_enqueue_failed', insertErr?.message || 'failed to enqueue approval', 500)
-          )
+        const preflight = () => opts.beforeApproval?.({ auth, req, body })
+        if (!approval) {
+          const rejection = await preflight()
+          if (rejection) return rejection
+          if (!guard?.resumingApproval) await guard?.markStarted('approval')
+          effectStarted = true
+          const { data, error } = await supabase.from('agent_approvals')
+            .insert({
+              ...(guard && { id: guard.id }),
+              org_id: auth.orgId,
+              agent_id: auth.agentId,
+              credential_id: auth.credentialId,
+              action_type: actionType,
+              resource_type: actionType.split('.')[0],
+              payload: body as object,
+              reason: (req.headers.get('x-baw-reason') || '').slice(0, 500) || null,
+            })
+            .select('id, expires_at, status')
+            .single()
+          // La PK del intento se conserva aunque se interrumpa el encolado.
+          approval = error || !data ? (guard ? await readApproval() : null) : data
+          if (!approval) {
+            return finish(v1Error(
+              'approval_enqueue_failed',
+              guard ? 'No se pudo confirmar la solicitud de aprobación' : error?.message || 'failed to enqueue approval',
+              500
+            ))
+          }
         }
-        return finish(v1Pending(approval.id as string, approval.expires_at as string))
+
+        if (guard && approval.status === 'canceled') {
+          return v1Error('approval_canceled', 'La solicitud de aprobación fue cancelada', 409)
+        }
+        if (guard && approval.status === 'pending') {
+          // El recurso puede haberse archivado entre la lectura y el INSERT.
+          const rejection = await preflight()
+          if (rejection) {
+            if (rejection.status < 500) {
+              const { data: canceled, error } = await supabase.from('agent_approvals')
+                .update({ status: 'canceled', resolved_at: new Date().toISOString() })
+                .match(approvalScope).eq('status', 'pending').select('id').maybeSingle()
+              if (error) throw error
+              if (!canceled) {
+                // Si otro resolutor reclamó la orden, confirma el estado antes de cerrar la clave.
+                const current = await readApproval()
+                if (current?.status === 'pending') {
+                  return v1Error('approval_in_progress', 'La solicitud cambió durante la cancelación', 503)
+                }
+              }
+            }
+            return rejection
+          }
+        }
+        const response = v1Pending(approval.id as string, approval.expires_at as string)
+
+        return finish(response)
       }
 
       // AUTO o LOG → ejecutar y auditar
@@ -337,6 +393,15 @@ export function v1Write<TBody = Record<string, unknown>>(opts: {
       }
 
       const recordAction: V1WriteHandlerCtx['recordAction'] = async (a) => {
+        if (guard) {
+          if (!a.entityType || !a.entityId) throw new Error('Falta el recurso de la auditoría')
+          return guard.record({
+            actionType: a.actionType,
+            entityType: a.entityType,
+            entityId: a.entityId,
+            fields: Object.keys(a.payload ?? {}).filter((field) => field !== 'id'),
+          })
+        }
         const runId = await ensureRun()
         if (!runId) return // si no hay run no podemos auditar (FK NOT NULL)
         await supabase.from('agent_actions').insert({
@@ -362,6 +427,7 @@ export function v1Write<TBody = Record<string, unknown>>(opts: {
           body,
           classification,
           recordAction,
+          markWriteStarted: guard?.markStarted,
         })
       } catch (e) {
         const msg = e instanceof Error ? e.message : 'handler error'
@@ -390,7 +456,24 @@ export function v1Write<TBody = Record<string, unknown>>(opts: {
       if (!effectStarted) await releaseIdempotency(idCtx, miss)
       throw e
     }
-  })
+  }
+  return asV1Route(opts.scopes, opts.guardIdempotency
+    ? async (auth, req) => {
+      if (
+        auth.scopes.includes('*') || auth.scopes.includes('approvals:resolve') ||
+        opts.scopes.some((scope) => !auth.scopes.includes(scope))
+      ) {
+        return v1Error('forbidden_scope', 'El PATCH requiere scopes explícitos de la credencial de agente', 403)
+      }
+      return runIdempotentWrite(req, {
+        orgId: auth.orgId,
+        agentId: auth.agentId,
+        credentialId: auth.credentialId,
+        endpoint: req.nextUrl.pathname.replace(/\/$/, ''),
+        method,
+      }, (guard) => run(auth, req, guard))
+    }
+    : run)
 }
 
 // Re-export para conveniencia

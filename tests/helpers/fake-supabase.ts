@@ -3,11 +3,16 @@
 // un join no filtra los hijos por org — cada salto debe ser su propia query.
 export type Row = Record<string, unknown>
 
+function matchesColumn(row: Row, key: string, expected: unknown) {
+  if (key === 'result->>claim') return (row.result as Row | null)?.claim === expected
+  return row[key] === expected
+}
+
 // `unique` (opcional): una clave única (compuesta) por tabla, p.ej.
 // { idempotency_keys: ['org_id', 'agent_id', 'idempotency_key'] }. Un insert
 // (no upsert) con los mismos valores falla con error 23505 y no inserta.
 // `evalRange` (opcional): gt/gte/lt/lte filtran de verdad (comparación directa,
-// sirve para timestamps ISO). Sin esta opción solo se evalúa gt para cadenas.
+// sirve para timestamps ISO). Sin esta opción solo se evalúan gt y lte para cadenas.
 export function makeFakeSupabase(
   tables: Record<string, Row[]>,
   opts: { unique?: Record<string, string[]>; evalRange?: boolean } = {}
@@ -26,6 +31,7 @@ export function makeFakeSupabase(
       // .select() (Prefer: return=representation); sin él, data es null.
       returning: false,
       upsert: false,
+      ignoreDuplicatesOn: [] as string[],
       range: null as [number, number] | null,
       alternatives: [] as Array<Array<(row: Row) => boolean>>,
     }
@@ -33,7 +39,7 @@ export function makeFakeSupabase(
       const all = tables[table] ?? []
       let rows = all.filter(
         (r) =>
-          state.filters.every(([k, v]) => r[k] === v) &&
+          state.filters.every(([k, v]) => matchesColumn(r, k, v)) &&
           state.inFilters.every(([k, vs]) => vs.includes(r[k])) &&
           state.isFilters.every(([k, v]) => r[k] === v) &&
           state.alternatives.every((clauses) => clauses.some((matches) => matches(r))) &&
@@ -51,7 +57,19 @@ export function makeFakeSupabase(
           cols &&
           all.some((r) => cols.every((c) => state.payload?.[c] != null && r[c] === state.payload?.[c]))
         if (dup) return { data: null, error: { code: '23505', message: `duplicate key value (${cols.join(', ')})` } }
-        const row = { id: `new-${table}`, ...state.payload }
+        const now = Date.now()
+        const defaults = table === 'agent_approvals' ? {
+          status: 'pending', requested_at: new Date(now).toISOString(),
+          expires_at: new Date(now + 86_400_000).toISOString(),
+          resolved_by: null, resolved_at: null, result: null,
+        } : {}
+        const row: Row = { id: `new-${table}`, ...defaults, ...state.payload }
+        if (table === 'agent_approvals' && state.payload?.id && all.some((r) => r.id === row.id)) {
+          return { data: null, error: { code: '23505' } }
+        }
+        if (state.ignoreDuplicatesOn.length && all.some((r) => state.ignoreDuplicatesOn.every((k) => r[k] === row[k]))) {
+          return { data: null, error: null }
+        }
         tables[table] = [...all, row]
         rows = [row]
       }
@@ -71,7 +89,7 @@ export function makeFakeSupabase(
       return { data: rows, count, error: null }
     }
     const range = (k: string, op: 'gt' | 'gte' | 'lt' | 'lte', v: unknown) => {
-      if (opts.evalRange || op === 'gt') state.rangeFilters.push([k, op, v])
+      if (opts.evalRange || op === 'gt' || op === 'lte') state.rangeFilters.push([k, op, v])
       return b
     }
     const b = {
@@ -93,6 +111,10 @@ export function makeFakeSupabase(
       // columna ausente NO cuenta como NULL (así un nombre mal escrito no pasa).
       is: (k: string, v: unknown) => {
         state.isFilters.push([k, v])
+        return b
+      },
+      match: (filters: Row) => {
+        state.filters.push(...Object.entries(filters))
         return b
       },
       order: () => b,
@@ -124,7 +146,8 @@ export function makeFakeSupabase(
         return b
       },
       // Basta para los usos actuales (cache de idempotencia): se comporta como insert.
-      upsert: (p: Row) => {
+      upsert: (p: Row, opts?: { onConflict?: string; ignoreDuplicates?: boolean }) => {
+        if (opts?.ignoreDuplicates) state.ignoreDuplicatesOn = opts.onConflict?.split(',') ?? []
         state.op = 'insert'
         state.upsert = true
         state.payload = p

@@ -3,6 +3,9 @@
 // Reusa el dispatcher de v1 vía executeApprovalGrant: una sola ejecución por aprobación (#182).
 import { NextRequest, NextResponse } from 'next/server'
 import { requireAdminCaller } from '@/lib/admin-auth'
+import { createServiceClient } from '@/lib/supabase'
+import { resolvePatchApproval } from '@/lib/agents/v1/dispatcher'
+import { patchApprovalColumns } from '@/lib/agents/v1/resource-approval'
 import { executeApprovalGrant } from '@/lib/agents/v1/approval-execution'
 
 interface RouteContext {
@@ -35,6 +38,42 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
       { success: false, error: { code: 'invalid_json', message: 'body must be JSON' } },
       { status: 400 }
     )
+  }
+
+  const supabase = createServiceClient()
+  const { data: approval, error } = await supabase
+    .from('agent_approvals')
+    .select(patchApprovalColumns)
+    .eq('id', id)
+    .eq('org_id', auth.orgId)
+    .maybeSingle()
+
+  if (error) {
+    return NextResponse.json(
+      { success: false, error: { code: 'query_error', message: error.message } },
+      { status: 500 }
+    )
+  }
+  if (!approval) {
+    return NextResponse.json(
+      { success: false, error: { code: 'not_found', message: 'approval not found' } },
+      { status: 404 }
+    )
+  }
+  const patch = resolvePatchApproval(supabase, approval, {
+    decision: 'grant', userId: auth.userId, note: body.resolution_note,
+  })
+  if (patch) {
+    const resolved = await patch
+    if (!resolved.ok) {
+      return NextResponse.json({
+        success: false, error: { code: 'resolution_failed', message: resolved.error },
+      }, { status: resolved.errorStatus ?? 500 })
+    }
+    return NextResponse.json({
+      success: true,
+      data: { approval_id: id, status: 'granted', action_type: approval.action_type, result: resolved.result },
+    })
   }
 
   // Una sola ejecución por aprobación (#182): reclamo atómico → dispatcher → auditoría.
