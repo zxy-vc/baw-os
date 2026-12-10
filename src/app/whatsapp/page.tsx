@@ -1,11 +1,16 @@
 'use client'
 
 import { useEffect, useState, useCallback } from 'react'
-import { MessageCircle, Send, Phone, Inbox, ChevronLeft, ChevronRight } from 'lucide-react'
+import { MessageCircle, Send, Inbox, ChevronLeft, ChevronRight } from 'lucide-react'
 import { supabase } from '@/lib/supabase'
 import { SkeletonTable } from '@/components/Skeleton'
 
 type NotifyType = 'mora_day1' | 'mora_day5' | 'mora_day10' | 'checkin' | 'contract_expiring'
+
+interface WhatsAppStatus {
+  configured: boolean
+  cobranza_enabled: boolean
+}
 
 interface AuditEntry {
   id: string
@@ -33,7 +38,7 @@ const PAGE_SIZE = 15
 
 export default function WhatsAppPage() {
   // ─── Connection status ───
-  const [connected, setConnected] = useState<boolean | null>(null)
+  const [status, setStatus] = useState<WhatsAppStatus | 'unavailable' | null>(null)
 
   // ─── Send notification form ───
   const [notifyType, setNotifyType] = useState<NotifyType>('mora_day1')
@@ -55,13 +60,18 @@ export default function WhatsAppPage() {
   const [receivedPage, setReceivedPage] = useState(0)
   const [receivedTotal, setReceivedTotal] = useState(0)
 
-  // Check connection
   useEffect(() => {
-    fetch('/api/whatsapp/send', { method: 'HEAD' })
-      .then(() => setConnected(true))
-      .catch(() => setConnected(false))
-    // Simple check: we just verify if the page loaded. Actual token check is server-side.
-    setConnected(true)
+    const controller = new AbortController()
+    fetch('/api/whatsapp/status', { signal: controller.signal })
+      .then((res) => {
+        if (!res.ok) throw new Error('WhatsApp status unavailable')
+        return res.json()
+      })
+      .then((data: WhatsAppStatus) => setStatus(data))
+      .catch(() => {
+        if (!controller.signal.aborted) setStatus('unavailable')
+      })
+    return () => controller.abort()
   }, [])
 
   // Fetch sent logs
@@ -145,22 +155,20 @@ export default function WhatsAppPage() {
         </div>
       </div>
 
-      {/* Section 1 — Connection Status */}
+      {/* Section 1 — WhatsApp Status */}
       <div className="card p-5">
-        <h2 className="text-sm font-semibold text-gray-200 [html.light_&]:text-gray-800 mb-3">Estado de conexión</h2>
-        <div className="flex items-center gap-4">
-          <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium ${
-            connected
-              ? 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400'
-              : 'bg-yellow-100 text-yellow-700 dark:bg-yellow-900/30 dark:text-yellow-400'
-          }`}>
-            <span className={`w-1.5 h-1.5 rounded-full ${connected ? 'bg-green-500' : 'bg-yellow-500'}`} />
-            {connected ? 'Conectado' : 'Sin credenciales'}
-          </span>
-          <span className="text-sm text-gray-400 [html.light_&]:text-gray-500 flex items-center gap-1.5">
-            <Phone className="w-3.5 h-3.5" />
-            +52 446 479 0229
-          </span>
+        <h2 className="text-sm font-semibold mb-3">Estado de WhatsApp</h2>
+        <div role="status" className="flex flex-wrap gap-x-4 gap-y-1 text-sm text-[var(--baw-muted)]">
+          {status === null ? (
+            <span>Consultando estado…</span>
+          ) : status === 'unavailable' ? (
+            <span>No se pudo consultar el estado</span>
+          ) : (
+            <>
+              <span>{status.configured ? 'WhatsApp configurado' : 'WhatsApp sin configurar'}</span>
+              <span>{status.cobranza_enabled ? 'Envío automático de cobranza habilitado' : 'Envío automático de cobranza deshabilitado'}</span>
+            </>
+          )}
         </div>
       </div>
 
