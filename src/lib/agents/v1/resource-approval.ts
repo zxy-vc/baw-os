@@ -97,7 +97,15 @@ export async function resolveResourceApproval(
     const proposal = approval.payload
     const { action: requestedAction, ...payload } = proposal
     if (requestedAction !== action_type) return failure(400, 'La acción no coincide con la aprobación')
-    const commit = await action.prepare({ db, orgId: org_id }, payload)
+    const commit = await action.prepare({ db, orgId: org_id }, payload).catch(async (error: unknown) => {
+      if (error instanceof ResourceError && error.status === 404 && (target === 'unit' || target === 'contract')) {
+        const { error: cancelError } = await db.from('agent_approvals').update({
+          status: 'canceled', resolved_at: new Date().toISOString(),
+        }).match(scope).eq('status', 'pending')
+        if (cancelError) throw cancelError
+      }
+      throw error
+    })
     const claim = crypto.randomUUID()
     const claimedAt = new Date().toISOString()
     const { data: claimed, error: claimError } = await db.from('agent_approvals').update({

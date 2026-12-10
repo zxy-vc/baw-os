@@ -357,9 +357,10 @@ describe('PATCH /v1/units/:id', () => {
     expect(approval).toMatchObject({
       org_id: 'org-a', action_type: body.action, payload: { id: A },
     })
-    expect((await executeApproval(approval, { ...body, id: B })).ok).toBe(false)
     expect((await executeApproval(approval, { ...body, id: A, action: metadata.action })).ok).toBe(false)
-    expect((await executeApproval(approval)).ok).toBe(true)
+    expect((await executeApproval(approval, { ...body, id: B })).status).toBe(404)
+    expect((await patch(body, A, { key: 'valid-approval' })).status).toBe(202)
+    expect((await executeApproval(approvalRows()[1])).ok).toBe(true)
     const { action, ...changes } = body
     expect(tables.units[0]).toMatchObject(changes)
     expect(tables.units[1]).toEqual({ id: B, org_id: 'org-b', archived_at: null })
@@ -399,8 +400,9 @@ describe('PATCH /v1/units/:id', () => {
     expect((await patch(metadata, A, { key: 'metadata' })).status).toBe(202)
     const approval = approvalRows()[0]
     expect((await executeApproval(approval, { id: A, status: 'occupied' })).ok).toBe(false)
-    expect((await executeApproval(approval, { ...metadata, id: B })).ok).toBe(false)
-    expect((await executeApproval(approval)).ok).toBe(true)
+    expect((await executeApproval(approval, { ...metadata, id: B })).status).toBe(404)
+    expect((await patch(metadata, A, { key: 'valid-approval' })).status).toBe(202)
+    expect((await executeApproval(approvalRows()[1])).ok).toBe(true)
   })
 })
 
@@ -433,9 +435,10 @@ describe('PATCH /v1/contracts/:id', () => {
     expect(approval).toMatchObject({
       org_id: 'org-a', action_type: 'contract.update', payload: { id: A },
     })
-    expect((await executeApproval(approval, { ...changes, id: B })).ok).toBe(false)
     expect((await executeApproval(approval, { id: A, signature_status: 'signed' })).ok).toBe(false)
-    expect((await executeApproval(approval)).ok).toBe(true)
+    expect((await executeApproval(approval, { ...changes, id: B })).status).toBe(404)
+    expect((await patch(changes, A, { key: 'valid-approval' })).status).toBe(202)
+    expect((await executeApproval(approvalRows()[1])).ok).toBe(true)
     expect(tables.contracts[0]).toMatchObject(changes)
     expect(tables.contracts[1]).toMatchObject({ monthly_amount: 1000, end_date: null, status: 'active' })
   })
@@ -490,6 +493,32 @@ describe('PATCH /v1/contracts/:id', () => {
     expect((await patch({ monthly_amount })).status).toBe(400)
     expect(approvalRows()).toHaveLength(0)
   })
+})
+
+it.each([
+  { table: 'units', patch: patchUnit, payload: { action: 'unit.update_status', status: 'maintenance' } },
+  { table: 'contracts', patch: patchContract, payload: { monthly_amount: 1200 } },
+])('cancela la aprobación de $table si el recurso se archiva antes de preparar el grant', async ({ table, patch, payload }) => {
+  const resource = { id: A, org_id: 'org-a', archived_at: null as string | null }
+  tables[table] = [resource]
+  const queued = await patch(request(`${table}/${A}`, payload))
+  expect(queued.status).toBe(202)
+  const id = (await queued.json()).data.approval_id
+  expect(approvalRows()).toMatchObject([{ id, status: 'pending', resolved_at: null }])
+
+  const db = fixture.db!
+  const from = db.from.bind(db)
+  const spy = vi.spyOn(db, 'from').mockImplementation((name) => {
+    if (name === 'agent_policies') resource.archived_at = '2026-01-01T00:00:00.000Z'
+    return from(name)
+  })
+  const grant = await human(grantAsHuman, id)
+  spy.mockRestore()
+
+  expect(grant.status).toBe(404)
+  expect(approvalRows()).toMatchObject([{ id, status: 'canceled', resolved_at: expect.any(String) }])
+  resource.archived_at = null
+  expect((await human(grantAsHuman, id)).status).toBe(409)
 })
 
 describe('resolución de aprobaciones de los PATCH', () => {
