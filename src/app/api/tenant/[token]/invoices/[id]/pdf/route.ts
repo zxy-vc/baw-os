@@ -10,6 +10,12 @@ const SUPABASE_URL = process.env.NEXT_PUBLIC_SUPABASE_URL!
 const SUPABASE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY ||
   process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
 
+// Autorización en vivo: sin caché de datos de Next (los fetch de supabase-js
+// la usan por defecto) para que deshabilitar/archivar/rotar el token surta
+// efecto de inmediato.
+export const dynamic = 'force-dynamic'
+export const revalidate = 0
+
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const NO_STORE = { 'Cache-Control': 'private, no-store' }
 

@@ -17,20 +17,24 @@ export async function invoicePdfResponse(
     )
   }
 
-  const res = await downloadInvoice(invoice.facturapi_id, 'pdf')
-  if (!res) {
-    return NextResponse.json(
+  const fail = () =>
+    NextResponse.json(
       { error: 'Error descargando PDF' },
       { status: 502, headers: extraHeaders }
     )
-  }
 
-  const body = await res.arrayBuffer()
-  return new NextResponse(body, {
-    headers: {
-      'Content-Type': 'application/pdf',
-      'Content-Disposition': `inline; filename="factura-${invoiceId}.pdf"`,
-      ...extraHeaders,
-    },
-  })
+  try {
+    const res = await downloadInvoice(invoice.facturapi_id, 'pdf')
+    if (!res) return fail()
+    const body = await res.arrayBuffer()
+    return new NextResponse(body, {
+      headers: {
+        'Content-Type': 'application/pdf',
+        'Content-Disposition': `inline; filename="factura-${invoiceId}.pdf"`,
+        ...extraHeaders,
+      },
+    })
+  } catch {
+    return fail()
+  }
 }
