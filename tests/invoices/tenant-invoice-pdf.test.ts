@@ -18,8 +18,12 @@ vi.mock('@supabase/supabase-js', () => ({
   createClient: () => ({
     from(table: string) {
       const filters: [string, unknown][] = []
+      let selected = '*'
       const b = {
-        select: () => b,
+        select: (cols?: string) => {
+          selected = cols ?? '*'
+          return b
+        },
         // Como PostgREST: `eq` nunca casa NULL (col = NULL no es true); `is` solo se usa para NULL.
         eq: (k: string, v: unknown) => (
           filters.push([k, v]),
@@ -31,9 +35,14 @@ vi.mock('@supabase/supabase-js', () => ({
           const rows = (h.tables[table] ?? []).filter((r) =>
             filters.every(([k, v]) => (v === null ? (r[k] ?? null) === null : r[k] === v)),
           )
+          // Solo devuelve las columnas pedidas, como PostgREST.
+          const pick = (r: Row) =>
+            selected === '*'
+              ? r
+              : Object.fromEntries(selected.split(',').map((c) => [c.trim(), r[c.trim()]]))
           return Promise.resolve(
             rows.length === 1
-              ? { data: rows[0], error: null }
+              ? { data: pick(rows[0]), error: null }
               : { data: null, error: { message: 'not found' } },
           )
         },
@@ -117,6 +126,8 @@ describe('GET /api/tenant/[token]/invoices/[id]/pdf', () => {
     const faltante = await call(TOK1, INV_MISSING)
     expect(faltante.status).toBe(404)
     expect(await faltante.json()).toEqual(await ajena.json())
+    expect(faltante.headers.get('Cache-Control')).toBe('private, no-store')
+    expect(ajena.headers.get('Cache-Control')).toBe('private, no-store')
   })
 
   it('factura propia con org distinta a la del contrato → 404', async () => {
