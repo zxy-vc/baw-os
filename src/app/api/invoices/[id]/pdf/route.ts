@@ -4,7 +4,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createServiceClient } from '@/lib/api-auth'
 import { requireMemberCaller } from '@/lib/admin-auth'
-import { downloadInvoice } from '@/lib/facturapi'
+import { invoicePdfResponse } from '@/lib/invoice-pdf'
 
 export async function GET(
   request: NextRequest,
@@ -27,23 +27,5 @@ export async function GET(
     return NextResponse.json({ error: 'Factura no encontrada' }, { status: 404 })
   }
 
-  if (!invoice.facturapi_id || invoice.facturapi_id.startsWith('mock_')) {
-    return NextResponse.json(
-      { error: 'No disponible en modo prueba' },
-      { status: 404 }
-    )
-  }
-
-  const res = await downloadInvoice(invoice.facturapi_id, 'pdf')
-  if (!res) {
-    return NextResponse.json({ error: 'Error descargando PDF' }, { status: 502 })
-  }
-
-  const body = await res.arrayBuffer()
-  return new NextResponse(body, {
-    headers: {
-      'Content-Type': 'application/pdf',
-      'Content-Disposition': `inline; filename="factura-${params.id}.pdf"`,
-    },
-  })
+  return invoicePdfResponse(invoice, params.id)
 }
