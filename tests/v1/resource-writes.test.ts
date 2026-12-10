@@ -36,6 +36,7 @@ const A2 = '10000000-0000-4000-8000-000000000003'
 const TOKEN_A = 'sk_test_agent_org_a'
 const TOKEN_B = 'sk_test_agent_org_b'
 const AGENT = 'test-agent'
+const DISCORD_USER = '111111111111111111'
 let tables: Record<string, Row[]>
 
 afterEach(() => vi.unstubAllEnvs())
@@ -55,6 +56,7 @@ beforeEach(async () => {
     }))),
     agent_policies: ['org-a', 'org-b'].map((org_id) => ({ org_id, agent_id: AGENT, autonomy_level: 2 })),
     contracts: [],
+    discord_approvers: [{ org_id: 'org-a', discord_user_id: DISCORD_USER }],
     idempotency_keys: [],
     agent_approvals: [],
     agent_runs: [],
@@ -66,10 +68,11 @@ beforeEach(async () => {
 function request(
   path: string,
   body: unknown,
-  { token = TOKEN_A as string | null, key = 'request-1', trigger = 'auto', method = 'PATCH' } = {},
+  { token = TOKEN_A as string | null, key = 'request-1', trigger = 'auto', interactionId = '', method = 'PATCH' } = {},
 ) {
   const headers = new Headers({ 'content-type': 'application/json', 'x-baw-trigger': trigger })
   if (token) headers.set('authorization', `Bearer ${token}`)
+  if (interactionId) headers.set('x-baw-interaction-id', interactionId)
   if (key) headers.set('idempotency-key', key)
   return new NextRequest(`http://local/api/v1/${path}`, { method, headers, body: JSON.stringify(body) })
 }
@@ -444,7 +447,14 @@ describe('PATCH /v1/contracts/:id', () => {
   })
 
   it('respeta el origen humano y el override AUTO canónicos', async () => {
-    expect((await patch(changes, A, { trigger: 'human' })).status).toBe(200)
+    const interactionId = '10000000-0000-4000-8000-000000000004'
+    tables.org_members = [{ user_id: A2, org_id: 'org-a', role: 'pm_owner', is_active: true }]
+    tables.agent_interactions = [{
+      id: interactionId, agent_id: AGENT, org_id: 'org-a', channel: 'app',
+      interaction_type: 'chat_message', status: 'deferred', created_at: new Date().toISOString(),
+      created_by_user_id: A2,
+    }]
+    expect((await patch(changes, A, { trigger: 'human', interactionId })).status).toBe(200)
     tables.agent_policies[0].per_action = { 'contract.update': 'AUTO' }
     expect((await patch({ notes: 'Otro cambio' }, A, { key: 'override' })).status).toBe(200)
     expect(tables.agent_actions).toHaveLength(2)
@@ -568,9 +578,9 @@ describe('resolución de aprobaciones de los PATCH', () => {
     fixture.adminOrg = 'org-b'
     expect((await human(grantAsHuman, id)).status).toBe(404)
     expect((await human(denyAsHuman, id)).status).toBe(404)
-    tables.agent_credentials[1].scopes = ['approvals:read', 'approvals:resolve']
+    tables.agent_credentials[1].scopes = ['approvals:read']
     for (const [resolver, action] of [[grantAsAgent, 'grant'], [denyAsAgent, 'deny']] as const) {
-      expect((await resolver(request(`approvals/${id}/${action}`, {}, { token: TOKEN_B, method: 'POST' }))).status).toBe(404)
+      expect((await resolver(request(`approvals/${id}/${action}`, {}, { token: TOKEN_B, method: 'POST' }))).status).toBe(403)
     }
     const other = await listAsAgent(new NextRequest('http://local/api/v1/approvals', {
       headers: { authorization: `Bearer ${TOKEN_B}` },
@@ -661,7 +671,7 @@ describe('resolución de aprobaciones de los PATCH', () => {
     const res = await resolveViaDiscord(request('discord-interactions', {
       id: 'test-interaction', type: 3,
       data: { custom_id: legacy ? `baw:approval:${decision}:${id}` : `baw:${agent}:approval:${decision}:${id}` },
-      member: { user: { id: 'discord-user' } },
+      guild_id: 'test-guild', member: { user: { id: DISCORD_USER } },
     }, { method: 'POST' }))
     return await res.json()
   }
@@ -672,7 +682,7 @@ describe('resolución de aprobaciones de los PATCH', () => {
     expect(await clickDiscord('grant')).toMatchObject({ type: 7 })
     expect(await clickDiscord('grant')).toMatchObject({ type: 7 })
     expect(approval).toMatchObject({
-      status: 'granted', resolved_by_discord_user: 'discord-user', resolved_at: expect.any(String), result: { id: A },
+      status: 'granted', resolved_by_discord_user: DISCORD_USER, resolved_at: expect.any(String), result: { id: A },
     })
     expect(tables.units[0].base_rate_mxn).toBe(pricing.base_rate_mxn)
     expect(tables.agent_actions).toHaveLength(1)
@@ -681,7 +691,7 @@ describe('resolución de aprobaciones de los PATCH', () => {
   it('deniega desde Discord sin ejecutar el cambio', async () => {
     expect(await clickDiscord('deny')).toMatchObject({ type: 7 })
     expect(approval).toMatchObject({
-      status: 'denied', resolved_by_discord_user: 'discord-user', resolved_at: expect.any(String),
+      status: 'denied', resolved_by_discord_user: DISCORD_USER, resolved_at: expect.any(String),
     })
     expect(tables.units[0]).not.toHaveProperty('base_rate_mxn')
     expect(tables.agent_actions).toHaveLength(0)
