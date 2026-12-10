@@ -104,7 +104,9 @@ describe('Discord approvals', () => {
     vi.spyOn(db, 'from').mockImplementation((table) => {
       const query = from(table)
       if (table === 'agent_approvals') {
-        query.update = () => {
+        const update = query.update
+        query.update = (patch) => {
+          if (patch.status !== undefined) return update(patch)
           query.then = (resolve, reject) => Promise.resolve({
             data: null, error: { message: 'No se pudo guardar' },
           }).then(resolve, reject)
@@ -123,7 +125,7 @@ describe('Discord approvals', () => {
         components: [],
       },
     })
-    expect(tables.agent_approvals[0].status).toBe('pending')
+    expect(tables.agent_approvals[0].status).toBe('granted')
     expect(tables.incidents).toHaveLength(1)
     expect(tables.agent_runs[0].input).toMatchObject({
       approval_id: approvalId, resolved_by_discord_user: discordUserId,

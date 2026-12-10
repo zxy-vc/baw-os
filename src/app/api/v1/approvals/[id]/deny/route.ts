@@ -5,6 +5,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { v1Ok, v1Error } from '@/lib/agents/v1/responses'
 import { createServiceClient } from '@/lib/supabase'
 import { authenticateAgentRequest, agentAuthErrorResponse } from '@/lib/agents/auth'
+import { denyPendingApproval } from '@/lib/agents/v1/approval-execution'
 
 function extractId(req: NextRequest): string | null {
   const m = req.nextUrl.pathname.match(/\/v1\/approvals\/([^/]+)\/deny/)
@@ -40,14 +41,16 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     return v1Error('invalid_state', `approval is '${approval.status}', cannot deny`, 409)
   }
 
-  await supabase
-    .from('agent_approvals')
-    .update({
-      status: 'denied',
-      resolved_at: new Date().toISOString(),
-      resolution_note: bodyJson.resolution_note ?? null,
-    })
-    .eq('id', id)
+  // Solo si sigue pendiente (#182): no pisa un grant concurrente que ya la reclamó.
+  const denied = await denyPendingApproval({
+    approvalId: id,
+    orgId: auth.orgId,
+    resolutionNote: bodyJson.resolution_note ?? null,
+  })
+  if (denied === 'not_found') return v1Error('not_found', `approval ${id} not found`, 404)
+  if (denied === 'not_pending') return v1Error('invalid_state', 'approval is no longer pending, cannot deny', 409)
+  if (denied === 'expired') return v1Error('expired', 'approval expired', 410)
+  if (denied === 'error') return v1Error('query_error', 'could not deny the approval; it may still be pending', 500)
 
   return v1Ok({
     approval_id: id,

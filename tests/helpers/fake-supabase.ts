@@ -9,9 +9,11 @@ export type Row = Record<string, unknown>
 // `unique` (opcional): una clave única (compuesta) por tabla, p.ej.
 // { idempotency_keys: ['org_id', 'agent_id', 'idempotency_key'] }. Un insert
 // (no upsert) con los mismos valores falla con error 23505 y no inserta.
+// `evalRange` (opcional): gt/gte/lt/lte filtran de verdad (comparación directa,
+// sirve para timestamps ISO). Por defecto siguen siendo no-op.
 export function makeFakeSupabase(
   tables: Record<string, Row[]>,
-  opts: { unique?: Record<string, string[]> } = {}
+  opts: { unique?: Record<string, string[]>; evalRange?: boolean } = {}
 ) {
   function from(table: string) {
     const state = {
@@ -19,6 +21,7 @@ export function makeFakeSupabase(
       filters: [] as [string, unknown][],
       inFilters: [] as [string, unknown[]][],
       isFilters: [] as [string, unknown][],
+      rangeFilters: [] as [string, 'gt' | 'gte' | 'lt' | 'lte', unknown][],
       payload: null as Row | null,
       single: null as null | 'single' | 'maybeSingle',
       countOnly: false,
@@ -33,7 +36,12 @@ export function makeFakeSupabase(
         (r) =>
           state.filters.every(([k, v]) => r[k] === v) &&
           state.inFilters.every(([k, vs]) => vs.includes(r[k])) &&
-          state.isFilters.every(([k, v]) => r[k] === v)
+          state.isFilters.every(([k, v]) => r[k] === v) &&
+          state.rangeFilters.every(([k, op, v]) => {
+            const a = r[k] as string | number
+            const b = v as string | number
+            return op === 'gt' ? a > b : op === 'gte' ? a >= b : op === 'lt' ? a < b : a <= b
+          })
       )
       if (state.op === 'insert') {
         const cols = opts.unique?.[table]
@@ -59,6 +67,10 @@ export function makeFakeSupabase(
       // `count` acompaña a las filas para select('*', { count: 'exact' }) sin head.
       return { data: rows, count: rows.length, error: null }
     }
+    const range = (k: string, op: 'gt' | 'gte' | 'lt' | 'lte', v: unknown) => {
+      if (opts.evalRange) state.rangeFilters.push([k, op, v])
+      return b
+    }
     const b = {
       select: (cols?: string, opts?: { count?: string; head?: boolean }) => {
         if (cols?.includes('(')) throw new Error(`fake supabase: embed no soportado en ${table}: ${cols}`)
@@ -81,10 +93,10 @@ export function makeFakeSupabase(
         return b
       },
       order: () => b,
-      gt: () => b,
-      gte: () => b,
-      lt: () => b,
-      lte: () => b,
+      gt: (k: string, v: unknown) => range(k, 'gt', v),
+      gte: (k: string, v: unknown) => range(k, 'gte', v),
+      lt: (k: string, v: unknown) => range(k, 'lt', v),
+      lte: (k: string, v: unknown) => range(k, 'lte', v),
       limit: () => b,
       range: () => b,
       // .or(...) (búsqueda por texto): no-op; no acota por org.

@@ -25,7 +25,32 @@ export interface DispatchResult {
   error?: string
   entityType?: string
   entityId?: string
+  /**
+   * Solo con ok:false. true = falla CONFIRMADA sin efecto (validación previa a
+   * escribir, acción no soportada, o la BD rechazó la sentencia con un SQLSTATE
+   * de datos/integridad/esquema). Ausente = resultado INCIERTO (p.ej. se perdió
+   * la respuesta de la BD tras un INSERT que pudo confirmarse): quien ejecuta
+   * la aprobación NO debe reintentarla sola (#182).
+   */
+  noEffect?: boolean
 }
+
+/**
+ * ¿La BD rechazó la sentencia (no se aplicó)? SQLSTATE clase 22 (datos),
+ * 23 (integridad) o 42 (sintaxis/esquema) solo llegan si Postgres evaluó y
+ * rechazó la sentencia. Un error de red o sin código es incierto.
+ */
+export function isDefinitiveDbError(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code
+  return typeof code === 'string' && /^(22|23|42)[0-9A-Z]{3}$/.test(code)
+}
+
+const failNoEffect = (error: string): DispatchResult => ({ ok: false, error, noEffect: true })
+const failInsert = (error: { message?: string } | null): DispatchResult => ({
+  ok: false,
+  error: error?.message || 'insert failed',
+  ...(isDefinitiveDbError(error) ? { noEffect: true } : {}),
+})
 
 export async function dispatchApprovedAction(ctx: DispatchContext): Promise<DispatchResult> {
   const supabase = createServiceClient()
@@ -44,7 +69,7 @@ export async function dispatchApprovedAction(ctx: DispatchContext): Promise<Disp
         { table: 'units', id: p.unit_id, field: 'unit_id' },
         { table: 'occupants', id: p.reported_by, field: 'reported_by' },
       ])
-      if (foreign) return { ok: false, error: `${foreign} no pertenece a esta organización` }
+      if (foreign) return failNoEffect(`${foreign} no pertenece a esta organización`)
       const { data, error } = await supabase
         .from('incidents')
         .insert({
@@ -61,7 +86,7 @@ export async function dispatchApprovedAction(ctx: DispatchContext): Promise<Disp
         })
         .select('id')
         .single()
-      if (error || !data) return { ok: false, error: error?.message || 'insert failed' }
+      if (error || !data) return failInsert(error)
       return { ok: true, result: { id: data.id }, entityType: 'incident', entityId: data.id as string }
     }
 
@@ -76,7 +101,7 @@ export async function dispatchApprovedAction(ctx: DispatchContext): Promise<Disp
         priority?: string
       }
       const bad = await checkTaskEntity(supabase, ctx.orgId, p.entity_type, p.entity_id)
-      if (bad) return { ok: false, error: bad }
+      if (bad) return failNoEffect(bad)
       const { data, error } = await supabase
         .from('tasks')
         .insert({
@@ -93,7 +118,7 @@ export async function dispatchApprovedAction(ctx: DispatchContext): Promise<Disp
         })
         .select('id')
         .single()
-      if (error || !data) return { ok: false, error: error?.message || 'insert failed' }
+      if (error || !data) return failInsert(error)
       return { ok: true, result: { id: data.id }, entityType: 'task', entityId: data.id as string }
     }
 
@@ -125,7 +150,7 @@ export async function dispatchApprovedAction(ctx: DispatchContext): Promise<Disp
         })
         .select('id')
         .single()
-      if (error || !data) return { ok: false, error: error?.message || 'insert failed' }
+      if (error || !data) return failInsert(error)
       return { ok: true, result: { id: data.id }, entityType: 'unit', entityId: data.id as string }
     }
 
@@ -146,7 +171,7 @@ export async function dispatchApprovedAction(ctx: DispatchContext): Promise<Disp
         .eq('id', p.contract_id)
         .eq('org_id', ctx.orgId)
         .maybeSingle()
-      if (!contract) return { ok: false, error: `contract ${p.contract_id} not found` }
+      if (!contract) return failNoEffect(`contract ${p.contract_id} not found`)
       const today = new Date().toISOString().split('T')[0]
       const { data, error } = await supabase
         .from('payments')
@@ -164,7 +189,7 @@ export async function dispatchApprovedAction(ctx: DispatchContext): Promise<Disp
         })
         .select('id')
         .single()
-      if (error || !data) return { ok: false, error: error?.message || 'insert failed' }
+      if (error || !data) return failInsert(error)
       return { ok: true, result: { id: data.id }, entityType: 'payment', entityId: data.id as string }
     }
 
@@ -200,7 +225,7 @@ export async function dispatchApprovedAction(ctx: DispatchContext): Promise<Disp
         })
         .select('id')
         .single()
-      if (error || !data) return { ok: false, error: error?.message || 'insert failed' }
+      if (error || !data) return failInsert(error)
       return { ok: true, result: { id: data.id }, entityType: 'occupant', entityId: data.id as string }
     }
 
@@ -219,7 +244,7 @@ export async function dispatchApprovedAction(ctx: DispatchContext): Promise<Disp
         { table: 'units', id: p.unit_id, field: 'unit_id' },
         { table: 'occupants', id: p.occupant_id, field: 'occupant_id' },
       ])
-      if (foreign) return { ok: false, error: `${foreign} no pertenece a esta organización` }
+      if (foreign) return failNoEffect(`${foreign} no pertenece a esta organización`)
       const { data, error } = await supabase
         .from('contracts')
         .insert({
@@ -235,7 +260,7 @@ export async function dispatchApprovedAction(ctx: DispatchContext): Promise<Disp
         })
         .select('id')
         .single()
-      if (error || !data) return { ok: false, error: error?.message || 'insert failed' }
+      if (error || !data) return failInsert(error)
       return { ok: true, result: { id: data.id }, entityType: 'contract', entityId: data.id as string }
     }
 
@@ -262,17 +287,18 @@ export async function dispatchApprovedAction(ctx: DispatchContext): Promise<Disp
     case 'lifecycle.archive': {
       const p = ctx.payload as { entity?: LifecycleEntity; id?: string }
       if (!p.entity || !p.id || !(p.entity in ENTITY_TABLE)) {
-        return { ok: false, error: 'payload inválido: entity/id requeridos' }
+        return failNoEffect('payload inválido: entity/id requeridos')
       }
       // Scoping por org: el agente solo archiva entidades de su propia org.
       // Mismo chequeo que el handler directo de /v1/lifecycle, y archiveEntity
       // vuelve a filtrar por org en cada escritura (#177).
       try {
         if (!(await entityBelongsToOrg(supabase, p.entity, p.id, ctx.orgId))) {
-          return { ok: false, error: 'entidad no encontrada en esta organización' }
+          return failNoEffect('entidad no encontrada en esta organización')
         }
         await archiveEntity(supabase, p.entity, p.id, ctx.orgId)
       } catch (e) {
+        // Incierto: el archivado pudo aplicarse en parte.
         return { ok: false, error: e instanceof Error ? e.message : 'archive failed' }
       }
       return { ok: true, result: { archived: p.id }, entityType: p.entity, entityId: p.id }
@@ -285,16 +311,12 @@ export async function dispatchApprovedAction(ctx: DispatchContext): Promise<Disp
     case 'cfdi.emit':
     case 'contract.sign':
     case 'contract.terminate': {
-      return {
-        ok: false,
-        error: `Action '${ctx.actionType}' approval granted but executor not yet implemented (Fase 5)`,
-      }
+      return failNoEffect(
+        `Action '${ctx.actionType}' approval granted but executor not yet implemented (Fase 5)`
+      )
     }
 
     default:
-      return {
-        ok: false,
-        error: `No dispatcher registered for action_type='${ctx.actionType}'`,
-      }
+      return failNoEffect(`No dispatcher registered for action_type='${ctx.actionType}'`)
   }
 }

@@ -87,7 +87,8 @@ async function seed(credentials: Row[] = []) {
     agent_approvals: [],
     idempotency_keys: [],
   }
-  h.db = makeFakeSupabase(h.tables)
+  // Mismo UNIQUE que prod: la idempotencia v1 reserva la clave con un INSERT (#190).
+  h.db = makeFakeSupabase(h.tables, { unique: { idempotency_keys: ['org_id', 'agent_id', 'idempotency_key'] } })
 }
 
 const BASE = 'https://baw-os.test/api/mcp'
