@@ -85,7 +85,7 @@ Leyenda de «Resolver»: **INT** = solo integración (llave + org explícita). *
 |---|---|---|---|
 | `GET /api/reservations` | Integración. La UI usa Supabase. | INT | Columna de org: `organization_id` (ver sección 5). |
 | `POST /api/reservations` | Integración. | INT | `unit_id` debe ser de la org. |
-| `PATCH /api/reservations` | Integración. | INT | Lista blanca (antes `update({ ...updates })`). La unidad efectiva (la del body o la que ya tenía la reserva) debe ser de la org; si la reserva apunta a una unidad ajena responde 409 hasta que se corrija `unit_id`. |
+| `PATCH /api/reservations` | Integración. | INT | Lista blanca (antes `update({ ...updates })`). La unidad efectiva (la del body o la que ya tenía la reserva) debe ser de la org; si la reserva apunta a una unidad ajena responde 409 hasta que se corrija `unit_id`. En una reserva confirmada por Stripe no se pueden cambiar `payment_status` ni `amount_paid` (409, #195). |
 | `PATCH /api/reservations/[id]` | Integración. | INT | Igual. |
 
 ### Grupo 5 · Operación (tareas e incidencias)
@@ -111,7 +111,8 @@ Leyenda de «Resolver»: **INT** = solo integración (llave + org explícita). *
 | `POST /api/ancillary-assets` | Integración. | INT | Lista blanca. `building_id` debe ser de la org. |
 | `GET /api/ancillary-charges` | Integración. | INT | Contrato y activo leídos dentro de la org. |
 | `POST /api/ancillary-charges` | Integración. | INT | Lista blanca. `contract_id`, `asset_id`, `building_id` y `unit_id` deben ser de la org. |
-| `DELETE /api/ancillary-charges` | **UI** (`src/app/ancillary-charges/page.tsx:202`) e integración. | AMBOS | Igual que gastos. |
+| `DELETE /api/ancillary-charges` | Integración. La UI ya no lo llama: la página termina el cargo (status `ended`). | AMBOS | **Ya no borra** (#193): id propio → 409 con la alternativa (Terminado o Inactivo), id ajeno → 404. Mismo criterio que #166 y #185. |
+| `PATCH /api/ancillary-charges?id=` | **UI** (`src/lib/ancillary-charges-client.ts`, botón «Terminar») e integración. | AMBOS | Nuevo en #193: **solo da de baja** (`status` a `ended` o `inactive`); no reactiva. Miembro activo de la org activa, o llave + org explícita. La transición se condiciona al estado leído (409 si otro escritor lo cambió en medio). Sustituye a la escritura directa con el cliente de Supabase, cuya política RLS no exige membresía activa. |
 
 `DELETE /api/ancillary-assets` ya estaba en sesión owner/admin desde #166; no cambia.
 
@@ -119,7 +120,7 @@ Leyenda de «Resolver»: **INT** = solo integración (llave + org explícita). *
 
 | Endpoint | Quién lo llama | Resolver | Notas |
 |---|---|---|---|
-| `GET /api/notifications/unread-count` | **UI**: `src/components/AppShell.tsx:100` y `src/components/Sidebar.tsx:55`, cada 30 s. | AMBOS | Antes la UI recibía 401 siempre (no manda llave). |
+| `GET /api/notifications/unread-count` | **UI**: `AppShell` y `Sidebar`, cada 30 s, vía `src/lib/unread-count.ts`. | AMBOS | Antes la UI recibía 401 siempre (no manda llave). El badge además leía `count` en la raíz de la respuesta en vez de `data.count`; corregido en #192. |
 | `GET /api/notifications` | Integración. La bandeja de la UI lee `webhook_events` por Supabase (`src/app/notifications/page.tsx`). | INT | |
 | `PATCH /api/notifications/[id]/read` | Integración. | INT | Id de otra org → 404. |
 | `POST /api/notifications/mark-all-read` | Integración. | INT | |
@@ -140,8 +141,8 @@ Rutas de la lista del issue #72 que ya resolvían la org por sesión cuando empe
 
 | Endpoint | Quién lo llama | Resolver | Notas |
 |---|---|---|---|
-| `GET/POST /api/applications` | **UI** (`src/app/applications/page.tsx:55,84`). | SES (`requireMemberCaller`, desde `e0d1d7b`) | Pendiente aparte: `unit_id` del POST no se valida contra la org, y las lecturas traen la unidad por embed (`unit:units(...)`), sin filtro de org en el hijo. |
-| `GET/PATCH /api/applications/[id]` | **UI** (`src/app/applications/[id]/page.tsx:48,71,95`). | SES | Mismo pendiente. |
+| `GET/POST /api/applications` | **UI** (`src/app/applications/page.tsx:55,84`). | SES (`requireMemberCaller`, desde `e0d1d7b`) | Resuelto en #194: el POST valida `unit_id` contra la org y las lecturas traen la unidad con su propio filtro de org (sin embed). |
+| `GET/PATCH /api/applications/[id]` | **UI** (`src/app/applications/[id]/page.tsx:48,71,95`). | SES | Igual (#194). |
 | `DELETE /api/contracts`, `/api/contacts`, `/api/incidents`, `/api/ancillary-assets` | **UI** (`maintenance/page.tsx:108`, `ancillary-assets/page.tsx:167`). | SES owner/admin (#166) | |
 | `POST /api/ledger` | — | SES con `finance.record_receipt` (#166) | |
 
@@ -176,7 +177,7 @@ Las rutas de reservas y el conteo de `GET /api/contacts` ya usaban `organization
 3. **Referencias de otra org → 404.** Un `unit_id`, `occupant_id`, `contract_id`, `building_id` o `asset_id` que no sea de la org se rechaza antes de escribir.
 4. **Hijos de otra org → `null`.** Donde antes venía un embed (`unit`, `occupant`, `contract`, `building`, `asset`), si el hijo no es de la org llega `null`.
 5. **Id inexistente o de otra org → 404** en los PATCH y en los DELETE de `gastos` y `ancillary-charges`. Antes era 500 en los PATCH, y un «deleted» falso en esos DELETE.
-6. **Lecturas antes de escribir.** Cada POST y PATCH valida y lee todo lo que necesita antes de escribir. Si una de esas lecturas previas falla, responde 500 y no guarda nada; si una referencia del body tiene formato inválido, responde 400. Después de una escritura confirmada no queda ninguna lectura que pueda devolver 500.
+6. **Lecturas antes de escribir.** Cada POST y PATCH valida y lee todo lo que necesita antes de escribir. Si una de esas lecturas previas falla, responde 500 y no guarda nada; si una referencia del body tiene formato inválido (no es un UUID, cadena vacía, `0`, `false`, un objeto), responde 400 que nombra el campo. `null` y el campo ausente siguen significando «sin referencia». Una excepción: `POST /api/applications` (ruta de sesión, no legacy) sigue tratando `unit_id: ''` como «sin unidad», porque así lo manda su formulario; `0`, `false` y demás valores que no son un id sí responden 400. Después de una escritura confirmada no queda ninguna lectura que pueda devolver 500.
    **Esto no hace idempotentes los POST.** Si lo que falla es la escritura misma, o se pierde su respuesta, el resultado es desconocido: hay que conciliar antes de repetir (por ejemplo, buscar el pago por su referencia). Eso ya era así en `main`.
 7. **Ediciones concurrentes → 409.** El PATCH de reservas y el de pagos solo escriben si la fila sigue apuntando a la unidad o al contrato que se leyó y validó. Si otro escritor lo cambió en medio, no se guarda nada.
 
@@ -184,8 +185,9 @@ Las rutas de reservas y el conteo de `GET /api/contacts` ya usaban `organization
 
 - **La llave global sigue siendo una credencial de plataforma**, no una por tenant. Este PR le quita la ambigüedad (la org ya no depende del estado del proceso) y la ata a una lista: `BAWOS_API_KEY_ORG_IDS`. Está cerrada por defecto: sin esa variable, los endpoints de este mapa responden 403 a la llave. Dos límites: con varias orgs en la lista, quien tenga la llave elige cualquiera de ellas en cada request; y `/api/mora` no consulta la lista (siguiente punto). El paso final del plan de BAW-2 sigue siendo retirar la llave y dejar solo `/api/v1`.
 - **`/api/mora`** tiene su propio camino legacy (`validateLegacyApiKey` + `?org_id=` obligatorio, `src/app/api/mora/route.ts:22-41`). No usa el cache global y no está en este PR. Con la misma llave lee la mora de la org que se le indique, sin pasar por `BAWOS_API_KEY_ORG_IDS`.
-- **Datos de pago de una reserva confirmada por Stripe.** `payment_status` y `amount_paid` se pueden editar por `PATCH /api/reservations` con la llave, igual que en `main`. No hay ninguna regla que distinga una reserva manual de una conciliada por checkout. Es una decisión de negocio pendiente.
-- **`applications`**: ver «Ya migrados» en la sección 4.
+- **Datos de pago de una reserva confirmada por Stripe**: resuelto en #195 para las reservas con la columna `stripe_checkout_session_id` poblada. `PATCH /api/reservations` responde 409 si intenta cambiar `payment_status` o `amount_paid`. La captura manual sigue en las reservas sin checkout. No cubre: `total_price` ni `price_per_night`; las ediciones que la UI hace por el cliente de Supabase; ni las reservas anteriores a la migración `20261014010000` que solo llevan la sesión de Stripe en `notes`.
+- **`applications`**: resuelto en #194; ver «Ya migrados» en la sección 4.
+- **Escrituras directas por el cliente de Supabase.** Varias páginas editan con el cliente del navegador, bajo las políticas RLS de cada tabla. La de `ancillary_charges` aísla por org pero no exige membresía activa y permite también DELETE. #193 cierra la ruta HTTP de borrado y pasa «Terminar» al servidor; la edición del resto de los campos del cargo sigue por el cliente de Supabase. Endurecer esas políticas es una migración.
 - **Sin transacciones.** Las comprobaciones previas y la escritura no son atómicas. El update condicionado cubre que la reserva o el pago cambien de unidad o de contrato en medio; no cubre que una unidad cambie de org entre la validación y la escritura (estas rutas no permiten cambiar `org_id`). Una garantía completa necesita una RPC transaccional o FKs compuestas `(org_id, id)`, igual que #169.
-- **Borrado físico de `ancillary_charges`** (`DELETE /api/ancillary-charges`): `payments.ancillary_charge_id` lo referencia con `ON DELETE SET NULL`. Es la misma clase de problema que #169 y necesita la misma solución de fondo (migración). Aquí solo queda acotado a la org del caller.
+- **Borrado físico de `ancillary_charges`**: resuelto en #193. `DELETE /api/ancillary-charges` ya no borra (`payments.ancillary_charge_id` lo referencia con `ON DELETE SET NULL`). El borrado físico de verdad sigue necesitando la solución de fondo de #169 (migración).
 - **`/api-docs`** describe campos que no existen en el esquema (`base_rent`, `rent`, `deposit`, `concept`, `vendor`). Este PR solo corrige la sección de autenticación.

@@ -49,7 +49,7 @@ export function seedTables(): Tables {
       { id: 'bld-b', org_id: ORG_B, name: 'ZZ-B Torre' },
     ],
     units: [
-      { id: 'unit-a', org_id: ORG_A, number: 'A-101', type: 'LTR', status: 'occupied', building_id: 'bld-a' },
+      { id: 'unit-a', org_id: ORG_A, number: 'A-101', floor: 1, type: 'LTR', status: 'occupied', building_id: 'bld-a' },
       { id: 'unit-a2', org_id: ORG_A, number: 'A-102', type: 'STR', status: 'available', building_id: 'bld-a' },
       { id: 'unit-b', org_id: ORG_B, number: 'ZZ-B-201', type: 'LTR', status: 'occupied', building_id: 'bld-b' },
     ],
@@ -71,10 +71,10 @@ export function seedTables(): Tables {
     ],
     // reservations usa organization_id (no org_id).
     reservations: [
-      { id: 'res-a', organization_id: ORG_A, unit_id: 'unit-a', guest_name: 'Ana', guest_email: 'ana@a.test', check_in: '2026-12-01', check_out: '2026-12-05', status: 'confirmed' },
-      { id: 'res-b', organization_id: ORG_B, unit_id: 'unit-b', guest_name: 'ZZ-B huésped', guest_email: 'beto@zz-b.test', check_in: '2026-12-01', check_out: '2026-12-05', status: 'confirmed' },
+      { id: 'res-a', organization_id: ORG_A, unit_id: 'unit-a', guest_name: 'Ana', guest_email: 'ana@a.test', check_in: '2026-12-01', check_out: '2026-12-05', status: 'confirmed', stripe_checkout_session_id: null },
+      { id: 'res-b', organization_id: ORG_B, unit_id: 'unit-b', guest_name: 'ZZ-B huésped', guest_email: 'beto@zz-b.test', check_in: '2026-12-01', check_out: '2026-12-05', status: 'confirmed', stripe_checkout_session_id: null },
       // Reserva de A sobre una unidad de B.
-      { id: 'res-a-xunit', organization_id: ORG_A, unit_id: 'unit-b', guest_name: 'Alma', guest_email: 'alma@a.test', check_in: '2026-12-10', check_out: '2026-12-12', status: 'confirmed' },
+      { id: 'res-a-xunit', organization_id: ORG_A, unit_id: 'unit-b', guest_name: 'Alma', guest_email: 'alma@a.test', check_in: '2026-12-10', check_out: '2026-12-12', status: 'confirmed', stripe_checkout_session_id: null },
     ],
     tasks: [
       { id: 'task-a', org_id: ORG_A, title: 'Tarea A', status: 'pending', priority: 'normal' },
@@ -111,6 +111,12 @@ export function seedTables(): Tables {
       { id: 'ev-a2', org_id: ORG_A, event_type: 'incident.opened', payload: {}, read: false },
       { id: 'ev-a-read', org_id: ORG_A, event_type: 'incident.opened', payload: {}, read: true },
       { id: 'ev-b', org_id: ORG_B, event_type: 'payment.received', payload: { note: 'ZZ-B evento' }, read: false },
+    ],
+    tenant_applications: [
+      { id: 'app-a', org_id: ORG_A, unit_id: 'unit-a', status: 'draft', token: 'tok-a', notes: null },
+      { id: 'app-b', org_id: ORG_B, unit_id: 'unit-b', status: 'draft', token: 'tok-b', notes: 'ZZ-B expediente' },
+      // Aplicación de A ligada a una unidad de B (lo que el POST dejaba crear).
+      { id: 'app-a-xunit', org_id: ORG_A, unit_id: 'unit-b', status: 'submitted', token: 'tok-ax', notes: null },
     ],
     audit_log: [],
     whatsapp_notifications: [],
@@ -165,6 +171,7 @@ export interface TrackedQuery {
   columns?: string
   eq: [string, unknown][]
   in: [string, unknown[]][]
+  is: [string, unknown][]
 }
 
 export interface Tracked {
@@ -196,7 +203,7 @@ export function trackedDb(tables: Tables): Tracked {
   const from = (table: string) => {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const b = fake.from(table) as any
-    const q: TrackedQuery = { table, op: 'select', eq: [], in: [] }
+    const q: TrackedQuery = { table, op: 'select', eq: [], in: [], is: [] }
     queries.push(q)
     let projection: string[] | null = null
     for (const op of ['insert', 'update', 'delete', 'upsert'] as const) {
@@ -221,6 +228,11 @@ export function trackedDb(tables: Tables): Tracked {
     b.in = (k: string, vs: unknown[]) => {
       q.in.push([k, vs])
       return isIn(k, vs)
+    }
+    const isNull = b.is
+    b.is = (k: string, v: unknown) => {
+      q.is.push([k, v])
+      return isNull(k, v)
     }
     const then = b.then
     b.then = (res: (v: unknown) => unknown, rej: (e: unknown) => unknown) => {
@@ -258,6 +270,8 @@ export interface GuardCtx {
   loginAs: (userId: string | null, activeOrg?: string) => void
   /** true si el endpoint también acepta sesión (entonces no se prueba «sesión → 401»). */
   acceptsSession?: boolean
+  /** Status de una llamada válida. Default 200 (p.ej. 409 en un borrado deshabilitado). */
+  successStatus?: number
 }
 
 /**
@@ -342,7 +356,7 @@ export function integrationGuards(ctx: GuardCtx) {
     ctx.loginAs(null)
     const res = await ctx.call({ key: LEGACY_KEY, extraBody: { org_id: ORG_A } })
     if (lastRequestMethod() === 'GET') return
-    expect(res.status).toBe(200)
+    expect(res.status).toBe(ctx.successStatus ?? 200)
   })
 
   it('org fuera de la lista de la llave → 403, exista o no (misma respuesta, sin consultarla)', async () => {
@@ -423,6 +437,28 @@ export function readFailureGuards(ctx: GuardCtx, readTables: string[], opts: { r
     expect(await res.text()).toMatch(/no se guardó nada/)
     expect(ctx.tables()).toEqual(before)
   })
+}
+
+/**
+ * #196 · Una referencia del body con un valor que no puede ser un id (cadena
+ * vacía, 0, false, {}) → 400 que nombra el campo, sin llegar a escribir. Antes
+ * esos valores se saltaban la validación y la base respondía 500. `null` sigue
+ * siendo válido en los campos opcionales («sin referencia»).
+ */
+export function refFormatGuards(ctx: GuardCtx, fields: string[]) {
+  it.each(fields.flatMap((f) => [[f, ''], [f, '  '], [f, 0], [f, false], [f, {}]] as [string, unknown][]))(
+    '%s con valor inválido (%j) → 400 que nombra el campo, nada guardado',
+    async (field, value) => {
+      ctx.loginAs(null)
+      const before = snapshot(ctx.tables())
+      ctx.db().queries.length = 0
+      const res = await ctx.call({ ...asOrg(ORG_A), extraBody: { [field]: value } })
+      expect(res.status).toBe(400)
+      expect(await res.text()).toContain(field)
+      expect(ctx.tables()).toEqual(before)
+      expect(ctx.db().queries.filter((q) => q.op !== 'select')).toEqual([])
+    },
+  )
 }
 
 /** JSON de una respuesta, comprobando de paso que no trae nada de la org B. */

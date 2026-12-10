@@ -1,7 +1,7 @@
 'use client'
 
 import { usePathname, useRouter } from 'next/navigation'
-import { useEffect, useState, useCallback } from 'react'
+import { useEffect, useState } from 'react'
 import Link from 'next/link'
 import { Search, Bell } from 'lucide-react'
 import Sidebar from '@/components/Sidebar'
@@ -14,6 +14,7 @@ import ChatDock from '@/components/ChatDock'
 import ContractAlertsBanner from '@/components/ContractAlertsBanner'
 import BawGrid from '@/components/BawGrid'
 import { findSection } from '@/lib/navigation'
+import { startUnreadPolling } from '@/lib/unread-count'
 
 // Sprint 4 / S4-0 + S4-1.5: estos prefijos son rutas públicas con su propio
 // layout (sin sidebar, sin header). El match debe ser estricto —
@@ -95,20 +96,8 @@ function GlobalHeader({ pathname }: { pathname: string }) {
     return () => document.removeEventListener('keydown', onKeyDown)
   }, [router])
 
-  const fetchUnread = useCallback(async () => {
-    try {
-      const res = await fetch('/api/notifications/unread-count')
-      if (!res.ok) return
-      const data = await res.json()
-      setUnread(typeof data?.count === 'number' ? data.count : 0)
-    } catch {}
-  }, [])
-
-  useEffect(() => {
-    fetchUnread()
-    const interval = setInterval(fetchUnread, 30000)
-    return () => clearInterval(interval)
-  }, [fetchUnread])
+  // Sondeo cada 30 s; se reinicia en 0 al cambiar de compañía (ver unread-count.ts).
+  useEffect(() => startUnreadPolling(setUnread), [])
 
   return (
     // pl-16: la hamburguesa fija (left-3 + 44px) termina en 56px; con pl-14

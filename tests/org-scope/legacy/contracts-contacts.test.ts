@@ -13,6 +13,7 @@ import {
   snapshot,
   integrationGuards,
   readFailureGuards,
+  refFormatGuards,
   jsonWithoutB,
   type CallInit,
   trackedDb,
@@ -154,6 +155,7 @@ describe('POST /api/contracts', () => {
     contractsRoute.POST(buildRequest('POST', '/api/contracts', { body: valid, ...init }))
   integrationGuards(guardCtx(call))
   readFailureGuards(guardCtx(call), ['units', 'occupants'], { refTables: ['units', 'occupants'] })
+  refFormatGuards(guardCtx(call), ['unit_id', 'occupant_id', 'payer_occupant_id'])
 
   it('acepta TODOS los campos de la lista blanca', async () => {
     const all = {

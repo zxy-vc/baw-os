@@ -326,6 +326,8 @@ export async function rejectForeignRefs(
   orgId: string,
   refs: OrgRef[],
 ): Promise<NextResponse | null> {
+  const malformed = malformedRefField(refs)
+  if (malformed) return invalidRefFormat(malformed)
   try {
     const field = await findForeignRef(db, orgId, refs, { throwOnError: true })
     return field ? apiError(`${field} not found in this organization`, 404) : null
@@ -335,19 +337,40 @@ export async function rejectForeignRefs(
 }
 
 /**
+ * Primer campo cuyo id viene con un valor que no puede ser una referencia: una
+ * cadena vacía o algo que no es string (0, false, {}…). `findForeignRef` salta
+ * todo valor falsy, así que sin este chequeo esos valores llegaban hasta la
+ * escritura y la base respondía 500 (#196). `null` / ausente sí son válidos:
+ * significan «sin referencia».
+ */
+export function malformedRefField(refs: OrgRef[]): string | null {
+  for (const ref of refs) {
+    const id: unknown = ref.id
+    if (id === null || id === undefined) continue
+    if (typeof id !== 'string' || id.trim() === '') return ref.field
+  }
+  return null
+}
+
+/** 400 para una referencia con formato inválido; nombra el campo. */
+export function invalidRefFormat(field: string): NextResponse {
+  return apiError(`${field} inválido: debe ser un UUID`, 400)
+}
+
+/**
  * Error de una validación de referencia: un id con formato inválido es culpa
  * del caller (400, nombrando el campo); cualquier otro fallo es del servicio
  * (500). En ningún caso se escribió nada.
  */
 export function refError(e: unknown): NextResponse {
   if (e instanceof OrgRefQueryError && e.code === INVALID_TEXT_REPRESENTATION) {
-    return apiError(`${e.field} inválido: debe ser un UUID`, 400)
+    return invalidRefFormat(e.field)
   }
   return readError(e)
 }
 
 // PostgreSQL 22P02: "invalid input syntax for type uuid" y similares.
-const INVALID_TEXT_REPRESENTATION = '22P02'
+export const INVALID_TEXT_REPRESENTATION = '22P02'
 
 /**
  * 500 para una lectura que falló ANTES de escribir (nada quedó guardado).

@@ -4,6 +4,8 @@
 // y logEvent. Org A no lee ni escribe lo de org B.
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { NextRequest } from 'next/server'
+import { readFileSync } from 'node:fs'
+import path from 'node:path'
 import {
   ORG_A,
   ORG_B,
@@ -50,6 +52,13 @@ import * as readRoute from '@/app/api/notifications/[id]/read/route'
 import * as markAllRoute from '@/app/api/notifications/mark-all-read/route'
 import * as unreadRoute from '@/app/api/notifications/unread-count/route'
 import { logEvent } from '@/lib/webhooks'
+import {
+  unreadCountFromResponse,
+  fetchUnreadCount,
+  startUnreadPolling,
+  ACTIVE_ORG_CHANGED_EVENT,
+  ACTIVE_ORG_STORAGE_KEY,
+} from '@/lib/unread-count'
 
 let tables: Tables
 let tracked: Tracked
@@ -130,6 +139,280 @@ describe('GET /api/notifications/unread-count (UI con sesión + integración)', 
   it('API key válida + sesión de A, sin org explícita → 400', async () => {
     loginAs('u-owner-a')
     expect((await call({ key: LEGACY_KEY })).status).toBe(400)
+  })
+})
+
+describe('#192 · el badge lee el conteo que la ruta de verdad responde', () => {
+  const call = (init: CallInit) => unreadRoute.GET(buildRequest('GET', '/api/notifications/unread-count', init))
+  const SRC = path.resolve(__dirname, '../../../src')
+
+  it('contrato de punta a punta: lo que responde la ruta es lo que el badge muestra', async () => {
+    loginAs('u-viewer-a')
+    const json = await (await call({})).json()
+    // La forma real de la respuesta: el conteo va dentro de `data`, no en la raíz.
+    expect(json).toEqual({ success: true, data: { count: 2 } })
+    expect(json).not.toHaveProperty('count')
+    expect(unreadCountFromResponse(json)).toBe(2)
+  })
+
+  it('el conteo del badge es el de la org activa: A y B no se mezclan', async () => {
+    loginAs('u-owner-a')
+    expect(unreadCountFromResponse(await (await call({})).json())).toBe(2)
+    loginAs('u-owner-b')
+    expect(unreadCountFromResponse(await (await call({})).json())).toBe(1)
+    loginAs('u-multi', ORG_B)
+    expect(unreadCountFromResponse(await (await call({})).json())).toBe(1)
+  })
+
+  it('sin no leídos → 0', async () => {
+    for (const e of tables.webhook_events) e.read = true
+    loginAs('u-owner-a')
+    expect(unreadCountFromResponse(await (await call({})).json())).toBe(0)
+  })
+
+  it.each([
+    ['la forma vieja que leía la UI ({ count } en la raíz)', { count: 5 }],
+    ['respuesta de error', { success: false, data: null, error: 'Unauthorized' }],
+    ['success false con data', { success: false, data: { count: 5 } }],
+    ['count no numérico', { success: true, data: { count: '5' } }],
+    ['count negativo', { success: true, data: { count: -1 } }],
+    ['count decimal', { success: true, data: { count: 1.5 } }],
+    ['count NaN', { success: true, data: { count: NaN } }],
+    ['data null', { success: true, data: null }],
+    ['null', null],
+    ['texto', 'hola'],
+  ])('respuesta que no es un conteo válido (%s) → 0', (_name, json) => {
+    expect(unreadCountFromResponse(json)).toBe(0)
+  })
+
+  it('fetchUnreadCount: pide la ruta del contador y devuelve el conteo; null si no responde OK', async () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ success: true, data: { count: 7 } }), { status: 200 }))
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      expect(await fetchUnreadCount()).toBe(7)
+      expect(fetchMock).toHaveBeenCalledWith('/api/notifications/unread-count')
+      fetchMock.mockImplementation(async () => new Response('{"success":false}', { status: 401 }))
+      expect(await fetchUnreadCount()).toBeNull()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it.each([
+    ['components/AppShell.tsx', 'setUnread'],
+    ['components/Sidebar.tsx', 'setUnreadCount'],
+  ])('%s sondea con startUnreadPolling y entrega el conteo tal cual a su estado', (file, setter) => {
+    const src = readFileSync(path.join(SRC, file), 'utf8')
+    expect(src).toContain(`useEffect(() => startUnreadPolling(${setter}), [])`)
+    expect(src).not.toMatch(/data\?\.count/)
+    expect(src).not.toMatch(/fetch\('\/api\/notifications\/unread-count'\)/)
+  })
+})
+
+describe('#192 · sondeo del badge: el conteo es de la org activa', () => {
+  // Un `window` mínimo: registra listeners y permite disparar eventos.
+  const makeTarget = () => {
+    const listeners = new Map<string, Set<(e: Event) => void>>()
+    return {
+      addEventListener: (type: string, fn: (e: Event) => void) => {
+        if (!listeners.has(type)) listeners.set(type, new Set())
+        listeners.get(type)!.add(fn)
+      },
+      removeEventListener: (type: string, fn: (e: Event) => void) => listeners.get(type)?.delete(fn),
+      emit: (type: string, event: Partial<StorageEvent> = {}) => {
+        for (const fn of Array.from(listeners.get(type) ?? [])) fn(event as Event)
+      },
+      count: () => Array.from(listeners.values()).reduce((n, set) => n + set.size, 0),
+    }
+  }
+  // Promesas que el test resuelve a mano, para controlar el orden de llegada.
+  const deferred = () => {
+    let resolve!: (v: number | null) => void
+    const promise = new Promise<number | null>((r) => (resolve = r))
+    return { promise, resolve }
+  }
+  const flush = () => new Promise((r) => setImmediate(r))
+
+  it('los nombres del evento y de la llave coinciden con los de useActiveContext', () => {
+    const src = readFileSync(path.resolve(__dirname, '../../../src/lib/useActiveContext.ts'), 'utf8')
+    expect(src).toContain(`const EVT_ORG_CHANGED = '${ACTIVE_ORG_CHANGED_EVENT}'`)
+    expect(src).toContain(`const STORAGE_KEY_ORG = '${ACTIVE_ORG_STORAGE_KEY}'`)
+  })
+
+  it('pide al arrancar y luego cada intervalo', async () => {
+    vi.useFakeTimers()
+    try {
+      const counts: number[] = []
+      let n = 0
+      const stop = startUnreadPolling((c) => counts.push(c), { fetchCount: async () => ++n, intervalMs: 1000, target: null })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(counts).toEqual([1])
+      await vi.advanceTimersByTimeAsync(2000)
+      expect(counts).toEqual([1, 2, 3])
+      stop()
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(counts).toEqual([1, 2, 3])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('al cambiar de compañía el badge vuelve a 0 de inmediato y luego muestra el de la nueva', async () => {
+    const target = makeTarget()
+    const counts: number[] = []
+    const answers = [5, 1]
+    const stop = startUnreadPolling((c) => counts.push(c), { fetchCount: async () => answers.shift()!, target, intervalMs: 60_000 })
+    await flush()
+    expect(counts).toEqual([5]) // compañía A
+    target.emit(ACTIVE_ORG_CHANGED_EVENT)
+    expect(counts).toEqual([5, 0]) // ya no se ve el 5 de A
+    await flush()
+    expect(counts).toEqual([5, 0, 1]) // compañía B
+    stop()
+  })
+
+  it('dos respuestas fuera de orden: la de la compañía anterior llega tarde y se descarta', async () => {
+    const target = makeTarget()
+    const counts: number[] = []
+    const a = deferred()
+    const b = deferred()
+    const pending = [a, b]
+    const stop = startUnreadPolling((c) => counts.push(c), {
+      fetchCount: () => pending.shift()!.promise,
+      target,
+      intervalMs: 60_000,
+    })
+    target.emit(ACTIVE_ORG_CHANGED_EVENT) // cambia a B con la petición de A aún en vuelo
+    b.resolve(1)
+    await flush()
+    a.resolve(5) // la de A llega después
+    await flush()
+    expect(counts).toEqual([0, 1])
+    expect(counts.at(-1)).toBe(1)
+    stop()
+  })
+
+  it('la respuesta de la compañía anterior llega ANTES que la de la nueva: tampoco se muestra', async () => {
+    const target = makeTarget()
+    const counts: number[] = []
+    const a = deferred()
+    const b = deferred()
+    const pending = [a, b]
+    const stop = startUnreadPolling((c) => counts.push(c), {
+      fetchCount: () => pending.shift()!.promise,
+      target,
+      intervalMs: 60_000,
+    })
+    target.emit(ACTIVE_ORG_CHANGED_EVENT) // cambia a B con la petición de A en vuelo
+    a.resolve(5) // llega primero la de A: no debe verse ni un instante
+    await flush()
+    expect(counts).toEqual([0])
+    b.resolve(1)
+    await flush()
+    expect(counts).toEqual([0, 1])
+    stop()
+  })
+
+  it('dos lecturas de la MISMA compañía que se cruzan: gana la que se pidió después, no la que llega después', async () => {
+    const counts: number[] = []
+    const first = deferred()
+    const second = deferred()
+    const pending = [first, second]
+    vi.useFakeTimers()
+    try {
+      const stop = startUnreadPolling((c) => counts.push(c), {
+        fetchCount: () => pending.shift()!.promise,
+        target: null,
+        intervalMs: 1000,
+      })
+      await vi.advanceTimersByTimeAsync(1000) // segunda lectura con la primera aún en vuelo
+      second.resolve(2)
+      await vi.advanceTimersByTimeAsync(0)
+      first.resolve(5) // la más vieja llega al final
+      await vi.advanceTimersByTimeAsync(0)
+      expect(counts).toEqual([2])
+      stop()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('cambio de compañía justo antes del tick: dos lecturas de la nueva compañía cruzadas no dejan el conteo viejo', async () => {
+    const target = makeTarget()
+    const counts: number[] = []
+    const a = deferred()
+    const b1 = deferred()
+    const b2 = deferred()
+    const pending = [a, b1, b2]
+    vi.useFakeTimers()
+    try {
+      const stop = startUnreadPolling((c) => counts.push(c), {
+        fetchCount: () => pending.shift()!.promise,
+        target,
+        intervalMs: 1000,
+      })
+      await vi.advanceTimersByTimeAsync(999)
+      target.emit(ACTIVE_ORG_CHANGED_EVENT) // lectura inmediata de B (b1)…
+      await vi.advanceTimersByTimeAsync(1) // …y 1 ms después el tick pide otra (b2)
+      b2.resolve(2)
+      await vi.advanceTimersByTimeAsync(0)
+      b1.resolve(5)
+      a.resolve(9)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(counts).toEqual([0, 2])
+      stop()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('tras cambiar de compañía, un 401/500 (null) o un error de red dejan el badge en 0, no en el valor anterior', async () => {
+    const target = makeTarget()
+    const counts: number[] = []
+    const answers: (() => Promise<number | null>)[] = [
+      async () => 5,
+      async () => null,
+      async () => {
+        throw new Error('offline')
+      },
+    ]
+    const stop = startUnreadPolling((c) => counts.push(c), { fetchCount: () => answers.shift()!(), target, intervalMs: 60_000 })
+    await flush()
+    target.emit(ACTIVE_ORG_CHANGED_EVENT)
+    await flush()
+    target.emit(ACTIVE_ORG_CHANGED_EVENT)
+    await flush()
+    expect(counts).toEqual([5, 0, 0])
+    stop()
+  })
+
+  it('cambio de compañía en OTRA pestaña (evento storage de la llave de org) también reinicia; otras llaves no', async () => {
+    const target = makeTarget()
+    const counts: number[] = []
+    let n = 10
+    const stop = startUnreadPolling((c) => counts.push(c), { fetchCount: async () => n++, target, intervalMs: 60_000 })
+    await flush()
+    target.emit('storage', { key: 'baw:active_building_id' })
+    await flush()
+    expect(counts).toEqual([10])
+    target.emit('storage', { key: ACTIVE_ORG_STORAGE_KEY })
+    await flush()
+    expect(counts).toEqual([10, 0, 11])
+    stop()
+  })
+
+  it('al detener: quita sus listeners y una respuesta en vuelo ya no se entrega', async () => {
+    const target = makeTarget()
+    const counts: number[] = []
+    const late = deferred()
+    const stop = startUnreadPolling((c) => counts.push(c), { fetchCount: () => late.promise, target, intervalMs: 60_000 })
+    expect(target.count()).toBe(2)
+    stop()
+    expect(target.count()).toBe(0)
+    late.resolve(9)
+    await flush()
+    target.emit(ACTIVE_ORG_CHANGED_EVENT)
+    expect(counts).toEqual([])
   })
 })
 

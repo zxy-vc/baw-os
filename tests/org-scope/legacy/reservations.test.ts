@@ -16,6 +16,7 @@ import {
   snapshot,
   integrationGuards,
   readFailureGuards,
+  refFormatGuards,
   jsonWithoutB,
   type CallInit,
   trackedDb,
@@ -133,6 +134,7 @@ describe('POST /api/reservations', () => {
     reservationsRoute.POST(buildRequest('POST', '/api/reservations', { body: valid, ...init }))
   integrationGuards(guardCtx(call))
   readFailureGuards(guardCtx(call), ['units'], { refTables: ['units'] })
+  refFormatGuards(guardCtx(call), ['unit_id'])
 
   it('tras el insert no hay ninguna lectura', async () => {
     tracked.queries.length = 0
@@ -190,6 +192,7 @@ describe.each([
 ])('%s', (_name, patch) => {
   integrationGuards(guardCtx(patch('res-a', { status: 'cancelled' })))
   readFailureGuards(guardCtx(patch('res-a', { status: 'cancelled' })), ['reservations', 'units'], { refTables: ['units'] })
+  refFormatGuards(guardCtx(patch('res-a', { status: 'cancelled' })), ['unit_id'])
 
   it('reserva propia → se actualiza', async () => {
     const res = await patch('res-a', { status: 'cancelled' })(asOrg(ORG_A))
@@ -296,6 +299,24 @@ describe.each([
     expect(byId('res-a').check_in).toBe(before)
   })
 
+  it('#196 · la reserva pasa a OTRA org entre la lectura y el update → 404: la relectura también filtra por org', async () => {
+    tracked.beforeExecute = (q) => {
+      if (q.table === 'reservations' && q.op === 'update') {
+        tracked.beforeExecute = undefined
+        byId('res-a').organization_id = ORG_B
+      }
+    }
+    const res = await patch('res-a', { notes: 'ok' })(asOrg(ORG_A))
+    expect(res.status).toBe(404)
+    expect(byId('res-a')).not.toHaveProperty('notes')
+  })
+
+  it('unit_id null explícito sigue siendo válido: deja la reserva sin unidad', async () => {
+    const res = await patch('res-a', { unit_id: null })(asOrg(ORG_A))
+    expect(res.status).toBe(200)
+    expect(byId('res-a').unit_id).toBeNull()
+  })
+
   it('la reserva se borra entre la lectura y el update → 404 (no un 409)', async () => {
     tracked.beforeExecute = (q) => {
       if (q.table === 'reservations' && q.op === 'update') {
@@ -314,6 +335,112 @@ describe.each([
     const assign = await patch('res-a-nounit', { unit_id: 'unit-a2' })(asOrg(ORG_A))
     expect(assign.status).toBe(200)
     expect(byId('res-a-nounit')).toMatchObject({ unit_id: 'unit-a2', notes: 'ok' })
+  })
+
+  describe('#195 · reserva confirmada por Stripe: lo pagado no se edita por esta ruta', () => {
+    const stripeRow = () => ({
+      id: 'res-a-stripe',
+      organization_id: ORG_A,
+      unit_id: 'unit-a2',
+      guest_name: 'Sara',
+      check_in: '2027-04-01',
+      check_out: '2027-04-03',
+      status: 'confirmed',
+      total_price: 2000,
+      payment_status: 'paid',
+      amount_paid: 2000,
+      platform: 'direct',
+      stripe_checkout_session_id: 'cs_test_a',
+    })
+    beforeEach(() => {
+      tables.reservations.push(stripeRow())
+    })
+
+    it.each([
+      ['payment_status', { payment_status: 'pending' }],
+      ['amount_paid', { amount_paid: 0 }],
+      ['los dos', { payment_status: 'partial', amount_paid: 1 }],
+      ['el mismo valor que ya tiene', { payment_status: 'paid', amount_paid: 2000 }],
+      ['mezclado con campos sí editables', { notes: 'ok', status: 'cancelled', amount_paid: 5 }],
+    ])('cambiar %s → 409 y la reserva queda intacta', async (_name, updates) => {
+      const before = snapshot(tables)
+      const res = await patch('res-a-stripe', updates)(asOrg(ORG_A))
+      expect(res.status).toBe(409)
+      const json = await jsonWithoutB(res)
+      expect(json.error).toMatch(/confirmada por Stripe/)
+      for (const field of Object.keys(updates).filter((k) => k === 'payment_status' || k === 'amount_paid')) {
+        expect(json.error).toContain(field)
+      }
+      expect(tables).toEqual(before)
+    })
+
+    it('una marca de checkout vacía también cuenta como checkout (no hay tercer estado)', async () => {
+      byId('res-a-stripe').stripe_checkout_session_id = ''
+      const before = snapshot(tables)
+      const res = await patch('res-a-stripe', { amount_paid: 0 })(asOrg(ORG_A))
+      expect(res.status).toBe(409)
+      expect((await jsonWithoutB(res)).error).toMatch(/confirmada por Stripe/)
+      expect(tables).toEqual(before)
+    })
+
+    it('el rechazo ocurre antes de cualquier escritura', async () => {
+      tracked.queries.length = 0
+      await patch('res-a-stripe', { amount_paid: 0 })(asOrg(ORG_A))
+      expect(tracked.queries.filter((q) => q.op !== 'select')).toEqual([])
+    })
+
+    it('los demás campos de una reserva de Stripe se siguen editando; lo pagado no cambia', async () => {
+      const res = await patch('res-a-stripe', { notes: 'llega tarde', check_in_code: '4321', status: 'checked_in' })(asOrg(ORG_A))
+      expect(res.status).toBe(200)
+      expect(byId('res-a-stripe')).toMatchObject({
+        notes: 'llega tarde',
+        check_in_code: '4321',
+        status: 'checked_in',
+        payment_status: 'paid',
+        amount_paid: 2000,
+        stripe_checkout_session_id: 'cs_test_a',
+      })
+    })
+
+    it('reserva SIN checkout: la captura manual de lo pagado sigue funcionando', async () => {
+      const res = await patch('res-a', { payment_status: 'partial', amount_paid: 500 })(asOrg(ORG_A))
+      expect(res.status).toBe(200)
+      expect(byId('res-a')).toMatchObject({ payment_status: 'partial', amount_paid: 500 })
+    })
+
+    it('el update de campos de pago exige que la reserva siga sin checkout (no depende solo de la lectura)', async () => {
+      tracked.queries.length = 0
+      await patch('res-a', { amount_paid: 500 })(asOrg(ORG_A))
+      const update = tracked.queries.find((q) => q.table === 'reservations' && q.op === 'update')!
+      expect(update.is).toContainEqual(['stripe_checkout_session_id', null])
+      // Sin campos de pago no hace falta esa condición.
+      tracked.queries.length = 0
+      await patch('res-a', { notes: 'ok' })(asOrg(ORG_A))
+      const plain = tracked.queries.find((q) => q.table === 'reservations' && q.op === 'update')!
+      expect(plain.is).toEqual([])
+    })
+
+    it('si Stripe confirma la reserva entre la lectura y el update → 409, lo pagado no se pisa', async () => {
+      tracked.beforeExecute = (q) => {
+        if (q.table === 'reservations' && q.op === 'update') {
+          tracked.beforeExecute = undefined
+          Object.assign(byId('res-a'), { stripe_checkout_session_id: 'cs_test_race', payment_status: 'paid', amount_paid: 9000 })
+        }
+      }
+      const res = await patch('res-a', { payment_status: 'pending', amount_paid: 0 })(asOrg(ORG_A))
+      expect(res.status).toBe(409)
+      expect(byId('res-a')).toMatchObject({ payment_status: 'paid', amount_paid: 9000 })
+    })
+
+    it('reserva de Stripe de OTRA org → 404, igual que cualquier reserva ajena (no revela que es de Stripe)', async () => {
+      tables.reservations.push({ ...stripeRow(), id: 'res-b-stripe', organization_id: ORG_B, unit_id: 'unit-b', stripe_checkout_session_id: 'cs_test_b' })
+      const before = snapshot(tables)
+      const stripe = await patch('res-b-stripe', { amount_paid: 0 })(asOrg(ORG_A))
+      const plain = await patch('res-b', { amount_paid: 0 })(asOrg(ORG_A))
+      expect(stripe.status).toBe(404)
+      expect(await stripe.text()).toBe(await plain.text())
+      expect(tables).toEqual(before)
+    })
   })
 
   it('tras el update no hay ninguna lectura', async () => {

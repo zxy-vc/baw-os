@@ -80,6 +80,8 @@ export const OCCUPANT_FIELDS = [
   'requiere_factura',
 ] as const
 
+// `payment_status` y `amount_paid` solo se aceptan en reservas SIN checkout de
+// Stripe (ver updateReservationInOrg, #195).
 export const RESERVATION_FIELDS = [
   'unit_id',
   'guest_name',

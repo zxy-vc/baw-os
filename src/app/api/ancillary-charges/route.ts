@@ -3,11 +3,9 @@
 // un contrato. La generación automática en cobranza vive en el cron (PR B3).
 //
 // BAW-2 (#72): GET y POST son de integración (API key + org explícita validada
-// por request). El DELETE lo usan la página /ancillary-charges (sesión de un
-// miembro) y las integraciones: con API key ya no cae a "la org más antigua"
-// (`getOrgIdAsync()`), exige org explícita. El contrato y el activo se leen
-// dentro de la org (sin embed). El POST usa lista blanca de campos y valida que
-// todas sus referencias sean de la org.
+// por request). El contrato y el activo se leen dentro de la org (sin embed).
+// El POST usa lista blanca de campos y valida que todas sus referencias sean de
+// la org. El DELETE ya no borra y el PATCH da de baja el cargo (#193, ver abajo).
 import { NextRequest } from 'next/server'
 import { createServiceClient, apiError, apiOk } from '@/lib/api-auth'
 import {
@@ -108,10 +106,107 @@ export async function POST(request: NextRequest) {
   return apiOk(withChildren(data))
 }
 
+// Los dos estados de BAJA. `active` no se acepta aquí a propósito (ver PATCH).
+const CHARGE_OFF_STATUSES = ['inactive', 'ended'] as const
+
+// BAW-2 (#193): dar de baja un cargo. Es la alternativa al borrado: "terminar"
+// un cargo (status 'ended') o desactivarlo ('inactive') lo saca de la cobranza
+// y conserva su historial y los pagos que generó.
+//
+// La escritura va por el SERVIDOR a propósito. La página lo hacía con el
+// cliente de Supabase del navegador, pero la política RLS de la tabla no exige
+// membresía ACTIVA ni conoce la org activa del usuario. Aquí aplica lo mismo
+// que tenía el DELETE: miembro activo de la org activa (o API key + org
+// explícita), y el update acotado a esa org.
+//
+// Solo da de baja; NO reactiva. El cron de cobranza factura todo cargo activo
+// contra su `contract_id`, y un cargo histórico puede apuntar a un contrato de
+// otra org (las FKs son por id): reactivarlo por aquí volvería a generar pagos
+// ligados a ese contrato. Reactivar sigue siendo una edición del cargo.
+//
+// La transición se condiciona al estado LEÍDO: dos cambios simultáneos no
+// pueden dejar un evento que contradiga el estado final.
+export async function PATCH(request: NextRequest) {
+  const caller = await requireSessionOrIntegrationCaller(request, { withBody: true })
+  if (!caller.ok) return caller.response
+  const { orgId } = caller
+
+  const { searchParams } = new URL(request.url)
+  const id = searchParams.get('id')
+  if (!id) return apiError('id query param is required')
+
+  // Solo `status`: el resto de la edición del cargo no pasa por esta ruta.
+  const picked = pickAllowedFields(caller.body, ['status'])
+  if (!picked.ok) return picked.response
+  const status = picked.values.status
+  if (typeof status !== 'string' || !(CHARGE_OFF_STATUSES as readonly string[]).includes(status)) {
+    return apiError(`status inválido: esta ruta solo da de baja (${CHARGE_OFF_STATUSES.join(', ')})`)
+  }
+
+  const supabase = createServiceClient()
+  // Estado actual del cargo DENTRO de la org (null = no existe en esta org).
+  const readStatus = async (): Promise<{ status: string } | null> => {
+    const { data, error } = await supabase
+      .from('ancillary_charges')
+      .select('id, status')
+      .eq('id', id)
+      .eq('org_id', orgId)
+      .maybeSingle()
+    // Un id mal formado (22P02) es «no encontrado»; otro error es del servicio.
+    if (error && error.code !== '22P02') throw new Error(error.message)
+    return error || !data ? null : { status: data.status as string }
+  }
+
+  let existing: { status: string } | null
+  try {
+    existing = await readStatus()
+  } catch (e) {
+    return readError(e)
+  }
+  if (!existing) return apiError('Charge not found', 404)
+  // Repetición: ya está en ese estado. No hay transición ni evento.
+  if (existing.status === status) return apiOk({ id, status })
+
+  const { data, error } = await supabase
+    .from('ancillary_charges')
+    .update({ status })
+    .eq('id', id)
+    .eq('org_id', orgId)
+    .eq('status', existing.status)
+    .select('id, status')
+    .maybeSingle()
+
+  if (error) return apiError(error.message, 500)
+  if (!data) {
+    // No se escribió nada: el cargo cambió entre la lectura y el update.
+    let now: { status: string } | null
+    try {
+      now = await readStatus()
+    } catch (e) {
+      return readError(e)
+    }
+    if (!now) return apiError('Charge not found', 404)
+    // Otro escritor hizo esta misma baja: el estado pedido ya es el actual. El
+    // evento de esa transición lo registró quien la escribió.
+    if (now.status === status) return apiOk({ id, status })
+    return apiError('El cargo cambió mientras se editaba; no se guardó nada. Vuelve a leerlo y reintenta.', 409)
+  }
+
+  await logEvent('ancillary_charge.status_changed', { charge_id: id, from: existing.status, to: status }, 'api', orgId)
+
+  return apiOk({ id: data.id, status: data.status })
+}
+
+// BAW-2 (#193): el borrado FÍSICO queda deshabilitado, con el mismo criterio que
+// #166 (contracts, contacts, ancillary-assets) y #185 (lifecycle).
+// `payments.ancillary_charge_id` referencia este cargo con ON DELETE SET NULL y
+// las FKs son por id, no por (org_id, id): borrar un cargo propio desligaba los
+// pagos generados a partir de él, también los de otra org si alguno le apuntaba.
+// Sin una migración que lo haga atómico no hay forma segura de garantizarlo →
+// id ajeno 404 (sin revelar existencia), id propio 409 con la alternativa:
+// cambiar su status a 'ended' o 'inactive'. Lo llaman la página
+// /ancillary-charges (sesión de miembro) y las integraciones (API key + org).
 export async function DELETE(request: NextRequest) {
-  // Doble plano de auth: sesión de un miembro de la org (la página
-  // /ancillary-charges) o API key + org explícita. En ambos casos el delete
-  // queda acotado a la org del caller.
   const caller = await requireSessionOrIntegrationCaller(request)
   if (!caller.ok) return caller.response
   const { orgId } = caller
@@ -122,18 +217,18 @@ export async function DELETE(request: NextRequest) {
   const id = searchParams.get('id')
   if (!id) return apiError('id query param is required')
 
-  const { data: deleted, error } = await supabase
+  const { data: existing, error } = await supabase
     .from('ancillary_charges')
-    .delete()
+    .select('id')
     .eq('id', id)
     .eq('org_id', orgId)
-    .select('id')
+    .maybeSingle()
+  // Un id mal formado (22P02) es «no encontrado»; otro error es del servicio.
+  if (error && error.code !== '22P02') return readError(new Error(error.message))
+  if (error || !existing) return apiError('Charge not found', 404)
 
-  if (error) return apiError(error.message, 500)
-  // Antes respondía "deleted" aunque el id no existiera o fuera de otra org.
-  if (!deleted?.length) return apiError('Charge not found', 404)
-
-  await logEvent('ancillary_charge.deleted', { charge_id: id }, 'api', orgId)
-
-  return apiOk({ deleted: id })
+  return apiError(
+    "No se puede eliminar un cargo accesorio. Cámbialo a Terminado o Inactivo en su lugar (PATCH con { status: 'ended' }).",
+    409,
+  )
 }

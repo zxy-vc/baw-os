@@ -62,15 +62,24 @@ export async function attachInOrg<T extends Row>(
       found = found.concat((data ?? []) as unknown as Row[])
     }
     if (embed.nested?.length) found = await attachInOrg(db, orgId, found, embed.nested)
-    // Se empareja por el UUID en minúsculas: la base devuelve el id canónico
-    // aunque la FK haya llegado en mayúsculas.
-    const children = new Map<string, Row>(found.map((c) => [String(c.id).toLowerCase(), c]))
+    // Se empareja por el UUID canónico: la base devuelve el id en su forma
+    // canónica aunque la FK haya llegado en mayúsculas, sin guiones o entre
+    // llaves (todas son entradas válidas para una columna uuid).
+    const children = new Map<string, Row>(found.map((c) => [refKey(String(c.id)), c]))
     out = out.map((row) => {
       const id = row[embed.fk]
-      return { ...row, [embed.as]: (typeof id === 'string' && children.get(id.toLowerCase())) || null }
+      return { ...row, [embed.as]: (typeof id === 'string' && children.get(refKey(id))) || null }
     })
   }
   return out as T[]
+}
+
+// Clave de emparejamiento de un id: si es un UUID (con o sin guiones, con o sin
+// llaves, en cualquier caja) sus 32 dígitos hex en minúsculas; si no, el texto
+// en minúsculas.
+function refKey(id: string): string {
+  const hex = id.trim().toLowerCase().replace(/^\{(.*)\}$/, '$1').replace(/-/g, '')
+  return /^[0-9a-f]{32}$/.test(hex) ? hex : id.toLowerCase()
 }
 
 // El hijo se empareja por `id`: la proyección siempre lo incluye.
@@ -98,6 +107,11 @@ export async function prepareEmbeds(
   for (const embed of embeds) children[embed.as] = hydrated[embed.as] ?? null
   return (row) => ({ ...row, ...children })
 }
+
+/** aplicación → unidad, con las columnas que devolvía su embed (#194). */
+export const APPLICATION_UNIT_EMBED: OrgEmbed[] = [
+  { as: 'unit', fk: 'unit_id', table: 'units', columns: 'id, number, floor, type' },
+]
 
 /** contrato → unidad + ocupante (la forma que devolvían los embeds legacy). */
 export const CONTRACT_EMBEDS: OrgEmbed[] = [
