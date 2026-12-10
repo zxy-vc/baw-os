@@ -466,7 +466,7 @@ export default function TenantPortalPage() {
                     </span>
                     {inv.facturapi_id && !inv.facturapi_id.startsWith('mock_') && (
                       <a
-                        href={`/api/invoices/${inv.id}/pdf`}
+                        href={`/api/tenant/${token}/invoices/${inv.id}/pdf`}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="text-xs text-blue-600 font-medium hover:underline"
