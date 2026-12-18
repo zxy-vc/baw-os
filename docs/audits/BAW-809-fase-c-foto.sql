@@ -33,7 +33,7 @@ SELECT jsonb_pretty(jsonb_build_object(
                  WHERE p.due_date >= DATE '2026-10-01'),
   'reservas_desde_nov', (SELECT jsonb_agg(jsonb_build_object(
                   'u', u.number, 'entra', r.check_in, 'sale', r.check_out, 'status', r.status,
-                  'canal', r.source, 'total', r.total_amount) ORDER BY u.number, r.check_in)
+                  'canal', r.channel, 'total', r.total_price) ORDER BY u.number, r.check_in)
                  FROM public.reservations r JOIN public.units u ON u.id = r.unit_id
                  WHERE r.check_out >= DATE '2026-11-01')
 )) AS foto;
